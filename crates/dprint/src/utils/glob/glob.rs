@@ -7,9 +7,12 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use sys_traits::FsDirEntry;
+use sys_traits::FsReadDir;
 
 use crate::arg_parser::ConfigDiscovery;
 use crate::configuration::DOT_CONFIG_DIR_NAME;
@@ -21,7 +24,6 @@ use crate::configuration::is_dot_config_dir_name;
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
 use crate::utils::fs::DirEntry;
-use crate::utils::fs::collect_dir_entries;
 use crate::utils::gitignore::DirEntriesHint;
 use crate::utils::gitignore::DirGitIgnores;
 use crate::utils::gitignore::GitIgnoreTree;
@@ -768,7 +770,7 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
   /// (it was empty, nothing in it matched, or it couldn't be read for a
   /// non-fatal reason).
   fn read_dir_entries(&self, current_dir: PathBuf) -> Result<Option<(usize, DirEntries)>> {
-    let entries = match collect_dir_entries(&self.environment, &current_dir) {
+    let ReadEntries { entries, entries_read, hint } = match self.read_entries(&current_dir) {
       Ok(entries) => entries,
       Err(err) => {
         if is_system_volume_error(&current_dir, &err) {
@@ -784,10 +786,6 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
     if entries.is_empty() {
       return Ok(None);
     }
-    let entries_read = entries.len();
-    // derive this before filtering, because the `.gitignore` that the hint is
-    // about is itself usually not a file that matches the patterns
-    let hint = DirEntriesHint::from_dir_entries(&entries);
     // Note the start directory is exempt from config file detection because the
     // traversal starts there, so a config file in it would take over the entire
     // scope. Usually `current_config_path` already filters it out, but not when
@@ -828,6 +826,34 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
     Ok(Some((entries_read, DirEntries { entries: matched_entries })))
   }
 
+  /// Reads the entries of the directory that could be used.
+  ///
+  /// Most files usually aren't ones that get formatted, so this decides based on
+  /// the name in order to not create a path or match the globs for those.
+  fn read_entries(&self, dir: &Path) -> std::io::Result<ReadEntries> {
+    let mut result = ReadEntries::default();
+    for entry in self.environment.fs_read_dir(dir)? {
+      let entry = entry?;
+      let file_type = entry.file_type()?;
+      if !file_type.is_dir() && !file_type.is_file() {
+        continue;
+      }
+      let name = entry.file_name();
+      result.entries_read += 1;
+      // do this before filtering, because the `.gitignore` that the hint is
+      // about is itself usually not a file that matches the patterns
+      result.hint.add_entry_name(&name);
+      if file_type.is_dir() {
+        result.entries.push(DirEntry::Directory(entry.path().into_owned()));
+      } else if self.glob_matcher.may_match_file_name(&name) || is_config_file_name(&name) {
+        result.entries.push(DirEntry::File {
+          path: entry.path().into_owned(),
+        });
+      }
+    }
+    Ok(result)
+  }
+
   /// Finds the config file in the directory from its entries, which creates
   /// a new scope for the directory.
   fn find_config_file(&self, dir: &Path, entries: &[DirEntry]) -> Option<PathBuf> {
@@ -844,11 +870,7 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
           has_dot_config_dir |= is_dot_config_dir_name(&self.environment, path);
         }
         DirEntry::File { path } => {
-          let is_config_file = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| POSSIBLE_CONFIG_FILE_NAMES.contains(&name));
-          if is_config_file && is_not_current(path) {
+          if path.file_name().is_some_and(is_config_file_name) && is_not_current(path) {
             return Some(path.clone());
           }
         }
@@ -886,11 +908,6 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
         Some(DirOrConfigEntry::Dir(path))
       }
       DirEntry::File { path } => {
-        // most files in a directory usually aren't ones that get formatted, so
-        // avoid matching the globs for them
-        if !self.glob_matcher.may_match_file(&path) {
-          return None;
-        }
         // read the shebang here too since these threads run in parallel and
         // reading the file is I/O bound
         let shebang_line = self.maybe_read_shebang_line(&path);
@@ -969,6 +986,20 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
     state.finish_reading();
     cvar.notify_all();
   }
+}
+
+/// What was read from a directory.
+#[derive(Default)]
+struct ReadEntries {
+  entries: Vec<DirEntry>,
+  /// The number of directories and files read, including what's not in `entries`.
+  entries_read: usize,
+  /// Derived from everything that was read.
+  hint: DirEntriesHint,
+}
+
+fn is_config_file_name(name: &OsStr) -> bool {
+  name.to_str().is_some_and(|name| POSSIBLE_CONFIG_FILE_NAMES.contains(&name))
 }
 
 /// Maximum number of directories a reader grabs per lock acquisition. Kept small

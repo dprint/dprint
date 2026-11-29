@@ -193,7 +193,7 @@ mod test {
           for dir in ["", "src/", "src/sub/"] {
             for name in names {
               let path = base_dir.join(format!("{dir}{name}"));
-              if !matcher.may_match_file(&path) {
+              if path.file_name().is_some_and(|name| !matcher.may_match_file_name(name)) {
                 rejected_count += 1;
                 assert!(!matcher.matches(&path), "patterns: {first:?}, {second:?}, path: {path:?}");
               }

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -127,11 +128,11 @@ impl GlobMatcher {
 
   /// Gets whether the file could match based only on its name, which is much
   /// faster than matching. A file this returns `false` for never matches.
-  pub fn may_match_file(&self, path: &Path) -> bool {
-    let (Some(filter), Some(file_name)) = (&self.config_include_name_filter, path.file_name()) else {
+  pub fn may_match_file_name(&self, file_name: &OsStr) -> bool {
+    let Some(filter) = &self.config_include_name_filter else {
       return true;
     };
-    filter.may_match(file_name) || self.include_extensionless_files && path.extension().is_none()
+    filter.may_match(file_name) || self.include_extensionless_files && Path::new(file_name).extension().is_none()
   }
 
   pub fn matches_detail(&self, path: impl AsRef<Path>) -> GlobMatchesDetail {
