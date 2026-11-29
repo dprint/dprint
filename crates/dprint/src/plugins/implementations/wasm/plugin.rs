@@ -31,6 +31,7 @@ use super::load_instance;
 use super::load_instance::WasmInstance;
 use super::load_instance::WasmModule;
 use super::load_instance::plugin_initializes_on_start;
+use super::thread_stack::record_thread_stack_start;
 use crate::environment::Environment;
 use crate::plugins::FormatConfig;
 use crate::plugins::FormatThreadJob;
@@ -310,6 +311,7 @@ impl<TEnvironment: Environment> InitializedWasmPlugin<TEnvironment> {
     dprint_core::async_runtime::spawn_blocking({
       let thread_plugin = self.thread_plugin.clone();
       move || {
+        record_thread_stack_start();
         let mut instance = match thread_plugin.create_instance(host_format_tx) {
           Ok(instance) => {
             if initialize_tx.send(Ok(())).is_err() {

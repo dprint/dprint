@@ -37,6 +37,7 @@ use crate::plugins::ThreadHostFormat;
 use crate::plugins::ThreadWasmPlugin;
 use crate::plugins::implementations::wasm::WasmHostFormatSender;
 use crate::plugins::implementations::wasm::WasmInstance;
+use crate::plugins::implementations::wasm::thread_stack::has_stack_for_instance;
 use crate::utils::LogLevel;
 
 use super::InitializedWasmPluginInstance;
@@ -216,11 +217,10 @@ const MAX_THREAD_HOST_FORMAT_LEN: usize = 64 * 1024;
 /// request has to be done on the runtime instead.
 ///
 /// IMPORTANT: The instances on this thread run on top of the native stack of
-/// the instance that's calling this. They're not given a `thread_host_format`
-/// so that this only goes one level deep, which `WASM_PLUGIN_THREAD_STACK_SIZE`
-/// is large enough for.
+/// the instance that's calling this, so this is only done when enough of it is
+/// left. They're not given a `thread_host_format`, so it only goes one level deep.
 fn host_format_on_thread(env: &mut ImportObjectEnvironmentV4, request: &HostFormatRequest) -> Option<FormatResult> {
-  if request.file_bytes.len() > MAX_THREAD_HOST_FORMAT_LEN {
+  if request.file_bytes.len() > MAX_THREAD_HOST_FORMAT_LEN || !has_stack_for_instance() {
     return None;
   }
   let formats = env.thread_host_format.as_ref()?.resolve(request)?;
