@@ -27,6 +27,7 @@ use crate::arg_parser::LineRange;
 use crate::environment::Environment;
 use crate::incremental::IncrementalFile;
 use crate::plugins::FormatThreadFormatter;
+use crate::plugins::ThreadHostFormat;
 use crate::resolution::GetPluginResult;
 use crate::resolution::InitializedPluginWithConfig;
 use crate::resolution::InitializedPluginWithConfigFormatRequest;
@@ -71,6 +72,8 @@ struct FormatContext<TEnvironment: Environment> {
   scope: Rc<PluginsScope<TEnvironment>>,
   plugins: Vec<(Rc<PluginWithConfig>, InitializedPluginWithConfig)>,
   on_host_format: HostFormatCallback,
+  /// Does the same as `on_host_format` on the thread of the plugin.
+  thread_host_format: Arc<dyn ThreadHostFormat>,
   /// For when the plugins skip formatting the file until it's stable (see
   /// `PluginsScope::create_host_format_callback`).
   on_stable_host_format: HostFormatCallback,
@@ -223,6 +226,7 @@ where
 
         let context = Rc::new(FormatContext {
           on_host_format: scope.create_host_format_callback(EnsureStableFormat(false)),
+          thread_host_format: scope.create_thread_host_format(),
           on_stable_host_format: scope.create_host_format_callback(EnsureStableFormat(true)),
           token: Arc::new(NullCancellationToken),
           environment,
@@ -653,13 +657,14 @@ async fn run_batch<F, TEnvironment: Environment>(
 {
   let (_, initialized_plugin) = &context.plugins[0];
   // the plugin's output isn't made stable, so make what it formats with other plugins stable instead
-  let on_host_format = if job.skip_stable_format {
-    context.on_stable_host_format.clone()
+  let (on_host_format, thread_host_format) = if job.skip_stable_format {
+    (context.on_stable_host_format.clone(), None)
   } else {
-    context.on_host_format.clone()
+    (context.on_host_format.clone(), Some(context.thread_host_format.clone()))
   };
   let future = initialized_plugin.run_on_format_thread(InitializedPluginWithConfigFormatThreadRequest {
     on_host_format,
+    thread_host_format,
     token: context.token.clone(),
     job: {
       let job = job.clone();

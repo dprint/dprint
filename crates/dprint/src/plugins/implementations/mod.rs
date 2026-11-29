@@ -3,6 +3,7 @@ mod public;
 mod wasm;
 
 pub use public::*;
+pub use wasm::ThreadWasmPlugin;
 pub use wasm::WASM_CACHE_VERSION;
 pub use wasm::WASM_PLUGIN_THREAD_STACK_SIZE;
 

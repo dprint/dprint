@@ -1104,6 +1104,70 @@ mod test {
   }
 
   #[test]
+  fn should_format_with_wasm_plugin_on_the_thread_of_the_wasm_plugin() {
+    // the plugin formats embedded text as a txt_ps file, which it's configured to match as well
+    let build = || {
+      let mut builder = TestEnvironmentBuilder::new();
+      builder.add_remote_wasm_plugin().with_default_config(|c| {
+        c.add_remote_wasm_plugin().add_includes("**/*.txt").add_config_section(
+          "test-plugin",
+          r#"{
+            "file_extensions": ["txt", "txt_ps"],
+            "overrides": [{ "files": "**/test.txt_ps", "ending": "override" }]
+          }"#,
+        );
+      });
+      builder
+    };
+    let mut builder = build();
+    for i in 0..20 {
+      builder.write_file(format!("/file{i}.txt"), "plugin: text");
+      builder.write_file(format!("/nested{i}.txt"), "plugin: plugin: text");
+      builder.write_file(format!("/config{i}.txt"), "plugin-config: text");
+    }
+    let environment = builder.initialize().build();
+    run_test_cli(vec!["fmt"], &environment).unwrap();
+    for i in 0..20 {
+      assert_eq!(environment.read_file(format!("/file{i}.txt")).unwrap(), "plugin: text_override_formatted");
+      assert_eq!(
+        environment.read_file(format!("/nested{i}.txt")).unwrap(),
+        "plugin: plugin: text_override_override_formatted"
+      );
+      assert_eq!(
+        environment.read_file(format!("/config{i}.txt")).unwrap(),
+        "plugin-config: text_custom_config_formatted"
+      );
+    }
+    environment.clear_logs();
+
+    // the errors are the same, and the other files still get formatted
+    let mut builder = build();
+    for i in 0..20 {
+      builder.write_file(format!("/file{i}.txt"), "plugin: text");
+    }
+    let environment = builder
+      .write_file("/error.txt", "plugin: should_error")
+      .write_file("/overflow.txt", "plugin: should_overflow_stack")
+      .initialize()
+      .build();
+    let error_message = run_test_cli(vec!["fmt"], &environment).err().unwrap();
+    assert_eq!(error_message.to_string(), "Had 2 errors formatting.");
+    let mut messages = environment.take_stderr_messages();
+    messages.sort();
+    assert_eq!(
+      messages,
+      vec![
+        "Error formatting /error.txt. Message: Did error.".to_string(),
+        "Error formatting /overflow.txt. Message: test-plugin ran out of stack, which happens when the code is nested too deeply.".to_string(),
+      ]
+    );
+    for i in 0..20 {
+      assert_eq!(environment.read_file(format!("/file{i}.txt")).unwrap(), "plugin: text_override_formatted");
+    }
+    environment.clear_logs();
+  }
+
+  #[test]
   fn should_format_calling_process_plugin_with_wasm_plugin_and_no_plugin_exists() {
     let file_path = "/file.txt";
     let environment = TestEnvironmentBuilder::with_initialized_remote_wasm_plugin()

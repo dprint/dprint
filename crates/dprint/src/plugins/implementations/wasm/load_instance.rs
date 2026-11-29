@@ -219,13 +219,15 @@ pub const MAX_WASM_STACK_SIZE: usize = 8 * 1024 * 1024;
 /// instance. wasmtime executes wasm on this native stack, so it must exceed
 /// `MAX_WASM_STACK_SIZE` (the hard cap on wasm stack usage) with headroom for the
 /// host frames around the wasm call — which is a shallow path, so 3 MiB is ample.
+/// It's large enough for two instances because an instance may call another one
+/// on its thread (see `host_format_on_thread`), and each may use the maximum.
 /// Applied via the tokio runtime's `thread_stack_size` since the instance loop
 /// runs on `spawn_blocking` (tokio's default blocking-thread stack is too small
 /// on some platforms, e.g. Windows). The stack is reserved address space that the
 /// OS commits lazily as it's touched, so the unused headroom costs no physical
 /// memory; it just needs to be large enough that wasm hits its own limit (a
 /// recoverable trap) before exhausting the native stack (a crash).
-pub const WASM_PLUGIN_THREAD_STACK_SIZE: usize = MAX_WASM_STACK_SIZE + 3 * 1024 * 1024;
+pub const WASM_PLUGIN_THREAD_STACK_SIZE: usize = MAX_WASM_STACK_SIZE * 2 + 3 * 1024 * 1024;
 
 fn new_engine() -> wasmtime::Engine {
   let mut config = Config::new();
@@ -382,6 +384,57 @@ mod tests {
     let text = format!("{:#}", err);
     assert!(text.starts_with("Error instantiating module: "), "{}", text);
     assert!(text.contains("host_unknown"), "{}", text);
+  }
+
+  #[test]
+  fn thread_stack_fits_instance_calling_another_one() {
+    // recurses until it runs out of stack
+    let overflow_body = r#"(func $f (export "run") (param i64) (result i64)
+      (i64.add (call $f (i64.add (local.get 0) (i64.const 1))) (local.get 0)))"#;
+    // calls the host once it's at the provided depth
+    let outer_wasm = wat::parse_str(
+      r#"(module
+        (import "host" "call" (func $call))
+        (func $f (export "run") (param i64) (result i64)
+          (if (result i64) (i64.eqz (local.get 0))
+            (then (call $call) (i64.const 0))
+            (else (i64.add (call $f (i64.sub (local.get 0) (i64.const 1))) (local.get 0))))))"#,
+    )
+    .unwrap();
+    let overflow_depth_is_ok = move |depth: i64| -> Result<bool> {
+      let (mut inner_store, inner) = load(overflow_body)?;
+      let engine = inner_store.engine().clone();
+      let run_inner = inner.get_function(&mut inner_store, "run").unwrap();
+      let module = wasmtime::Module::new(&engine, &outer_wasm)?;
+      let mut store = wasmtime::Store::new(&engine, (inner_store, false));
+      let mut linker = wasmtime::Linker::new(&engine);
+      linker.func_wrap("host", "call", move |mut caller: wasmtime::Caller<'_, (Store, bool)>| {
+        let (inner_store, called) = caller.data_mut();
+        let err = run_inner.call(inner_store, &[Val::I64(0)], &mut [Val::I64(0)]).unwrap_err();
+        assert_eq!(err.downcast_ref::<wasmtime::Trap>(), Some(&wasmtime::Trap::StackOverflow));
+        *called = true;
+      })?;
+      let instance = linker.instantiate(&mut store, &module)?;
+      let run = instance.get_typed_func::<i64, i64>(&mut store, "run")?;
+      let result = run.call(&mut store, depth);
+      Ok(result.is_ok() && store.data().1)
+    };
+    std::thread::Builder::new()
+      .stack_size(WASM_PLUGIN_THREAD_STACK_SIZE)
+      .spawn(move || {
+        // find about the deepest the outer instance can go, which has the inner
+        // instance run out of stack while the outer one has used most of its own
+        let mut max_depth = 0;
+        let mut depth = 1_000;
+        while overflow_depth_is_ok(depth).unwrap() {
+          max_depth = depth;
+          depth = depth * 5 / 4;
+        }
+        assert!(max_depth > 10_000, "{max_depth}");
+      })
+      .unwrap()
+      .join()
+      .unwrap();
   }
 
   fn load(body: &str) -> Result<(Store, WasmInstance)> {

@@ -13,6 +13,7 @@ use dprint_core::configuration::GlobalConfiguration;
 use dprint_core::plugins::CancellationToken;
 use dprint_core::plugins::CheckConfigUpdatesMessage;
 use dprint_core::plugins::ConfigChange;
+use dprint_core::plugins::CriticalFormatError;
 use dprint_core::plugins::FILE_MATCHING_INFO_ERROR_MESSAGE;
 use dprint_core::plugins::FileMatchingInfo;
 use dprint_core::plugins::FormatConfigId;
@@ -32,6 +33,8 @@ use wasmtime::WasmResults;
 use crate::environment::Environment;
 use crate::plugins::FormatConfig;
 use crate::plugins::ReceivedPluginInfo;
+use crate::plugins::ThreadHostFormat;
+use crate::plugins::ThreadWasmPlugin;
 use crate::plugins::implementations::wasm::WasmHostFormatSender;
 use crate::plugins::implementations::wasm::WasmInstance;
 use crate::utils::LogLevel;
@@ -64,6 +67,9 @@ pub struct ImportObjectEnvironmentV4 {
   shared_bytes: Vec<u8>,
   error_text_store: String,
   host_format_sender: WasmHostFormatSender,
+  thread_host_format: Option<Arc<dyn ThreadHostFormat>>,
+  /// Instances of other plugins for doing host formats on this thread.
+  thread_instances: Vec<(Arc<ThreadWasmPlugin>, Box<dyn InitializedWasmPluginInstance>)>,
 }
 
 impl ImportObjectEnvironmentV4 {
@@ -102,6 +108,8 @@ pub fn create_pools_import_object<TEnvironment: Environment>(
     shared_bytes: Default::default(),
     error_text_store: Default::default(),
     host_format_sender,
+    thread_host_format: None,
+    thread_instances: Vec::new(),
   };
   let mut linker = Linker::new(engine);
   wasi::add_wasi_imports(&mut linker)?;
@@ -161,19 +169,15 @@ fn host_format(
     PathBuf::from(String::from_utf8(buf).unwrap())
   };
   let file_bytes = {
-    let mut buf = vec![0u8; file_bytes_len as usize];
-    memory.read(&caller, file_bytes_ptr as usize, &mut buf).unwrap();
-    buf
+    let ptr = file_bytes_ptr as usize;
+    memory.data(&caller)[ptr..ptr + file_bytes_len as usize].to_vec()
   };
   let range = if range_start == 0 && range_end == file_bytes_len {
     None
   } else {
     Some(range_start as usize..range_end as usize)
   };
-  let (token, host_format_sender) = {
-    let env = env(&caller);
-    (env.token.clone(), env.host_format_sender.clone())
-  };
+  let token = env(&caller).token.clone();
   let request = HostFormatRequest {
     file_path,
     file_bytes,
@@ -181,14 +185,9 @@ fn host_format(
     override_config,
     token,
   };
-  // todo: worth it to use a oneshot channel library here?
-  let (tx, rx) = std::sync::mpsc::channel();
-  let result = match host_format_sender.send((request, tx)) {
-    Ok(()) => match rx.recv() {
-      Ok(result) => result,
-      Err(_) => Ok(None), // receive error
-    },
-    Err(_) => Ok(None), // send error
+  let result = match host_format_on_thread(env_mut(&mut caller), &request) {
+    Some(result) => result,
+    None => host_format_on_runtime(env(&caller), request),
   };
 
   let env = env_mut(&mut caller);
@@ -205,6 +204,70 @@ fn host_format(
       env.error_text_store = err.to_string();
       2 // error
     }
+  }
+}
+
+/// Text larger than this is formatted on the runtime. Handing it over costs
+/// little compared to formatting it, and then this thread and the other one
+/// may do some of the work (ex. freeing memory) at the same time.
+const MAX_THREAD_HOST_FORMAT_LEN: usize = 64 * 1024;
+
+/// Formats with instances kept on this thread, returning `None` when the
+/// request has to be done on the runtime instead.
+///
+/// IMPORTANT: The instances on this thread run on top of the native stack of
+/// the instance that's calling this. They're not given a `thread_host_format`
+/// so that this only goes one level deep, which `WASM_PLUGIN_THREAD_STACK_SIZE`
+/// is large enough for.
+fn host_format_on_thread(env: &mut ImportObjectEnvironmentV4, request: &HostFormatRequest) -> Option<FormatResult> {
+  if request.file_bytes.len() > MAX_THREAD_HOST_FORMAT_LEN {
+    return None;
+  }
+  let formats = env.thread_host_format.as_ref()?.resolve(request)?;
+  if request.token.is_cancelled() {
+    return Some(Ok(None));
+  }
+  let mut formatted_text: Option<Vec<u8>> = None;
+  for format in formats {
+    let index = env.thread_instances.iter().position(|(plugin, _)| Arc::ptr_eq(plugin, &format.plugin));
+    let mut instance = match index {
+      Some(index) => env.thread_instances.swap_remove(index).1,
+      // the runtime surfaces the error
+      None => format.plugin.create_instance(env.host_format_sender.clone()).ok()?,
+    };
+    let result = instance.format_text(
+      &format.file_path,
+      formatted_text.as_deref().unwrap_or(&request.file_bytes),
+      request.range.clone(),
+      &format.config,
+      &format.override_config,
+      request.token.clone(),
+    );
+    if let Err(err) = &result
+      && err.downcast_ref::<CriticalFormatError>().is_some()
+    {
+      // drop the instance, then have the runtime try again and handle it
+      return None;
+    }
+    env.thread_instances.push((format.plugin, instance));
+    match result {
+      Ok(Some(text)) => formatted_text = Some(text),
+      Ok(None) => {}
+      Err(err) => return Some(Err(err)),
+    }
+  }
+  Some(Ok(formatted_text))
+}
+
+fn host_format_on_runtime(env: &ImportObjectEnvironmentV4, request: HostFormatRequest) -> FormatResult {
+  // todo: worth it to use a oneshot channel library here?
+  let (tx, rx) = std::sync::mpsc::channel();
+  match env.host_format_sender.send((request, tx)) {
+    Ok(()) => match rx.recv() {
+      Ok(result) => result,
+      Err(_) => Ok(None), // receive error
+    },
+    Err(_) => Ok(None), // send error
   }
 }
 
@@ -351,6 +414,12 @@ impl InitializedWasmPluginInstanceV4 {
 }
 
 impl InitializedWasmPluginInstance for InitializedWasmPluginInstanceV4 {
+  fn set_thread_host_format(&mut self, thread_host_format: Option<Arc<dyn ThreadHostFormat>>) {
+    if let WasmHostState::V4(state) = self.wasm_functions.store.data_mut() {
+      state.thread_host_format = thread_host_format;
+    }
+  }
+
   fn plugin_info(&mut self) -> Result<ReceivedPluginInfo> {
     let len = self.wasm_functions.get_plugin_info()?;
     let json_bytes = self.receive_bytes(len)?;
