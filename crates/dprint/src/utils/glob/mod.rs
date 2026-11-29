@@ -4,6 +4,7 @@ mod glob;
 mod glob_matcher;
 mod glob_pattern;
 mod glob_utils;
+mod literal_path_resolver;
 
 pub use glob::*;
 pub use glob_matcher::*;

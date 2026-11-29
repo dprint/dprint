@@ -21,6 +21,7 @@ use sys_traits::BaseFsCreateDir;
 use sys_traits::BaseFsMetadata;
 use sys_traits::BaseFsOpen;
 use sys_traits::BaseFsRead;
+use sys_traits::BaseFsReadDir;
 use sys_traits::BaseFsRemoveFile;
 use sys_traits::BaseFsRename;
 use sys_traits::BaseFsSetPermissions;
@@ -37,7 +38,6 @@ use url::Url;
 use dprint_core::async_runtime::async_trait;
 
 use super::CanonicalizedPathBuf;
-use super::DirEntry;
 use super::DownloadOptions;
 use super::DownloadedFile;
 use super::Environment;
@@ -227,6 +227,14 @@ impl BaseFsOpen for RealEnvironment {
 impl BaseFsRead for RealEnvironment {
   fn base_fs_read(&self, path: &Path) -> io::Result<Cow<'static, [u8]>> {
     RealSys.base_fs_read(path)
+  }
+}
+
+impl BaseFsReadDir for RealEnvironment {
+  type ReadDirEntry = <RealSys as BaseFsReadDir>::ReadDirEntry;
+
+  fn base_fs_read_dir(&self, path: &Path) -> io::Result<Box<dyn Iterator<Item = io::Result<Self::ReadDirEntry>>>> {
+    RealSys.base_fs_read_dir(path)
   }
 }
 
@@ -450,25 +458,6 @@ impl Environment for RealEnvironment {
       log_debug!(self, "Killing the dprint process {}", process.pid());
       true
     })
-  }
-
-  fn dir_info(&self, dir_path: impl AsRef<Path>) -> io::Result<Vec<DirEntry>> {
-    let mut entries = Vec::new();
-
-    #[allow(clippy::disallowed_methods)]
-    let dir_info = std::fs::read_dir(&dir_path)?;
-
-    for entry in dir_info {
-      let entry = entry?;
-      let file_type = entry.file_type()?;
-      if file_type.is_dir() {
-        entries.push(DirEntry::Directory(entry.path()));
-      } else if file_type.is_file() {
-        entries.push(DirEntry::File { path: entry.path() });
-      }
-    }
-
-    Ok(entries)
   }
 
   fn try_lock_file(&self, file_path: impl AsRef<Path>) -> io::Result<Option<FileLock>> {

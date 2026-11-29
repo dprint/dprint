@@ -9,10 +9,10 @@ use parking_lot::Mutex;
 use sys_traits::FsMetadata;
 use sys_traits::FsMetadataValue;
 
-use crate::environment::DirEntry;
 use crate::environment::Environment;
 use crate::utils::AncestorPaths;
 use crate::utils::escape_glob_text;
+use crate::utils::fs::DirEntry;
 
 /// Lifted from the Deno code.
 /// Copyright 2018-2024 the Deno authors. MIT license.

@@ -636,6 +636,8 @@ mod test {
   use crate::test_helpers::run_test_cli;
   use crate::test_helpers::run_test_cli_with_stdin;
   use crate::utils::TestStdInReader;
+  use crate::utils::fs::DirEntry;
+  use crate::utils::fs::collect_dir_entries;
   use crate::utils::get_difference;
 
   #[test]
@@ -5435,10 +5437,10 @@ text2"
       .build();
     let read_incremental_file = || {
       let dir = environment.get_cache_dir().join_panic_relative("incremental");
-      let entries = environment.dir_info(&dir).unwrap();
+      let entries = collect_dir_entries(&environment, dir.as_ref()).unwrap();
       assert_eq!(entries.len(), 1);
       match &entries[0] {
-        crate::environment::DirEntry::File { path, .. } => environment.read_file_bytes(path).unwrap(),
+        DirEntry::File { path, .. } => environment.read_file_bytes(path).unwrap(),
         entry => panic!("Expected a file: {:?}", entry),
       }
     };
@@ -5532,7 +5534,7 @@ text2"
     environment.clear_logs();
     run_test_cli(vec!["fmt"], &environment).unwrap();
     assert!(!environment.path_exists(incremental_file_path));
-    assert_eq!(environment.dir_info(&cache_incremental_dir).unwrap().len(), 1);
+    assert_eq!(collect_dir_entries(&environment, cache_incremental_dir.as_ref()).unwrap().len(), 1);
   }
 
   #[test]
@@ -5602,7 +5604,7 @@ text2"
     run_test_cli(vec!["fmt"], &environment).unwrap();
     assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
     assert!(!environment.path_exists("/project/node_modules/.cache"));
-    assert_eq!(environment.dir_info(&cache_incremental_dir).unwrap().len(), 1);
+    assert_eq!(collect_dir_entries(&environment, cache_incremental_dir.as_ref()).unwrap().len(), 1);
 
     // within the git repo, so it's used
     // (a .git file like in a linked worktree or submodule)
@@ -8205,12 +8207,11 @@ text_formatted"
   }
 
   fn get_dir_file_paths(environment: &TestEnvironment, dir_path: &str) -> Vec<String> {
-    let file_paths = environment
-      .dir_info(dir_path)
+    let file_paths = collect_dir_entries(environment, dir_path.as_ref())
       .unwrap()
       .into_iter()
       .map(|entry| match entry {
-        crate::environment::DirEntry::File { path, .. } => path.to_string_lossy().replace('\\', "/"),
+        DirEntry::File { path, .. } => path.to_string_lossy().replace('\\', "/"),
         entry => panic!("Expected a file: {:?}", entry),
       })
       .collect();

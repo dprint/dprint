@@ -18,10 +18,11 @@ use sys_traits::FsMetadataValue;
 use super::messages::ApprovalItem;
 use super::messages::ConfigFileIdentifier;
 use crate::configuration::SessionPermissionsState;
-use crate::environment::DirEntry;
 use crate::environment::Environment;
 use crate::environment::FileLock;
 use crate::environment::PathKind;
+use crate::utils::fs::DirEntry;
+use crate::utils::fs::collect_dir_entries;
 
 /// How long a session file is kept after it was last written by the wall
 /// clock, which is only for the ones a server didn't delete (ex. it crashed
@@ -663,7 +664,8 @@ fn remove_session_files(environment: &impl Environment, is_removed: impl Fn(&Pat
   if environment.path_kind(&dir_path) != Some(PathKind::Dir) {
     return;
   }
-  let Ok(entries) = environment.dir_info(&dir_path) else {
+  // collected because files in the directory are deleted below
+  let Ok(entries) = collect_dir_entries(environment, &dir_path) else {
     return;
   };
   let mut removed_lock_paths = Vec::new();
