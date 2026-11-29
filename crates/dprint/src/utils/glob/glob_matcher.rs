@@ -16,6 +16,7 @@ use crate::environment::CanonicalizedPathBuf;
 use super::GlobPattern;
 use super::GlobPatternKind;
 use super::GlobPatterns;
+use super::file_name_filter::FileNameFilter;
 use super::is_pattern;
 use super::unescape_glob_text;
 
@@ -50,6 +51,7 @@ pub struct GlobMatcher {
   config_exclude_matcher: ExcludeMatcher,
   arg_exclude_matcher: Option<ExcludeMatcher>,
   include_extensionless_files: bool,
+  config_include_name_filter: Option<FileNameFilter>,
 }
 
 impl GlobMatcher {
@@ -86,6 +88,11 @@ impl GlobMatcher {
     });
 
     Ok(GlobMatcher {
+      // the filter is case sensitive
+      config_include_name_filter: config_includes
+        .as_ref()
+        .filter(|_| opts.case_sensitive)
+        .and_then(|includes| FileNameFilter::new(includes, &base_dir)),
       config_include_matcher: match config_includes {
         Some(includes) => Some(build_include_matcher(&includes, opts, &base_dir)?),
         None => None,
@@ -116,6 +123,15 @@ impl GlobMatcher {
       self.matches_detail(path),
       GlobMatchesDetail::Matched | GlobMatchesDetail::MatchedOptedOutExclude
     )
+  }
+
+  /// Gets whether the file could match based only on its name, which is much
+  /// faster than matching. A file this returns `false` for never matches.
+  pub fn may_match_file(&self, path: &Path) -> bool {
+    let (Some(filter), Some(file_name)) = (&self.config_include_name_filter, path.file_name()) else {
+      return true;
+    };
+    filter.may_match(file_name) || self.include_extensionless_files && path.extension().is_none()
   }
 
   pub fn matches_detail(&self, path: impl AsRef<Path>) -> GlobMatchesDetail {
