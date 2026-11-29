@@ -22,6 +22,7 @@ use sys_traits::BaseFsCreateDir;
 use sys_traits::BaseFsMetadata;
 use sys_traits::BaseFsOpen;
 use sys_traits::BaseFsRead;
+use sys_traits::BaseFsReadDir;
 use sys_traits::BaseFsRemoveFile;
 use sys_traits::BaseFsRename;
 use sys_traits::BaseFsSetPermissions;
@@ -763,6 +764,14 @@ impl BaseFsRead for TestEnvironment {
   }
 }
 
+impl BaseFsReadDir for TestEnvironment {
+  type ReadDirEntry = <sys_traits::impls::InMemorySys as BaseFsReadDir>::ReadDirEntry;
+
+  fn base_fs_read_dir(&self, path: &Path) -> io::Result<Box<dyn Iterator<Item = io::Result<Self::ReadDirEntry>>>> {
+    (*self.sys).base_fs_read_dir(&self.clean_path(path))
+  }
+}
+
 impl BaseFsRemoveFile for TestEnvironment {
   fn base_fs_remove_file(&self, path: &Path) -> io::Result<()> {
     self.ensure_file_remove_succeeds(path)?;
@@ -973,18 +982,6 @@ impl Environment for TestEnvironment {
     }
 
     Ok(entries)
-  }
-
-  fn dir_file_names(&self, dir_path: impl AsRef<Path>, max_entries: usize) -> io::Result<Option<HashSet<OsString>>> {
-    let entries = self.dir_info(dir_path)?;
-    if entries.len() > max_entries {
-      return Ok(None);
-    }
-    let file_paths = entries.into_iter().filter_map(|entry| match entry {
-      DirEntry::Directory(_) => None,
-      DirEntry::File { path } => Some(path),
-    });
-    Ok(Some(file_paths.filter_map(|path| path.file_name().map(ToOwned::to_owned)).collect()))
   }
 
   fn try_lock_file(&self, file_path: impl AsRef<Path>) -> io::Result<Option<FileLock>> {

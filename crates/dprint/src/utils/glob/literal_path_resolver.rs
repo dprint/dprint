@@ -4,6 +4,9 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
 
+use sys_traits::FsDirEntry;
+use sys_traits::FsReadDir;
+
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
 use crate::environment::PathKind;
@@ -70,7 +73,7 @@ impl<'a, TEnvironment: Environment> LiteralPathResolver<'a, TEnvironment> {
     let environment = self.environment;
     let listed_dir = self.listed_dirs.entry(dir).or_insert_with(|| {
       Some(ListedDir {
-        file_names: environment.dir_file_names(dir, path_count.saturating_mul(MAX_ENTRIES_PER_PATH)).ok()??,
+        file_names: read_file_names(environment, dir, path_count.saturating_mul(MAX_ENTRIES_PER_PATH))?,
         path: environment.canonicalize(dir).ok()?,
       })
     });
@@ -81,6 +84,22 @@ impl<'a, TEnvironment: Environment> LiteralPathResolver<'a, TEnvironment> {
     let path = listed_dir.path.join(file_name);
     (path.as_os_str().len() <= MAX_LISTED_PATH_LEN).then_some(path)
   }
+}
+
+/// Gets the names of the regular files in the directory, or `None` when the
+/// directory can't be read or has more entries than the maximum.
+fn read_file_names(environment: &impl Environment, dir: &Path, max_entries: usize) -> Option<HashSet<OsString>> {
+  let mut file_names = HashSet::new();
+  for (i, entry) in environment.fs_read_dir(dir).ok()?.enumerate() {
+    if i >= max_entries {
+      return None;
+    }
+    let entry = entry.ok()?;
+    if entry.file_type().ok()?.is_file() {
+      file_names.insert(entry.file_name().into_owned());
+    }
+  }
+  Some(file_names)
 }
 
 fn resolve_path(environment: &impl Environment, path: &Path) -> Option<(PathBuf, bool)> {

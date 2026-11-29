@@ -21,6 +21,7 @@ use sys_traits::BaseFsCreateDir;
 use sys_traits::BaseFsMetadata;
 use sys_traits::BaseFsOpen;
 use sys_traits::BaseFsRead;
+use sys_traits::BaseFsReadDir;
 use sys_traits::BaseFsRemoveFile;
 use sys_traits::BaseFsRename;
 use sys_traits::BaseFsSetPermissions;
@@ -227,6 +228,15 @@ impl BaseFsOpen for RealEnvironment {
 impl BaseFsRead for RealEnvironment {
   fn base_fs_read(&self, path: &Path) -> io::Result<Cow<'static, [u8]>> {
     RealSys.base_fs_read(path)
+  }
+}
+
+impl BaseFsReadDir for RealEnvironment {
+  type ReadDirEntry = <RealSys as BaseFsReadDir>::ReadDirEntry;
+
+  fn base_fs_read_dir(&self, path: &Path) -> io::Result<Box<dyn Iterator<Item = io::Result<Self::ReadDirEntry>>>> {
+    log_debug!(self, "Reading directory: {}", path.display());
+    RealSys.base_fs_read_dir(path)
   }
 }
 
@@ -469,23 +479,6 @@ impl Environment for RealEnvironment {
     }
 
     Ok(entries)
-  }
-
-  fn dir_file_names(&self, dir_path: impl AsRef<Path>, max_entries: usize) -> io::Result<Option<HashSet<OsString>>> {
-    log_debug!(self, "Reading file names: {}", dir_path.as_ref().display());
-    let mut file_names = HashSet::new();
-    #[allow(clippy::disallowed_methods)]
-    let dir_info = fs::read_dir(dir_path)?;
-    for (i, entry) in dir_info.enumerate() {
-      if i >= max_entries {
-        return Ok(None);
-      }
-      let entry = entry?;
-      if entry.file_type()?.is_file() {
-        file_names.insert(entry.file_name());
-      }
-    }
-    Ok(Some(file_names))
   }
 
   fn try_lock_file(&self, file_path: impl AsRef<Path>) -> io::Result<Option<FileLock>> {
