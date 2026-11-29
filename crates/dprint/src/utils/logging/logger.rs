@@ -387,7 +387,7 @@ impl LoggerWriteError {
   /// Losing stderr never stops the work because it's not the command's output.
   fn exit_code(&self, closed_stdout_exit_code: Option<i32>) -> Option<i32> {
     match self.stream {
-      LoggerStreamKind::Stdout if self.is_broken_pipe() => closed_stdout_exit_code,
+      LoggerStreamKind::Stdout if self.is_closed() => closed_stdout_exit_code,
       LoggerStreamKind::Stdout => closed_stdout_exit_code.map(|_| 1),
       LoggerStreamKind::Stderr => None,
     }
@@ -395,15 +395,24 @@ impl LoggerWriteError {
 
   /// The message to report, which is `None` when the reader closed the pipe.
   fn message(&self) -> Option<String> {
-    if self.is_broken_pipe() {
+    if self.is_closed() {
       None
     } else {
       Some(format!("Error writing to {}: {:#}", self.stream, self.err))
     }
   }
 
-  fn is_broken_pipe(&self) -> bool {
-    self.err.kind() == io::ErrorKind::BrokenPipe
+  /// Whether nothing reads the output anymore.
+  fn is_closed(&self) -> bool {
+    match self.err.kind() {
+      io::ErrorKind::BrokenPipe => true,
+      // a socket that's closed before everything was read (ex. Node.js uses
+      // sockets for the output of its child processes on unix)
+      io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted => true,
+      // ERROR_PIPE_NOT_CONNECTED, which is when the reader disconnects a named
+      // pipe and has no error kind
+      _ => cfg!(windows) && self.err.raw_os_error() == Some(233),
+    }
   }
 }
 
@@ -551,6 +560,30 @@ mod test {
     assert_eq!(errors[0].stream, LoggerStreamKind::Stderr);
     assert_eq!(errors[0].exit_code(Some(20)), None);
     assert_eq!(errors[0].message(), Some("Error writing to stderr: failed".to_string()));
+  }
+
+  #[test]
+  fn closed_output_errors() {
+    fn is_closed(err: io::Error) -> bool {
+      let stream = LoggerStreamKind::Stdout;
+      LoggerWriteError { stream, err }.is_closed()
+    }
+
+    assert!(is_closed(io::ErrorKind::BrokenPipe.into()));
+    assert!(is_closed(io::ErrorKind::ConnectionReset.into()));
+    assert!(is_closed(io::ErrorKind::ConnectionAborted.into()));
+    assert_eq!(is_closed(io::Error::from_raw_os_error(233)), cfg!(windows));
+    assert!(!is_closed(io::ErrorKind::StorageFull.into()));
+  }
+
+  #[test]
+  fn exit_code_for_other_stdout_error() {
+    let err = LoggerWriteError {
+      stream: LoggerStreamKind::Stdout,
+      err: io::ErrorKind::StorageFull.into(),
+    };
+    assert_eq!(err.exit_code(Some(20)), Some(1));
+    assert_eq!(err.exit_code(None), None);
   }
 
   fn create_logger(stdout: FailingWriter, stderr: FailingWriter) -> (Logger, Arc<Mutex<Vec<LoggerWriteError>>>) {
