@@ -50,15 +50,12 @@ pub fn get_incremental_file<TEnvironment: Environment>(
 /// the project and is cleaned up along with it. Otherwise, it's stored in the
 /// cache directory with a name based on the root directory.
 fn get_incremental_file_path<TEnvironment: Environment>(base_path: &CanonicalizedPathBuf, environment: &TEnvironment) -> Option<CanonicalizedPathBuf> {
-  let file_path = get_node_modules_incremental_file_path(base_path, environment).or_else(|| {
-    let incremental_dir = get_cache_incremental_dir(environment);
+  get_node_modules_incremental_file_path(base_path, environment).or_else(|| {
+    let incremental_dir = environment.get_cache_dir().join_panic_relative("incremental");
     environment.mk_dir_all(&incremental_dir).ok()?;
-    Some(incremental_dir.join_panic_relative(format!("{}-v{}", get_base_path_key(base_path), INCREMENTAL_FILE_VERSION)))
-  })?;
-  if !environment.path_exists(&file_path) {
-    remove_legacy_incremental_file(base_path, environment);
-  }
-  Some(file_path)
+    let base_path_hash = get_bytes_hash(base_path.to_string_lossy().as_bytes());
+    Some(incremental_dir.join_panic_relative(format!("{}-v{}", base_path_hash, INCREMENTAL_FILE_VERSION)))
+  })
 }
 
 /// Gets the incremental file path in the nearest `node_modules` folder.
@@ -125,22 +122,4 @@ fn find_node_modules_parent_dir<TEnvironment: Environment>(base_path: &Canonical
       nearest = Some(dir.clone());
     }
   }
-}
-
-/// Removes the JSON incremental file that versions of dprint before the
-/// binary format stored in the cache directory, which would otherwise stay
-/// there forever since its name has no version.
-fn remove_legacy_incremental_file<TEnvironment: Environment>(base_path: &CanonicalizedPathBuf, environment: &TEnvironment) {
-  let legacy_file_path = get_cache_incremental_dir(environment).join_panic_relative(get_base_path_key(base_path));
-  if environment.path_is_file(&legacy_file_path) && environment.remove_file(&legacy_file_path).is_ok() {
-    log_debug!(environment, "Removed legacy incremental file {}.", legacy_file_path.display());
-  }
-}
-
-fn get_cache_incremental_dir<TEnvironment: Environment>(environment: &TEnvironment) -> CanonicalizedPathBuf {
-  environment.get_cache_dir().join_panic_relative("incremental")
-}
-
-fn get_base_path_key(base_path: &CanonicalizedPathBuf) -> String {
-  get_bytes_hash(base_path.to_string_lossy().as_bytes()).to_string()
 }

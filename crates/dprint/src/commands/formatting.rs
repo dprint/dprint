@@ -5616,40 +5616,6 @@ text2"
   }
 
   #[test]
-  fn should_remove_legacy_incremental_file() {
-    let environment = TestEnvironmentBuilder::with_remote_wasm_plugin()
-      .with_default_config(|c| {
-        c.add_remote_wasm_plugin();
-      })
-      .write_file("/file1.txt", "text1")
-      .initialize()
-      .build();
-    let cache_incremental_dir = environment.get_cache_dir().join_panic_relative("incremental");
-    run_test_cli(vec!["fmt"], &environment).unwrap();
-    let file_path = match environment.dir_info(&cache_incremental_dir).unwrap().as_slice() {
-      [crate::environment::DirEntry::File { path, .. }] => path.clone(),
-      entries => panic!("Expected one file: {:?}", entries),
-    };
-    let file_name = file_path.file_name().unwrap().to_string_lossy().to_string();
-    let legacy_file_path = file_path.with_file_name(file_name.strip_suffix("-v1").unwrap());
-
-    // a dprint version that stored the incremental file as JSON left it behind
-    environment.remove_file(&file_path).unwrap();
-    environment.write_file(&legacy_file_path, r#"{"pluginsHash":1,"fileHashes":[2]}"#).unwrap();
-    run_test_cli(vec!["fmt"], &environment).unwrap();
-    assert!(environment.path_exists(&file_path));
-    assert!(!environment.path_exists(&legacy_file_path));
-
-    // it's also removed when the incremental file is stored in node_modules
-    environment.write_file(&legacy_file_path, r#"{"pluginsHash":1,"fileHashes":[2]}"#).unwrap();
-    environment.mk_dir_all("/node_modules").unwrap();
-    run_test_cli(vec!["fmt"], &environment).unwrap();
-    assert!(environment.path_exists(get_node_modules_incremental_file_path("/", "")));
-    assert!(!environment.path_exists(&legacy_file_path));
-    environment.clear_logs();
-  }
-
-  #[test]
   fn should_warn_and_format_when_incremental_file_corrupt() {
     let environment = TestEnvironmentBuilder::with_remote_wasm_plugin()
       .with_default_config(|c| {
