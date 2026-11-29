@@ -5,13 +5,13 @@ use crossterm::cursor;
 use crossterm::style;
 use parking_lot::Mutex;
 use std::borrow::Cow;
+use std::io;
 use std::io::IsTerminal;
-use std::io::Stderr;
-use std::io::Stdout;
 use std::io::Write;
 use std::io::stderr;
 use std::io::stdout;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 
@@ -91,7 +91,19 @@ pub struct LoggerOptions {
   pub initial_context_name: String,
   /// Whether stdout will be read by a program.
   pub is_stdout_machine_readable: bool,
+  /// Code to exit with in the middle of the work when stdout is closed. Should
+  /// be `None` when the work has side effects, so that it's finished instead.
+  pub closed_stdout_exit_code: Option<i32>,
   pub log_level: LogLevel,
+}
+
+/// If an error other than a closed pipe occurred writing to stdout or stderr.
+static HAD_WRITE_ERROR: AtomicBool = AtomicBool::new(false);
+
+/// Whether the process should fail because some of its output was lost for a
+/// reason other than the reader closing the pipe.
+pub fn had_write_error() -> bool {
+  HAD_WRITE_ERROR.load(Ordering::Relaxed)
 }
 
 pub struct Logger {
@@ -102,29 +114,37 @@ pub struct Logger {
   log_level: AtomicU8,
   /// Where to log instead of stderr.
   sink: RwLock<Option<Arc<dyn OutputSink>>>,
+  /// Called the first time writing to a stream fails.
+  on_write_error: Box<dyn Fn(LoggerWriteError) + Send + Sync>,
 }
 
 struct LoggerState {
   last_context_name: String,
-  std_out: Stdout,
-  std_err: Stderr,
-  /// Whether stdout and stderr are terminals, which is stored because checking
-  /// it for every line is slow when lots of lines are logged.
-  is_std_out_terminal: bool,
-  is_std_err_terminal: bool,
+  std_out: LoggerStream,
+  std_err: LoggerStream,
   refresh_items: Vec<LoggerRefreshItem>,
   static_text: ConsoleStaticText,
 }
 
 impl Logger {
   pub fn new(options: &LoggerOptions) -> Self {
+    let closed_stdout_exit_code = options.closed_stdout_exit_code;
+    let std_out = stdout();
+    let std_err = stderr();
+    Self::with_streams(
+      options,
+      LoggerStream::new(LoggerStreamKind::Stdout, std_out.is_terminal(), Box::new(std_out)),
+      LoggerStream::new(LoggerStreamKind::Stderr, std_err.is_terminal(), Box::new(std_err)),
+      Box::new(move |err| handle_write_error(err, closed_stdout_exit_code)),
+    )
+  }
+
+  fn with_streams(options: &LoggerOptions, std_out: LoggerStream, std_err: LoggerStream, on_write_error: Box<dyn Fn(LoggerWriteError) + Send + Sync>) -> Self {
     Logger {
       output_lock: Mutex::new(LoggerState {
         last_context_name: options.initial_context_name.clone(),
-        std_out: stdout(),
-        std_err: stderr(),
-        is_std_out_terminal: stdout().is_terminal(),
-        is_std_err_terminal: stderr().is_terminal(),
+        std_out,
+        std_err,
         refresh_items: Vec::new(),
         static_text: ConsoleStaticText::new(|| {
           let size = get_terminal_size();
@@ -137,6 +157,7 @@ impl Logger {
       is_stdout_machine_readable: options.is_stdout_machine_readable,
       log_level: AtomicU8::new(options.log_level as u8),
       sink: Default::default(),
+      on_write_error,
     }
   }
 
@@ -174,7 +195,8 @@ impl Logger {
     // This should clear stderr before outputting stdout,
     // but it's never used in a situation where it matters
     // so for simplicitly that hasn't been implemented here
-    state.std_out.write_all(text_bytes).unwrap();
+    let result = state.std_out.write(|writer| writer.write_all(text_bytes));
+    self.handle_write_result(result);
   }
 
   /// Don't ever call this directly. It's only used by the macro, which
@@ -235,7 +257,7 @@ impl Logger {
     if !output_text.ends_with('\n') {
       output_text.push('\n');
     }
-    let is_terminal = if is_std_out { state.is_std_out_terminal } else { state.is_std_err_terminal };
+    let is_terminal = if is_std_out { state.std_out.is_terminal } else { state.std_err.is_terminal };
     // only check for raw mode when the stream is a terminal because that check
     // opens the console on windows, which is slow to do for every line
     let is_raw_terminal = is_terminal && is_raw_mode_enabled();
@@ -247,13 +269,13 @@ impl Logger {
       if !output_text.is_empty() {
         // render the stderr clear first
         if !stderr_text.is_empty() {
-          write!(state.std_err, "{}", stderr_text).unwrap();
-          state.std_err.flush().unwrap();
+          let result = state.std_err.write(|writer| writer.write_all(stderr_text.as_bytes()));
+          self.handle_write_result(result);
           stderr_text.clear();
         }
         // now output stdout
-        write!(state.std_out, "{}", output_text).unwrap();
-        state.std_out.flush().unwrap();
+        let result = state.std_out.write(|writer| writer.write_all(output_text.as_bytes()));
+        self.handle_write_result(result);
       }
     } else {
       stderr_text.push_str(&output_text);
@@ -267,8 +289,8 @@ impl Logger {
     }
 
     if !stderr_text.is_empty() {
-      write!(state.std_err, "{}", stderr_text).unwrap();
-      state.std_err.flush().unwrap();
+      let result = state.std_err.write(|writer| writer.write_all(stderr_text.as_bytes()));
+      self.handle_write_result(result);
     }
   }
 
@@ -299,28 +321,137 @@ impl Logger {
     let mut state = self.output_lock.lock();
 
     // hide the cursor if showing a refresh item for the first time
-    if state.refresh_items.is_empty() {
-      state.std_err.queue(cursor::Hide).unwrap();
-    }
+    let hide_cursor = state.refresh_items.is_empty();
 
     update_refresh_items(&mut state.refresh_items);
 
     let size = state.static_text.console_size();
-    if let Some(text) = self.render_draw_items(&mut state, size) {
-      state.std_err.queue(style::Print(text)).unwrap();
-    }
+    let text = self.render_draw_items(&mut state, size);
 
     // show the cursor if no longer showing a refresh item
-    if state.refresh_items.is_empty() {
-      state.std_err.queue(cursor::Show).unwrap();
-    }
-    state.std_err.flush().unwrap();
+    let show_cursor = state.refresh_items.is_empty();
+
+    let result = state.std_err.write(|writer| {
+      if hide_cursor {
+        writer.queue(cursor::Hide)?;
+      }
+      if let Some(text) = text {
+        writer.queue(style::Print(text))?;
+      }
+      if show_cursor {
+        writer.queue(cursor::Show)?;
+      }
+      Ok(())
+    });
+    self.handle_write_result(result);
   }
 
   fn render_draw_items(&self, state: &mut LoggerState, size: ConsoleSize) -> Option<String> {
     let text_items = state.refresh_items.iter().flat_map(|item| item.text_items.iter());
     let text_items = text_items.map(|i| i.as_static_text_item()).collect::<Vec<_>>();
     state.static_text.render_items_with_size(text_items.iter(), size)
+  }
+
+  fn handle_write_result(&self, result: Result<(), LoggerWriteError>) {
+    if let Err(err) = result {
+      (self.on_write_error)(err);
+    }
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoggerStreamKind {
+  Stdout,
+  Stderr,
+}
+
+impl std::fmt::Display for LoggerStreamKind {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      LoggerStreamKind::Stdout => f.write_str("stdout"),
+      LoggerStreamKind::Stderr => f.write_str("stderr"),
+    }
+  }
+}
+
+/// An error writing to stdout or stderr.
+#[derive(Debug)]
+struct LoggerWriteError {
+  stream: LoggerStreamKind,
+  err: io::Error,
+}
+
+impl LoggerWriteError {
+  /// The code to exit the process with right now, or `None` to keep going.
+  ///
+  /// Losing stderr never stops the work because it's not the command's output.
+  fn exit_code(&self, closed_stdout_exit_code: Option<i32>) -> Option<i32> {
+    match self.stream {
+      LoggerStreamKind::Stdout if self.is_broken_pipe() => closed_stdout_exit_code,
+      LoggerStreamKind::Stdout => closed_stdout_exit_code.map(|_| 1),
+      LoggerStreamKind::Stderr => None,
+    }
+  }
+
+  /// The message to report, which is `None` when the reader closed the pipe.
+  fn message(&self) -> Option<String> {
+    if self.is_broken_pipe() {
+      None
+    } else {
+      Some(format!("Error writing to {}: {:#}", self.stream, self.err))
+    }
+  }
+
+  fn is_broken_pipe(&self) -> bool {
+    self.err.kind() == io::ErrorKind::BrokenPipe
+  }
+}
+
+/// Reports the error, then exits when that's safe in order to stop work that
+/// only exists to produce output (ex. `dprint check --list-different | head -1`).
+/// Otherwise, the work continues without the stream because exiting could leave
+/// a file that's being written on another thread truncated.
+fn handle_write_error(err: LoggerWriteError, closed_stdout_exit_code: Option<i32>) {
+  if let Some(message) = err.message() {
+    HAD_WRITE_ERROR.store(true, Ordering::Relaxed);
+    // stderr might be what failed, so ignore an error writing this
+    let _ = writeln!(stderr(), "{}", message);
+  }
+  if let Some(exit_code) = err.exit_code(closed_stdout_exit_code) {
+    std::process::exit(exit_code);
+  }
+}
+
+/// Stdout or stderr, which ignores writes after one fails.
+struct LoggerStream {
+  kind: LoggerStreamKind,
+  /// Stored because checking this for every line is slow when lots of lines
+  /// are logged.
+  is_terminal: bool,
+  is_failed: bool,
+  writer: Box<dyn Write + Send>,
+}
+
+impl LoggerStream {
+  fn new(kind: LoggerStreamKind, is_terminal: bool, writer: Box<dyn Write + Send>) -> Self {
+    Self {
+      kind,
+      is_terminal,
+      is_failed: false,
+      writer,
+    }
+  }
+
+  /// Writes with the provided function, then flushes.
+  fn write(&mut self, write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> Result<(), LoggerWriteError> {
+    if self.is_failed {
+      return Ok(());
+    }
+    let result = write(&mut self.writer).and_then(|_| self.writer.flush());
+    result.map_err(|err| {
+      self.is_failed = true;
+      LoggerWriteError { stream: self.kind, err }
+    })
   }
 }
 
@@ -367,5 +498,108 @@ pub fn get_sink_text<'a>(text: &'a str, context_name: &str) -> Cow<'a, str> {
     Cow::Borrowed(text)
   } else {
     Cow::Owned(format!("[{}] {}", context_name, text))
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use std::io;
+  use std::io::Write;
+  use std::sync::Arc;
+
+  use parking_lot::Mutex;
+
+  use super::*;
+
+  #[test]
+  fn stops_writing_stdout_after_broken_pipe() {
+    let stdout = FailingWriter::new(io::ErrorKind::BrokenPipe);
+    let stderr = FailingWriter::new(io::ErrorKind::Other);
+    let (logger, errors) = create_logger(stdout.clone(), stderr.clone());
+
+    logger.log("first", "dprint");
+    logger.log("second", "dprint");
+    logger.log_machine_readable(b"third");
+
+    // only the first write was attempted and stderr wasn't used
+    assert_eq!(stdout.write_count(), 1);
+    assert_eq!(stderr.write_count(), 0);
+    let errors = errors.lock();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].stream, LoggerStreamKind::Stdout);
+    // exits quietly
+    assert_eq!(errors[0].exit_code(Some(20)), Some(20));
+    assert_eq!(errors[0].message(), None);
+    // a command that writes files needs to finish
+    assert_eq!(errors[0].exit_code(None), None);
+  }
+
+  #[test]
+  fn reports_other_write_errors() {
+    let stdout = FailingWriter::new(io::ErrorKind::BrokenPipe);
+    let stderr = FailingWriter::new(io::ErrorKind::PermissionDenied);
+    let (logger, errors) = create_logger(stdout.clone(), stderr.clone());
+
+    logger.log_stderr_with_context(LogLevel::Info, "first", "dprint");
+    logger.log_stderr_with_context(LogLevel::Info, "second", "dprint");
+    logger.set_refresh_item(LoggerRefreshItemKind::ProgressBars, vec![LoggerTextItem::Text("progress".to_string())]);
+
+    assert_eq!(stdout.write_count(), 0);
+    assert_eq!(stderr.write_count(), 1);
+    let errors = errors.lock();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].stream, LoggerStreamKind::Stderr);
+    assert_eq!(errors[0].exit_code(Some(20)), None);
+    assert_eq!(errors[0].message(), Some("Error writing to stderr: failed".to_string()));
+  }
+
+  fn create_logger(stdout: FailingWriter, stderr: FailingWriter) -> (Logger, Arc<Mutex<Vec<LoggerWriteError>>>) {
+    let errors: Arc<Mutex<Vec<LoggerWriteError>>> = Default::default();
+    let logger = Logger::with_streams(
+      &LoggerOptions {
+        initial_context_name: "dprint".to_string(),
+        is_stdout_machine_readable: false,
+        closed_stdout_exit_code: None,
+        log_level: LogLevel::Info,
+      },
+      LoggerStream::new(LoggerStreamKind::Stdout, false, Box::new(stdout)),
+      LoggerStream::new(LoggerStreamKind::Stderr, false, Box::new(stderr)),
+      Box::new({
+        let errors = errors.clone();
+        move |err| errors.lock().push(err)
+      }),
+    );
+    (logger, errors)
+  }
+
+  /// A writer that fails every write with the provided error kind.
+  #[derive(Clone)]
+  struct FailingWriter {
+    kind: io::ErrorKind,
+    write_count: Arc<Mutex<usize>>,
+  }
+
+  impl FailingWriter {
+    fn new(kind: io::ErrorKind) -> Self {
+      Self {
+        kind,
+        write_count: Default::default(),
+      }
+    }
+
+    fn write_count(&self) -> usize {
+      *self.write_count.lock()
+    }
+  }
+
+  impl Write for FailingWriter {
+    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+      *self.write_count.lock() += 1;
+      Err(io::Error::new(self.kind, "failed"))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+      Ok(())
+    }
   }
 }

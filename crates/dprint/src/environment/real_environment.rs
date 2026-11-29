@@ -78,6 +78,7 @@ static CACHED_HOME_DIR: OnceCell<Option<CanonicalizedPathBuf>> = OnceCell::new()
 pub struct RealEnvironmentOptions {
   pub log_level: LogLevel,
   pub is_stdout_machine_readable: bool,
+  pub closed_stdout_exit_code: Option<i32>,
 }
 
 #[derive(Clone)]
@@ -95,6 +96,7 @@ impl RealEnvironment {
     let logger = Arc::new(Logger::new(&LoggerOptions {
       initial_context_name: "dprint".to_string(),
       is_stdout_machine_readable: options.is_stdout_machine_readable,
+      closed_stdout_exit_code: options.closed_stdout_exit_code,
       log_level: options.log_level,
     }));
     let progress_bars = ProgressBarsCell::new(ProgressBars::new(&logger).map(Arc::new));
@@ -176,6 +178,7 @@ impl RealEnvironment {
     let env = RealEnvironment::new(RealEnvironmentOptions {
       log_level: LogLevel::Info,
       is_stdout_machine_readable: false,
+      closed_stdout_exit_code: None,
     })
     .unwrap();
 
@@ -1176,6 +1179,7 @@ mod test {
     let environment = RealEnvironment::new(RealEnvironmentOptions {
       log_level: LogLevel::Info,
       is_stdout_machine_readable: false,
+      closed_stdout_exit_code: None,
     })
     .unwrap();
     let temp_dir = tempfile::tempdir().unwrap();
