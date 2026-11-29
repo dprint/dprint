@@ -54,9 +54,13 @@ pub(crate) fn read_terminal_key_press() -> Result<Event> {
     terminal::enable_raw_mode()?;
   }
 
-  let result = read_key_press_or_resize(&mut CrosstermEvents);
+  let result = read_unless_terminal_closed(|| read_key_press_or_resize(&mut CrosstermEvents));
   if !was_raw_mode_enabled {
-    terminal::disable_raw_mode()?;
+    let disable_result = terminal::disable_raw_mode();
+    // prefer the error from reading because this also fails when the terminal is closed
+    if result.is_ok() {
+      disable_result?;
+    }
   }
   match result {
     Ok(Event::Key(KeyEvent {
@@ -71,6 +75,164 @@ pub(crate) fn read_terminal_key_press() -> Result<Event> {
       state,
     })),
     _ => Ok(result?),
+  }
+}
+
+#[cfg(not(unix))]
+fn read_unless_terminal_closed(read: impl FnOnce() -> Result<Event>) -> Result<Event> {
+  read()
+}
+
+/// Reads on another thread in order to error when the terminal is closed.
+///
+/// Crossterm ignores the end of the input and errors reading it, so its read
+/// never returns and uses all of a core once the terminal is closed. Usually
+/// SIGHUP ends the process then, but that can be ignored (ex. `nohup`) or not
+/// be sent because it's not the process' controlling terminal.
+#[cfg(unix)]
+fn read_unless_terminal_closed(read: impl FnOnce() -> Result<Event> + Send + 'static) -> Result<Event> {
+  use std::os::fd::AsFd;
+
+  let stdin = io::stdin();
+  if stdin.is_terminal() {
+    unix::read_unless_closed(stdin.as_fd(), read)
+  } else {
+    // this is what crossterm reads from in this case
+    #[allow(clippy::disallowed_methods)]
+    let tty = std::fs::File::open("/dev/tty")?;
+    unix::read_unless_closed(tty.as_fd(), read)
+  }
+}
+
+#[cfg(unix)]
+mod unix {
+  use std::io;
+  use std::io::Write;
+  use std::os::fd::AsRawFd;
+  use std::os::fd::BorrowedFd;
+
+  use anyhow::Result;
+  use anyhow::anyhow;
+  use anyhow::bail;
+
+  /// Runs the read on another thread, which is abandoned when the terminal is
+  /// closed before it's done because there's no way to interrupt it.
+  pub fn read_unless_closed<T: Send + 'static>(terminal: BorrowedFd, read: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    // don't start a read that would never finish
+    if is_closed(poll(&mut [poll_fd(terminal.as_raw_fd(), 0)], 0)?[0]) {
+      bail!("The terminal was closed.");
+    }
+
+    let (done_reader, mut done_writer) = io::pipe()?;
+    let thread = std::thread::Builder::new().spawn(move || {
+      let result = read();
+      // not left to dropping the writer because a process started at the same
+      // time could have inherited it on platforms that can't prevent that
+      let _ = done_writer.write_all(&[0]);
+      result
+    })?;
+    let mut fds = [poll_fd(done_reader.as_raw_fd(), libc::POLLIN), poll_fd(terminal.as_raw_fd(), 0)];
+    loop {
+      let [done, terminal] = poll(&mut fds, -1)?;
+      if done != 0 {
+        return thread.join().map_err(|_| anyhow!("Panicked reading the terminal."))?;
+      }
+      if is_closed(terminal) {
+        bail!("The terminal was closed.");
+      }
+      if terminal != 0 {
+        // some platforms can't poll a terminal device (ex. /dev/tty on macOS),
+        // so stop watching it, which a negative file descriptor does
+        fds[1].fd = -1;
+      }
+    }
+  }
+
+  fn is_closed(events: libc::c_short) -> bool {
+    events & (libc::POLLHUP | libc::POLLERR) != 0
+  }
+
+  fn poll_fd(fd: libc::c_int, events: libc::c_short) -> libc::pollfd {
+    libc::pollfd { fd, events, revents: 0 }
+  }
+
+  /// Gets what happened to each of the file descriptors. Being closed is
+  /// always included even when it's not asked for.
+  fn poll<const N: usize>(fds: &mut [libc::pollfd; N], timeout_ms: libc::c_int) -> io::Result<[libc::c_short; N]> {
+    loop {
+      // SAFETY: the pointer and length are of an array that outlives the call
+      let result = unsafe { libc::poll(fds.as_mut_ptr(), N as libc::nfds_t, timeout_ms) };
+      if result >= 0 {
+        return Ok(fds.map(|fd| fd.revents));
+      }
+      let err = io::Error::last_os_error();
+      // ex. the terminal was resized
+      if err.kind() != io::ErrorKind::Interrupted {
+        return Err(err);
+      }
+    }
+  }
+
+  #[cfg(test)]
+  mod test {
+    use std::os::fd::AsFd;
+    use std::os::fd::FromRawFd;
+    use std::os::fd::OwnedFd;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn returns_what_was_read() {
+      let (_controller, terminal) = open_terminal();
+      assert_eq!(read_unless_closed(terminal.as_fd(), || Ok(1)).unwrap(), 1);
+      let result = read_unless_closed::<()>(terminal.as_fd(), || bail!("failed"));
+      assert_eq!(result.unwrap_err().to_string(), "failed");
+    }
+
+    #[test]
+    fn errors_when_closed_while_reading() {
+      let (controller, terminal) = open_terminal();
+      let (started_sender, started_receiver) = mpsc::channel();
+      let close_thread = std::thread::spawn(move || {
+        started_receiver.recv().unwrap();
+        // give it time to start waiting
+        std::thread::sleep(Duration::from_millis(50));
+        drop(controller);
+      });
+      // like crossterm, this never returns
+      let (_sender, receiver) = mpsc::channel::<()>();
+      let result = read_unless_closed(terminal.as_fd(), move || {
+        started_sender.send(()).unwrap();
+        Ok(receiver.recv()?)
+      });
+      assert_eq!(result.unwrap_err().to_string(), "The terminal was closed.");
+      close_thread.join().unwrap();
+    }
+
+    #[test]
+    fn does_not_read_when_already_closed() {
+      let (controller, terminal) = open_terminal();
+      drop(controller);
+      let result = read_unless_closed::<()>(terminal.as_fd(), || unreachable!());
+      assert_eq!(result.unwrap_err().to_string(), "The terminal was closed.");
+    }
+
+    fn open_terminal() -> (OwnedFd, OwnedFd) {
+      let mut controller = -1;
+      let mut terminal = -1;
+      // SAFETY: the out pointers are valid and the other arguments may be null
+      let result = unsafe { libc::openpty(&mut controller, &mut terminal, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+      assert_eq!(result, 0, "{}", io::Error::last_os_error());
+      for fd in [controller, terminal] {
+        // SAFETY: the file descriptor is open. This prevents processes other
+        // tests start from keeping the terminal open
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) }, 0);
+      }
+      // SAFETY: nothing else owns these
+      unsafe { (OwnedFd::from_raw_fd(controller), OwnedFd::from_raw_fd(terminal)) }
+    }
   }
 }
 
