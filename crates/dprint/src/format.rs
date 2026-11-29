@@ -17,6 +17,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 use thiserror::Error;
@@ -534,6 +537,16 @@ const SLOW_FORMAT_DURATION: Duration = Duration::from_secs(10);
 /// keeps the permits meaningful (ex. when they're reduced to throttle the cpu).
 const MAX_BATCH_DURATION: Duration = Duration::from_millis(100);
 
+/// How many batches to run at the same time when most of their time is spent
+/// reading files.
+///
+/// On macOS, threads opening files contend with each other to the point where
+/// more of them than this is slower.
+const MAX_READ_BOUND_BATCHES: Option<usize> = if cfg!(target_os = "macos") { Some(4) } else { None };
+
+/// The amount of files to read before deciding what most of the time is spent on.
+const MIN_READ_BOUND_FILES: usize = 64;
+
 /// A file to format in a batch (see `run_batches`).
 #[derive(Clone)]
 struct BatchFile {
@@ -596,6 +609,11 @@ async fn run_batches<F, TEnvironment: Environment>(
     files: Mutex::new(options.files.into()),
     stop: AtomicFlag::default(),
     error_count: AtomicCounter::default(),
+    max_read_bound_batches: MAX_READ_BOUND_BATCHES,
+    running_count: AtomicUsize::new(0),
+    file_count: AtomicUsize::new(0),
+    read_nanos: AtomicU64::new(0),
+    total_nanos: AtomicU64::new(0),
   });
   let skip_stable_format = options.ensure_stable_format.0 && context.plugins_skip_stable_format();
   let mut handles = Vec::new();
@@ -609,7 +627,7 @@ async fn run_batches<F, TEnvironment: Environment>(
     if remaining_count == 0 {
       break;
     }
-    if running_count.get() >= remaining_count {
+    if running_count.get() >= remaining_count || queue.has_enough_batches(running_count.get()) {
       // there's a batch for each file that's left (ex. when there are only a
       // few files), so wait for one to finish instead of creating another
       // instance of the plugin
@@ -707,6 +725,15 @@ async fn run_batch<F, TEnvironment: Environment>(
 
 /// The files left to format in batches.
 struct BatchQueue {
+  /// See `MAX_READ_BOUND_BATCHES`.
+  max_read_bound_batches: Option<usize>,
+  /// The number of batches taking files.
+  running_count: AtomicUsize,
+  file_count: AtomicUsize,
+  /// The time all the batches spent reading files.
+  read_nanos: AtomicU64,
+  /// The time all the batches spent on files, including reading them.
+  total_nanos: AtomicU64,
   files: Mutex<VecDeque<BatchFile>>,
   /// Raised when a file says to stop formatting (see `RunForFilePathError::Stop`).
   stop: AtomicFlag,
@@ -717,6 +744,26 @@ struct BatchQueue {
 impl BatchQueue {
   fn len(&self) -> usize {
     self.files.lock().len()
+  }
+
+  /// Gets whether more batches would only slow down the others.
+  fn has_enough_batches(&self, batch_count: usize) -> bool {
+    self.max_read_bound_batches.is_some_and(|max| batch_count >= max)
+      && self.file_count.load(Ordering::Relaxed) >= MIN_READ_BOUND_FILES
+      && self.read_nanos.load(Ordering::Relaxed) * 2 > self.total_nanos.load(Ordering::Relaxed)
+  }
+
+  /// Gets whether a batch should stop so that fewer of them are running, which
+  /// is no longer counted as running when this is `true`.
+  fn try_leave(&self) -> bool {
+    let mut count = self.running_count.load(Ordering::Relaxed);
+    while count > 0 && self.has_enough_batches(count - 1) {
+      match self.running_count.compare_exchange(count, count - 1, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => return true,
+        Err(current) => count = current,
+      }
+    }
+    false
   }
 
   fn pop(&self) -> Option<BatchFile> {
@@ -756,12 +803,30 @@ where
       return Ok(());
     }
 
+    self.queue.running_count.fetch_add(1, Ordering::Relaxed);
+    let mut left = false;
     let end_instant = Instant::now() + MAX_BATCH_DURATION;
     while !self.queue.stop.is_raised() && Instant::now() < end_instant {
+      if self.queue.try_leave() {
+        left = true;
+        break;
+      }
       let Some(file) = self.queue.pop() else {
         break;
       };
-      self.run_file(format, file)?;
+      let start_instant = Instant::now();
+      let result = self.run_file(format, file);
+      if self.queue.max_read_bound_batches.is_some() {
+        self.queue.file_count.fetch_add(1, Ordering::Relaxed);
+        self.queue.total_nanos.fetch_add(start_instant.elapsed().as_nanos() as u64, Ordering::Relaxed);
+      }
+      if result.is_err() {
+        self.queue.running_count.fetch_sub(1, Ordering::Relaxed);
+        return result;
+      }
+    }
+    if !left {
+      self.queue.running_count.fetch_sub(1, Ordering::Relaxed);
     }
     Ok(())
   }
@@ -800,7 +865,11 @@ where
 
   fn format_file(&self, format: &mut FormatThreadFormatter, file: &BatchFile) -> Result<()> {
     let file_path = file.path.as_path();
+    let start_instant = Instant::now();
     let file_text = self.environment.read_file_bytes(file_path)?;
+    if self.queue.max_read_bound_batches.is_some() {
+      self.queue.read_nanos.fetch_add(start_instant.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     if let Some(incremental_file) = &self.incremental_file
       && incremental_file.is_file_known_formatted(&file_text)
     {
@@ -1063,6 +1132,33 @@ mod test {
 
   use super::*;
   use crate::utils::Semaphore;
+
+  #[test]
+  fn batches_leave_only_when_bound_by_reading() {
+    let new_queue = |max_read_bound_batches: Option<usize>, file_count: usize, read_nanos: u64| BatchQueue {
+      max_read_bound_batches,
+      running_count: AtomicUsize::new(6),
+      file_count: AtomicUsize::new(file_count),
+      read_nanos: AtomicU64::new(read_nanos),
+      total_nanos: AtomicU64::new(100),
+      files: Default::default(),
+      stop: AtomicFlag::default(),
+      error_count: AtomicCounter::default(),
+    };
+    let leave_count = |queue: BatchQueue| (0..10).filter(|_| queue.try_leave()).count();
+    // leaves until only the max are left
+    assert_eq!(leave_count(new_queue(Some(4), MIN_READ_BOUND_FILES, 51)), 2);
+    // mostly formatting
+    assert_eq!(leave_count(new_queue(Some(4), MIN_READ_BOUND_FILES, 50)), 0);
+    // doesn't know yet
+    assert_eq!(leave_count(new_queue(Some(4), MIN_READ_BOUND_FILES - 1, 51)), 0);
+    // not limited on this platform
+    assert_eq!(leave_count(new_queue(None, MIN_READ_BOUND_FILES, 51)), 0);
+    // another batch isn't started when there are enough
+    let queue = new_queue(Some(4), MIN_READ_BOUND_FILES, 51);
+    assert!(queue.has_enough_batches(4));
+    assert!(!queue.has_enough_batches(3));
+  }
 
   #[test]
   fn should_get_line_range_byte_range() {
