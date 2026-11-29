@@ -119,7 +119,7 @@ mod unix {
   /// closed before it's done because there's no way to interrupt it.
   pub fn read_unless_closed<T: Send + 'static>(terminal: BorrowedFd, read: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     // don't start a read that would never finish
-    if is_closed(poll(&mut [poll_fd(terminal.as_raw_fd(), 0)], 0)?[0]) {
+    if is_closed(poll(&mut [poll_fd(terminal.as_raw_fd(), libc::POLLHUP)], 0)?[0]) {
       bail!("The terminal was closed.");
     }
 
@@ -131,7 +131,7 @@ mod unix {
       let _ = done_writer.write_all(&[0]);
       result
     })?;
-    let mut fds = [poll_fd(done_reader.as_raw_fd(), libc::POLLIN), poll_fd(terminal.as_raw_fd(), 0)];
+    let mut fds = [poll_fd(done_reader.as_raw_fd(), libc::POLLIN), poll_fd(terminal.as_raw_fd(), libc::POLLHUP)];
     loop {
       let [done, terminal] = poll(&mut fds, -1)?;
       if done != 0 {
@@ -156,8 +156,9 @@ mod unix {
     libc::pollfd { fd, events, revents: 0 }
   }
 
-  /// Gets what happened to each of the file descriptors. Being closed is
-  /// always included even when it's not asked for.
+  /// Gets what happened to each of the file descriptors. Ask for `POLLHUP` even
+  /// though POSIX says it's always included, because macOS doesn't watch a file
+  /// descriptor that nothing is asked for of.
   fn poll<const N: usize>(fds: &mut [libc::pollfd; N], timeout_ms: libc::c_int) -> io::Result<[libc::c_short; N]> {
     loop {
       // SAFETY: the pointer and length are of an array that outlives the call
@@ -203,10 +204,16 @@ mod unix {
       });
       // like crossterm, this never returns
       let (_sender, receiver) = mpsc::channel::<()>();
-      let result = read_unless_closed(terminal.as_fd(), move || {
-        started_sender.send(()).unwrap();
-        Ok(receiver.recv()?)
+      let (result_sender, result_receiver) = mpsc::channel();
+      std::thread::spawn(move || {
+        let result = read_unless_closed(terminal.as_fd(), move || {
+          started_sender.send(()).unwrap();
+          Ok(receiver.recv()?)
+        });
+        result_sender.send(result).unwrap();
       });
+      // fail instead of hanging when it doesn't notice
+      let result = result_receiver.recv_timeout(Duration::from_secs(30)).unwrap();
       assert_eq!(result.unwrap_err().to_string(), "The terminal was closed.");
       close_thread.join().unwrap();
     }
