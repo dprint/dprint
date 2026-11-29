@@ -231,13 +231,18 @@ pub fn glob(environment: &impl Environment, mut opts: GlobOptions) -> Result<Glo
         shebangs,
       },
     ));
-    for _ in 0..read_dir_thread_count {
-      let read_dir_runner = read_dir_runner.clone();
-      dprint_core::async_runtime::spawn_blocking(move || read_dir_runner.run());
-    }
-
     // run the glob matching on the current thread (it communicates with the reader threads)
-    let mut glob_matching_processor = GlobMatchingProcessor::new(shared_state);
+    let mut glob_matching_processor = GlobMatchingProcessor::new(
+      shared_state,
+      ReaderThreads {
+        max_count: read_dir_thread_count,
+        count: 0,
+        start: Box::new(move || {
+          let read_dir_runner = read_dir_runner.clone();
+          dprint_core::async_runtime::spawn_blocking(move || read_dir_runner.run());
+        }),
+      },
+    );
     let results = glob_matching_processor.run()?;
     output.file_paths.extend(results.file_paths);
     output.shebang_lines.extend(results.shebang_lines);
@@ -992,17 +997,36 @@ fn is_system_volume_error(dir_path: &Path, err: &std::io::Error) -> bool {
     && matches!(dir_path.file_name().and_then(|f| f.to_str()), Some("System Volume Information"))
 }
 
+/// The threads reading directories, which are started as there's more to read
+/// because starting all of them takes longer than reading a few directories.
+struct ReaderThreads {
+  max_count: usize,
+  count: usize,
+  start: Box<dyn Fn()>,
+}
+
+impl ReaderThreads {
+  pub fn ensure_started(&mut self, pending_dir_count: usize) {
+    while self.count < pending_dir_count.min(self.max_count) {
+      (self.start)();
+      self.count += 1;
+    }
+  }
+}
+
 struct GlobMatchingProcessor {
   shared_state: Arc<SharedState>,
+  reader_threads: ReaderThreads,
 }
 
 impl GlobMatchingProcessor {
-  pub fn new(shared_state: Arc<SharedState>) -> Self {
-    Self { shared_state }
+  pub fn new(shared_state: Arc<SharedState>, reader_threads: ReaderThreads) -> Self {
+    Self { shared_state, reader_threads }
   }
 
   pub fn run(&mut self) -> Result<GlobOutput> {
     let mut output = GlobOutput::default();
+    self.reader_threads.ensure_started(1); // for the start directory
 
     loop {
       let mut pending_dirs = Vec::new();
@@ -1036,14 +1060,18 @@ impl GlobMatchingProcessor {
     }
   }
 
-  fn push_pending_dirs(&self, pending_dirs: Vec<PathBuf>) {
+  fn push_pending_dirs(&mut self, pending_dirs: Vec<PathBuf>) {
     if pending_dirs.is_empty() {
       return; // nothing new to read; don't bother waking the readers
     }
     let (lock, cvar) = &self.shared_state.inner;
     let mut state = lock.lock();
     state.pending_dirs.extend(pending_dirs);
+    let pending_dir_count = state.pending_dirs.len();
     cvar.notify_all();
+    drop(state);
+    // the ones already started might be busy, so don't count on them
+    self.reader_threads.ensure_started(pending_dir_count);
   }
 
   fn get_next_entries(&self) -> Result<Option<Vec<Vec<DirEntries>>>> {
