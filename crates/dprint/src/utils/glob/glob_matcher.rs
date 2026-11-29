@@ -93,9 +93,7 @@ impl GlobMatcher {
       arg_include_matcher: match arg_includes {
         Some(includes) => Some(ArgIncludeMatcher {
           include: build_include_matcher(&includes, opts, &base_dir)?,
-          // change the arg includes to go to the deepest base in order to make it
-          // easier what directories should be ignored for traversal
-          includes: includes.into_iter().map(|p| p.into_deepest_base()).collect(),
+          traversal: TraversalMatcher::new(includes),
         }),
         None => None,
       },
@@ -193,11 +191,10 @@ impl GlobMatcher {
   pub fn is_dir_ignored(&self, path: impl AsRef<Path>) -> ExcludeMatchDetail {
     let path = path.as_ref();
     if path.starts_with(&self.base_dir) {
-      if let Some(include) = &self.arg_include_matcher {
-        let has_any_dir = include.includes.iter().any(|base_pattern| base_pattern.matches_dir_for_traversal(path));
-        if !has_any_dir {
-          return ExcludeMatchDetail::Excluded;
-        }
+      if let Some(include) = &self.arg_include_matcher
+        && !include.traversal.matches_dir(path)
+      {
+        return ExcludeMatchDetail::Excluded;
       }
 
       let path = path.strip_prefix(&self.base_dir).unwrap();
@@ -213,12 +210,64 @@ impl GlobMatcher {
   }
 }
 
-/// The arg include matcher additionally keeps the include patterns around so
-/// that directory traversal can be pruned (see `is_dir_ignored`).
+/// The arg include matcher additionally knows which directories the includes
+/// could match in so that directory traversal can be pruned (see `is_dir_ignored`).
 #[derive(Debug)]
 struct ArgIncludeMatcher {
   include: IncludeMatcher,
-  includes: Vec<GlobPattern>,
+  traversal: TraversalMatcher,
+}
+
+/// Matches the directories a traversal needs to descend into in order to find
+/// what the patterns match.
+///
+/// This gives the same result as `GlobPattern::matches_dir_for_traversal` on
+/// each pattern, but the cost doesn't depend on the number of non-glob patterns
+/// because there may be thousands of them (ex. `--staged`) and the directories
+/// of each one get checked.
+#[derive(Debug)]
+struct TraversalMatcher {
+  /// The directories that contain what the non-glob patterns name, along with
+  /// all the ancestors of those directories.
+  literal_dirs: HashSet<PathBuf>,
+  patterns: Vec<GlobPattern>,
+}
+
+impl TraversalMatcher {
+  fn new(patterns: Vec<GlobPattern>) -> Self {
+    let mut result = Self {
+      literal_dirs: HashSet::new(),
+      patterns: Vec::new(),
+    };
+    for pattern in patterns {
+      // go to the deepest base in order to make it easier to tell what
+      // directories should be ignored for traversal
+      let pattern = pattern.into_deepest_base();
+      if pattern.is_negated() {
+        continue; // never causes a directory to be traversed
+      }
+      if is_pattern(&pattern.relative_pattern) {
+        result.patterns.push(pattern);
+      } else {
+        // only the last component remains, so no directory below the base matches
+        result.add_literal_dir(pattern.base_dir.as_ref());
+      }
+    }
+    result
+  }
+
+  fn add_literal_dir(&mut self, dir: &Path) {
+    for dir in dir.ancestors() {
+      if self.literal_dirs.contains(dir) {
+        break; // the ancestors were added along with it
+      }
+      self.literal_dirs.insert(dir.to_path_buf());
+    }
+  }
+
+  fn matches_dir(&self, dir: &Path) -> bool {
+    self.literal_dirs.contains(dir) || self.patterns.iter().any(|pattern| pattern.matches_dir_for_traversal(dir))
+  }
 }
 
 /// Matches include patterns, with literal (non-glob) paths pulled into a hash
@@ -936,5 +985,58 @@ mod test {
     assert!(glob_matcher.matches("\\?\\UNC\\wsl$\\Ubuntu\\home\\david\\match.ts"));
     assert!(glob_matcher.matches("\\?\\UNC\\wsl$\\Ubuntu\\home\\david\\dir\\other.ts"));
     assert!(!glob_matcher.matches("\\?\\UNC\\wsl$\\Ubuntu\\home\\david\\no-match.ts"));
+  }
+
+  #[test]
+  fn traversal_matcher_same_as_checking_each_pattern() {
+    let base_dir = CanonicalizedPathBuf::new_for_testing("/base");
+    let patterns = [
+      "a.ts",
+      "./a.ts",
+      "./sub/a.ts",
+      "sub/deep/a.ts",
+      "./sub/deep/er/a.ts",
+      "sub/",
+      "./",
+      "",
+      r"./routes/\[id\]/a.ts",
+      r"./routes/\[id\].ts",
+      "**",
+      "**/*.ts",
+      "./sub/*.ts",
+      "sub/**/a.ts",
+      "./sub/*/deep/a.ts",
+      "!./sub/a.ts",
+      "!sub/**",
+    ];
+    let dirs = [
+      "/base",
+      "/base/a.ts",
+      "/base/sub",
+      "/base/SUB",
+      "/base/sub/a.ts",
+      "/base/sub/deep",
+      "/base/sub/deep/er",
+      "/base/sub/deep/er/a.ts",
+      "/base/sub/other/deep",
+      "/base/routes",
+      "/base/routes/[id]",
+      "/base/routes/[id].ts",
+      "/base/routes/[id]/sub",
+      "/base/other",
+      "/base/subs",
+    ];
+    for first in patterns {
+      for second in patterns {
+        let patterns = GlobPattern::new_vec(vec![first.to_string(), second.to_string()], base_dir.clone());
+        let matcher = TraversalMatcher::new(patterns.clone());
+        let deepest_patterns = patterns.into_iter().map(|p| p.into_deepest_base()).collect::<Vec<_>>();
+        for dir in dirs {
+          let dir = CanonicalizedPathBuf::new_for_testing(dir);
+          let expected = deepest_patterns.iter().any(|p| p.matches_dir_for_traversal(dir.as_ref()));
+          assert_eq!(matcher.matches_dir(dir.as_ref()), expected, "patterns: {first:?}, {second:?}, dir: {dir:?}");
+        }
+      }
+    }
   }
 }
