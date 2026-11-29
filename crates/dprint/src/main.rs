@@ -87,7 +87,7 @@ async fn run() -> Result<(), (AppError, LogLevel)> {
     // blocking task that stays parked in a read while the editor keeps the pipe
     // open and dropping the tokio runtime waits for that task, so returning would
     // keep the process alive until the editor closes stdin.
-    std::process::exit(0);
+    std::process::exit(i32::from(utils::had_write_error()));
   }
   result.map_err(|err| (err.into(), args.log_level))
 }
