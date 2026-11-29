@@ -887,6 +887,11 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
         Some(DirOrConfigEntry::Dir(path))
       }
       DirEntry::File { path } => {
+        // most files in a directory usually aren't ones that get formatted, so
+        // avoid matching the globs for them
+        if !self.glob_matcher.may_match_file(&path) {
+          return None;
+        }
         // read the shebang here too since these threads run in parallel and
         // reading the file is I/O bound
         let shebang_line = self.maybe_read_shebang_line(&path);
