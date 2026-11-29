@@ -2564,6 +2564,7 @@ mod test {
     let environment = RealEnvironment::new(RealEnvironmentOptions {
       log_level: crate::utils::LogLevel::Info,
       is_stdout_machine_readable: false,
+      exit_on_stdout_error: false,
     })
     .unwrap();
     let temp_dir = tempfile::tempdir().unwrap();

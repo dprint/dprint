@@ -10,6 +10,7 @@ use dprint_core::plugins::process::setup_exit_process_panic_hook;
 use environment::RealEnvironment;
 use environment::RealEnvironmentOptions;
 use run_cli::AppError;
+use std::io::Write;
 use std::rc::Rc;
 use utils::LogLevel;
 use utils::RealStdInReader;
@@ -42,13 +43,17 @@ fn main() {
     .unwrap();
   rt.block_on(async move {
     match run().await {
-      Ok(_) => {}
+      Ok(_) => {
+        if utils::had_write_error() {
+          std::process::exit(1);
+        }
+      }
       Err((err, log_level)) => {
         if log_level != LogLevel::Silent {
           let result = format!("{:#}", err.inner);
-          #[allow(clippy::print_stderr)]
           if !result.is_empty() {
-            eprintln!("{}", result);
+            // ignore an error because there's nowhere left to report it
+            let _ = writeln!(std::io::stderr(), "{}", result);
           }
         }
         std::process::exit(err.exit_code);
@@ -63,6 +68,7 @@ async fn run() -> Result<(), (AppError, LogLevel)> {
   let environment = RealEnvironment::new(RealEnvironmentOptions {
     log_level: args.log_level,
     is_stdout_machine_readable: args.is_stdout_machine_readable(),
+    exit_on_stdout_error: args.only_produces_output(),
   })
   .map_err(|err| (err.into(), args.log_level))?;
   let plugin_cache = plugins::PluginCache::new(environment.clone());

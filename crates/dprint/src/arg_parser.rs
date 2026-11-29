@@ -116,6 +116,24 @@ impl CliArgs {
     )
   }
 
+  /// Whether the command only exists to produce output, so there's no point in
+  /// finishing it once stdout is closed and it's safe to exit part way through.
+  pub fn only_produces_output(&self) -> bool {
+    matches!(
+      self.sub_command,
+      SubCommand::Check(..)
+        | SubCommand::OutputFilePaths(..)
+        | SubCommand::OutputResolvedConfig(..)
+        | SubCommand::IncrementalState
+        | SubCommand::OutputFormatTimes(..)
+        | SubCommand::Version
+        | SubCommand::License
+        | SubCommand::Help(..)
+        | SubCommand::EditorInfo
+        | SubCommand::Completions(..)
+    )
+  }
+
   fn new_with_sub_command(sub_command: SubCommand) -> CliArgs {
     CliArgs {
       sub_command,
@@ -2105,6 +2123,8 @@ mod test {
     assert!(check_cmd.json);
     assert!(test_args(vec!["check", "--json"]).unwrap().is_stdout_machine_readable());
     assert!(!test_args(vec!["check"]).unwrap().is_stdout_machine_readable());
+    assert!(test_args(vec!["check"]).unwrap().only_produces_output());
+    assert!(!test_args(vec!["fmt", "--diff"]).unwrap().only_produces_output());
     assert!(test_args(vec!["check", "--json", "--list-different"]).is_err());
     let check_cmd = parse_check_sub_command(vec!["check", "--json", "--fail-fast"]).unwrap();
     assert!(check_cmd.fail_fast);
