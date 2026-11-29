@@ -3,6 +3,7 @@ use anyhow::Result;
 use anyhow::anyhow;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -20,7 +21,6 @@ use crate::configuration::is_dot_config_dir_name;
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::DirEntry;
 use crate::environment::Environment;
-use crate::environment::PathKind;
 use crate::utils::gitignore::DirEntriesHint;
 use crate::utils::gitignore::DirGitIgnores;
 use crate::utils::gitignore::GitIgnoreTree;
@@ -37,6 +37,7 @@ use super::GlobPattern;
 use super::GlobPatterns;
 use super::escape_glob_text;
 use super::is_pattern;
+use super::literal_path_resolver::LiteralPathResolver;
 use super::non_negated_glob;
 use super::unescape_glob_text;
 
@@ -276,7 +277,10 @@ fn extract_literal_arg_paths(environment: &impl Environment, file_patterns: &mut
     file_paths: IndexSet::new(),
     outside_base_paths: Vec::new(),
   };
-  for pattern in file_patterns.arg_includes.iter_mut().flatten() {
+  let arg_includes = file_patterns.arg_includes.as_deref_mut().unwrap_or_default();
+  let paths = arg_includes.iter().map(get_literal_path).collect::<Vec<_>>();
+  let mut resolver = LiteralPathResolver::new(environment, paths.iter().flatten().map(|path| path.as_path()));
+  for (pattern, path) in arg_includes.iter_mut().zip(&paths) {
     if pattern.is_negated() {
       // a negated arg with an existing literal name should skip that path
       // instead of matching as a glob (ex. `!routes/[id].svelte`)
@@ -286,44 +290,16 @@ fn extract_literal_arg_paths(environment: &impl Environment, file_patterns: &mut
     if !could_be_literal_path(&pattern.relative_pattern) {
       continue;
     }
-    let relative_path = pattern.relative_pattern.strip_prefix("./").unwrap_or(&pattern.relative_pattern);
-    let relative_path = relative_path.trim_end_matches('/');
-    // unescape so escaped glob characters resolve to the actual path
-    // (ex. `\[a\]/file.js`)
-    let relative_path = unescape_glob_text(relative_path);
+    let relative_path = literal_relative_path(pattern).into_owned();
     let (path, is_file) = if relative_path.is_empty() {
       // the pattern resolved to its base directory itself (ex. `dprint fmt ..`)
       (pattern.base_dir.as_ref().to_path_buf(), false)
     } else {
-      // use platform-style separators so the resolved paths are
-      // consistent with the paths a traversal produces
-      let path = if cfg!(windows) {
-        pattern.base_dir.join(relative_path.replace('/', "\\"))
-      } else {
-        pattern.base_dir.join(relative_path.as_ref())
-      };
-      let Some(kind) = environment.path_kind(&path) else {
+      match path.as_ref().and_then(|path| resolver.resolve(path)) {
+        Some(resolved) => resolved,
         // a glob-like pattern stays a glob when nothing has its literal name
-        continue;
-      };
-      // resolve symlinks and casing differences so the path gets classified
-      // and matched based on where it actually is on the file system
-      let path = match environment.canonicalize(&path) {
-        Ok(canonical) => canonical.into_path_buf(),
-        Err(_) => path,
-      };
-      let is_file = match kind {
-        PathKind::File => true,
-        PathKind::Dir => false,
-        // stat the canonicalized path to see what the symlink points at
-        PathKind::Symlink => match environment.path_kind(&path) {
-          Some(PathKind::File) => true,
-          Some(PathKind::Dir) => false,
-          // a broken symlink stays a glob like a nonexistent path
-          _ => continue,
-        },
-      };
-      (path, is_file)
+        None => continue,
+      }
     };
     if !is_file && pattern_base.as_ref().starts_with(&path) {
       // a directory at or above the pattern base directory, so match
@@ -369,6 +345,28 @@ fn extract_literal_arg_paths(environment: &impl Environment, file_patterns: &mut
     }
   }
   result
+}
+
+/// Gets the path the pattern names, or `None` when it's a glob or negated.
+fn get_literal_path(pattern: &GlobPattern) -> Option<PathBuf> {
+  if pattern.is_negated() || !could_be_literal_path(&pattern.relative_pattern) {
+    return None;
+  }
+  let relative_path = literal_relative_path(pattern);
+  // use platform-style separators so the resolved paths are
+  // consistent with the paths a traversal produces
+  Some(if cfg!(windows) {
+    pattern.base_dir.join(relative_path.replace('/', "\\"))
+  } else {
+    pattern.base_dir.join(relative_path.as_ref())
+  })
+}
+
+fn literal_relative_path(pattern: &GlobPattern) -> Cow<'_, str> {
+  let relative_path = pattern.relative_pattern.strip_prefix("./").unwrap_or(&pattern.relative_pattern);
+  // unescape so escaped glob characters resolve to the actual path
+  // (ex. `\[a\]/file.js`)
+  unescape_glob_text(relative_path.trim_end_matches('/'))
 }
 
 /// Rewrites the CLI arg patterns whose text names an existing path to match

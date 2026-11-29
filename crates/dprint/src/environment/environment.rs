@@ -1,6 +1,7 @@
 use anyhow::Result;
 use anyhow::bail;
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io;
 use std::io::Read;
@@ -365,6 +366,9 @@ pub trait Environment:
     }
   }
   fn dir_info(&self, dir_path: impl AsRef<Path>) -> io::Result<Vec<DirEntry>>;
+  /// Gets the names of the regular files in the directory, or `None` when the
+  /// directory has more entries of any kind than the maximum.
+  fn dir_file_names(&self, dir_path: impl AsRef<Path>, max_entries: usize) -> io::Result<Option<HashSet<OsString>>>;
   /// Tries to take an exclusive lock of the file, which is created when it
   /// doesn't exist. The lock is held until it's dropped or the process exits,
   /// and it's `None` when the file is locked already, including by another

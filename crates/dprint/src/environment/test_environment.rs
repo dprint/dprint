@@ -975,6 +975,18 @@ impl Environment for TestEnvironment {
     Ok(entries)
   }
 
+  fn dir_file_names(&self, dir_path: impl AsRef<Path>, max_entries: usize) -> io::Result<Option<HashSet<OsString>>> {
+    let entries = self.dir_info(dir_path)?;
+    if entries.len() > max_entries {
+      return Ok(None);
+    }
+    let file_paths = entries.into_iter().filter_map(|entry| match entry {
+      DirEntry::Directory(_) => None,
+      DirEntry::File { path } => Some(path),
+    });
+    Ok(Some(file_paths.filter_map(|path| path.file_name().map(ToOwned::to_owned)).collect()))
+  }
+
   fn try_lock_file(&self, file_path: impl AsRef<Path>) -> io::Result<Option<FileLock>> {
     let file_path = self.clean_path(file_path);
     if self.failing_file_locks.lock().contains(&file_path) {
