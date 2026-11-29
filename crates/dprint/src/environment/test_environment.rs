@@ -37,7 +37,6 @@ use sys_traits::FsDirEntry;
 use sys_traits::FsMetadata;
 use sys_traits::FsMetadataValue;
 use sys_traits::FsRead;
-use sys_traits::FsReadDir;
 use sys_traits::FsReadLink;
 use sys_traits::FsRemoveDirAll;
 use sys_traits::FsRemoveFile;
@@ -54,7 +53,6 @@ use url::Url;
 use dprint_core::async_runtime::async_trait;
 
 use super::CanonicalizedPathBuf;
-use super::DirEntry;
 use super::DownloadOptions;
 use super::DownloadedFile;
 use super::Environment;
@@ -194,7 +192,7 @@ pub struct TestEnvironment {
   /// The items of the last multi-selection prompt, rendered for assertions.
   confirm_results: Arc<Mutex<Vec<Result<Option<bool>>>>>,
   is_stdout_machine_readable: Arc<Mutex<bool>>,
-  dir_info_error: Arc<Mutex<Option<io::Error>>>,
+  read_dir_error: Arc<Mutex<Option<io::Error>>>,
   std_in_pipe: Arc<Mutex<(Option<TestPipeWriter>, TestPipeReader)>>,
   std_out_pipe: Arc<Mutex<(Option<TestPipeWriter>, TestPipeReader)>>,
   #[cfg(windows)]
@@ -265,7 +263,7 @@ impl TestEnvironment {
       prompt_terminal: Default::default(),
       confirm_results: Default::default(),
       is_stdout_machine_readable: Arc::new(Mutex::new(false)),
-      dir_info_error: Arc::new(Mutex::new(None)),
+      read_dir_error: Arc::new(Mutex::new(None)),
       std_in_pipe: Arc::new(Mutex::new({
         let pipe = create_test_pipe();
         (Some(pipe.0), pipe.1)
@@ -544,8 +542,8 @@ impl TestEnvironment {
   pub fn set_global_gitignore_path(&self, path: impl AsRef<Path>) {
     *self.global_gitignore_path.lock() = Some(path.as_ref().to_path_buf());
   }
-  pub fn set_dir_info_error(&self, err: io::Error) {
-    *self.dir_info_error.lock() = Some(err);
+  pub fn set_read_dir_error(&self, err: io::Error) {
+    *self.read_dir_error.lock() = Some(err);
   }
 
   pub fn set_current_exe_path(&self, path: impl AsRef<Path>) {
@@ -765,10 +763,48 @@ impl BaseFsRead for TestEnvironment {
 }
 
 impl BaseFsReadDir for TestEnvironment {
-  type ReadDirEntry = <sys_traits::impls::InMemorySys as BaseFsReadDir>::ReadDirEntry;
+  type ReadDirEntry = TestDirEntry;
 
   fn base_fs_read_dir(&self, path: &Path) -> io::Result<Box<dyn Iterator<Item = io::Result<Self::ReadDirEntry>>>> {
-    (*self.sys).base_fs_read_dir(&self.clean_path(path))
+    if let Some(err) = self.read_dir_error.lock().take() {
+      return Err(err);
+    }
+    let environment = self.clone();
+    let entries = (*self.sys).base_fs_read_dir(&self.clean_path(path))?;
+    Ok(Box::new(entries.map(move |entry| {
+      let entry = entry?;
+      Ok(TestDirEntry {
+        path: environment.clean_path(entry.path()),
+        inner: entry,
+      })
+    })))
+  }
+}
+
+/// Entry whose path is cleaned like the other paths of the test environment.
+#[derive(Debug)]
+pub struct TestDirEntry {
+  path: PathBuf,
+  inner: <InMemorySys as BaseFsReadDir>::ReadDirEntry,
+}
+
+impl FsDirEntry for TestDirEntry {
+  type Metadata = sys_traits::impls::InMemoryMetadata;
+
+  fn file_name(&self) -> Cow<'_, OsStr> {
+    self.inner.file_name()
+  }
+
+  fn file_type(&self) -> io::Result<sys_traits::FileType> {
+    self.inner.file_type()
+  }
+
+  fn metadata(&self) -> io::Result<Self::Metadata> {
+    self.inner.metadata()
+  }
+
+  fn path(&self) -> Cow<'_, Path> {
+    Cow::Borrowed(&self.path)
   }
 }
 
@@ -960,28 +996,6 @@ impl Environment for TestEnvironment {
     let count = processes.len();
     processes.retain(|args| !should_kill(args));
     count - processes.len()
-  }
-
-  fn dir_info(&self, dir_path: impl AsRef<Path>) -> io::Result<Vec<DirEntry>> {
-    if let Some(err) = self.dir_info_error.lock().take() {
-      return Err(err);
-    }
-
-    let dir_path = self.clean_path(dir_path);
-    let mut entries = Vec::new();
-    for entry in self.sys.fs_read_dir(&dir_path)? {
-      let entry = entry?;
-      let file_type = entry.file_type()?;
-      if file_type.is_dir() {
-        entries.push(DirEntry::Directory(self.clean_path(entry.path())));
-      } else if file_type.is_file() {
-        entries.push(DirEntry::File {
-          path: self.clean_path(entry.path()),
-        });
-      }
-    }
-
-    Ok(entries)
   }
 
   fn try_lock_file(&self, file_path: impl AsRef<Path>) -> io::Result<Option<FileLock>> {

@@ -8,13 +8,39 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use sys_traits::FsCreateDirAll;
+use sys_traits::FsDirEntry;
 use sys_traits::FsMetadata;
 use sys_traits::FsOpen;
+use sys_traits::FsReadDir;
 use sys_traits::FsRemoveFile;
 use sys_traits::FsRename;
 use sys_traits::OpenOptions;
 use sys_traits::SystemRandom;
 use sys_traits::ThreadSleep;
+
+#[derive(Debug)]
+pub enum DirEntry {
+  Directory(PathBuf),
+  File { path: PathBuf },
+}
+
+/// Collects the directories and files in the directory, which is for when all
+/// of them are necessary at once. Symlinks are left out.
+pub fn collect_dir_entries(sys: &impl FsReadDir, dir_path: &Path) -> std::io::Result<Vec<DirEntry>> {
+  let mut entries = Vec::new();
+  for entry in sys.fs_read_dir(dir_path)? {
+    let entry = entry?;
+    let file_type = entry.file_type()?;
+    if file_type.is_dir() {
+      entries.push(DirEntry::Directory(entry.path().into_owned()));
+    } else if file_type.is_file() {
+      entries.push(DirEntry::File {
+        path: entry.path().into_owned(),
+      });
+    }
+  }
+  Ok(entries)
+}
 
 pub fn get_atomic_path(sys: &impl SystemRandom, path: &Path) -> PathBuf {
   let rand = gen_rand_path_component(sys);

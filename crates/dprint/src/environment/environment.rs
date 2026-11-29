@@ -37,12 +37,6 @@ use crate::utils::ShowConfirmStrategy;
 
 use super::CanonicalizedPathBuf;
 
-#[derive(Debug)]
-pub enum DirEntry {
-  Directory(PathBuf),
-  File { path: PathBuf },
-}
-
 /// An exclusive lock of a file, which is released when it's dropped (see
 /// `Environment::try_lock_file`).
 pub struct FileLock {
@@ -366,7 +360,6 @@ pub trait Environment:
       log_debug!(self, "{:#}", err);
     }
   }
-  fn dir_info(&self, dir_path: impl AsRef<Path>) -> io::Result<Vec<DirEntry>>;
   /// Tries to take an exclusive lock of the file, which is created when it
   /// doesn't exist. The lock is held until it's dropped or the process exits,
   /// and it's `None` when the file is locked already, including by another

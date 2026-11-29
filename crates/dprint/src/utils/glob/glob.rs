@@ -19,8 +19,9 @@ use crate::configuration::get_dot_config_file_paths;
 use crate::configuration::is_dot_config_dir;
 use crate::configuration::is_dot_config_dir_name;
 use crate::environment::CanonicalizedPathBuf;
-use crate::environment::DirEntry;
 use crate::environment::Environment;
+use crate::utils::fs::DirEntry;
+use crate::utils::fs::collect_dir_entries;
 use crate::utils::gitignore::DirEntriesHint;
 use crate::utils::gitignore::DirGitIgnores;
 use crate::utils::gitignore::GitIgnoreTree;
@@ -767,7 +768,7 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
   /// (it was empty, nothing in it matched, or it couldn't be read for a
   /// non-fatal reason).
   fn read_dir_entries(&self, current_dir: PathBuf) -> Result<Option<(usize, DirEntries)>> {
-    let entries = match self.environment.dir_info(&current_dir) {
+    let entries = match collect_dir_entries(&self.environment, &current_dir) {
       Ok(entries) => entries,
       Err(err) => {
         if is_system_volume_error(&current_dir, &err) {
@@ -1545,7 +1546,7 @@ mod test {
       .build();
     // error any attempt at reading a directory in order to
     // prove that literal file paths don't cause a traversal
-    environment.set_dir_info_error(std::io::Error::other("FAILURE"));
+    environment.set_read_dir_error(std::io::Error::other("FAILURE"));
     let root_dir = environment.canonicalize("/").unwrap();
     let result = glob(
       &environment,
@@ -1738,9 +1739,9 @@ mod test {
   }
 
   #[tokio::test]
-  async fn should_handle_dir_info_erroring() {
+  async fn should_handle_read_dir_erroring() {
     let environment = TestEnvironmentBuilder::new().build();
-    environment.set_dir_info_error(std::io::Error::new(std::io::ErrorKind::Other, "FAILURE"));
+    environment.set_read_dir_error(std::io::Error::new(std::io::ErrorKind::Other, "FAILURE"));
     let root_dir = environment.canonicalize("/").unwrap();
     let err_message = glob(
       &environment,
@@ -1768,7 +1769,7 @@ mod test {
   #[tokio::test]
   async fn should_ignore_permission_denied_error() {
     let environment = TestEnvironmentBuilder::new().build();
-    environment.set_dir_info_error(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Permission denied"));
+    environment.set_read_dir_error(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Permission denied"));
     let root_dir = environment.canonicalize("/").unwrap();
     let result = glob(
       &environment,
