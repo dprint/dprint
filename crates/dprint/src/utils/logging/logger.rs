@@ -91,9 +91,9 @@ pub struct LoggerOptions {
   pub initial_context_name: String,
   /// Whether stdout will be read by a program.
   pub is_stdout_machine_readable: bool,
-  /// Whether the process may exit in the middle of its work when stdout can't
-  /// be written to. Should be false when the work has side effects.
-  pub exit_on_stdout_error: bool,
+  /// Code to exit with in the middle of the work when stdout is closed. Should
+  /// be `None` when the work has side effects, so that it's finished instead.
+  pub closed_stdout_exit_code: Option<i32>,
   pub log_level: LogLevel,
 }
 
@@ -128,14 +128,14 @@ struct LoggerState {
 
 impl Logger {
   pub fn new(options: &LoggerOptions) -> Self {
-    let exit_on_stdout_error = options.exit_on_stdout_error;
+    let closed_stdout_exit_code = options.closed_stdout_exit_code;
     let std_out = stdout();
     let std_err = stderr();
     Self::with_streams(
       options,
       LoggerStream::new(LoggerStreamKind::Stdout, std_out.is_terminal(), Box::new(std_out)),
       LoggerStream::new(LoggerStreamKind::Stderr, std_err.is_terminal(), Box::new(std_err)),
-      Box::new(move |err| handle_write_error(err, exit_on_stdout_error)),
+      Box::new(move |err| handle_write_error(err, closed_stdout_exit_code)),
     )
   }
 
@@ -382,12 +382,15 @@ struct LoggerWriteError {
 }
 
 impl LoggerWriteError {
-  /// The code to exit the process with.
+  /// The code to exit the process with right now, or `None` to keep going.
   ///
-  /// A closed pipe means whatever reads the output (ex. `head`) doesn't want
-  /// any more of it, so that exits successfully like other CLIs do.
-  fn exit_code(&self) -> i32 {
-    if self.is_broken_pipe() { 0 } else { 1 }
+  /// Losing stderr never stops the work because it's not the command's output.
+  fn exit_code(&self, closed_stdout_exit_code: Option<i32>) -> Option<i32> {
+    match self.stream {
+      LoggerStreamKind::Stdout if self.is_broken_pipe() => closed_stdout_exit_code,
+      LoggerStreamKind::Stdout => closed_stdout_exit_code.map(|_| 1),
+      LoggerStreamKind::Stderr => None,
+    }
   }
 
   /// The message to report, which is `None` when the reader closed the pipe.
@@ -399,11 +402,6 @@ impl LoggerWriteError {
     }
   }
 
-  /// Losing stderr never stops the work because it's not the command's output.
-  fn should_exit(&self, exit_on_stdout_error: bool) -> bool {
-    exit_on_stdout_error && self.stream == LoggerStreamKind::Stdout
-  }
-
   fn is_broken_pipe(&self) -> bool {
     self.err.kind() == io::ErrorKind::BrokenPipe
   }
@@ -413,14 +411,14 @@ impl LoggerWriteError {
 /// only exists to produce output (ex. `dprint check --list-different | head -1`).
 /// Otherwise, the work continues without the stream because exiting could leave
 /// a file that's being written on another thread truncated.
-fn handle_write_error(err: LoggerWriteError, exit_on_stdout_error: bool) {
+fn handle_write_error(err: LoggerWriteError, closed_stdout_exit_code: Option<i32>) {
   if let Some(message) = err.message() {
     HAD_WRITE_ERROR.store(true, Ordering::Relaxed);
     // stderr might be what failed, so ignore an error writing this
     let _ = writeln!(stderr(), "{}", message);
   }
-  if err.should_exit(exit_on_stdout_error) {
-    std::process::exit(err.exit_code());
+  if let Some(exit_code) = err.exit_code(closed_stdout_exit_code) {
+    std::process::exit(exit_code);
   }
 }
 
@@ -530,11 +528,10 @@ mod test {
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].stream, LoggerStreamKind::Stdout);
     // exits quietly
-    assert_eq!(errors[0].exit_code(), 0);
+    assert_eq!(errors[0].exit_code(Some(20)), Some(20));
     assert_eq!(errors[0].message(), None);
-    assert!(errors[0].should_exit(true));
     // a command that writes files needs to finish
-    assert!(!errors[0].should_exit(false));
+    assert_eq!(errors[0].exit_code(None), None);
   }
 
   #[test]
@@ -552,8 +549,7 @@ mod test {
     let errors = errors.lock();
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].stream, LoggerStreamKind::Stderr);
-    assert_eq!(errors[0].exit_code(), 1);
-    assert!(!errors[0].should_exit(true));
+    assert_eq!(errors[0].exit_code(Some(20)), None);
     assert_eq!(errors[0].message(), Some("Error writing to stderr: failed".to_string()));
   }
 
@@ -563,7 +559,7 @@ mod test {
       &LoggerOptions {
         initial_context_name: "dprint".to_string(),
         is_stdout_machine_readable: false,
-        exit_on_stdout_error: false,
+        closed_stdout_exit_code: None,
         log_level: LogLevel::Info,
       },
       LoggerStream::new(LoggerStreamKind::Stdout, false, Box::new(stdout)),

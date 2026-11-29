@@ -116,22 +116,23 @@ impl CliArgs {
     )
   }
 
-  /// Whether the command only exists to produce output, so there's no point in
-  /// finishing it once stdout is closed and it's safe to exit part way through.
-  pub fn only_produces_output(&self) -> bool {
-    matches!(
-      self.sub_command,
-      SubCommand::Check(..)
-        | SubCommand::OutputFilePaths(..)
-        | SubCommand::OutputResolvedConfig(..)
-        | SubCommand::IncrementalState
-        | SubCommand::OutputFormatTimes(..)
-        | SubCommand::Version
-        | SubCommand::License
-        | SubCommand::Help(..)
-        | SubCommand::EditorInfo
-        | SubCommand::Completions(..)
-    )
+  /// Code to exit with part way through the command when stdout is closed, or
+  /// `None` when the command does more than produce output and so needs to finish.
+  pub fn closed_stdout_exit_code(&self) -> Option<i32> {
+    match self.sub_command {
+      // this only outputs files that aren't formatted, so the check failed
+      SubCommand::Check(..) => Some(crate::run_cli::CHECK_FAILED_EXIT_CODE),
+      SubCommand::OutputFilePaths(..)
+      | SubCommand::OutputResolvedConfig(..)
+      | SubCommand::IncrementalState
+      | SubCommand::OutputFormatTimes(..)
+      | SubCommand::Version
+      | SubCommand::License
+      | SubCommand::Help(..)
+      | SubCommand::EditorInfo
+      | SubCommand::Completions(..) => Some(0),
+      _ => None,
+    }
   }
 
   fn new_with_sub_command(sub_command: SubCommand) -> CliArgs {
@@ -2123,8 +2124,9 @@ mod test {
     assert!(check_cmd.json);
     assert!(test_args(vec!["check", "--json"]).unwrap().is_stdout_machine_readable());
     assert!(!test_args(vec!["check"]).unwrap().is_stdout_machine_readable());
-    assert!(test_args(vec!["check"]).unwrap().only_produces_output());
-    assert!(!test_args(vec!["fmt", "--diff"]).unwrap().only_produces_output());
+    assert_eq!(test_args(vec!["check"]).unwrap().closed_stdout_exit_code(), Some(20));
+    assert_eq!(test_args(vec!["output-file-paths"]).unwrap().closed_stdout_exit_code(), Some(0));
+    assert_eq!(test_args(vec!["fmt", "--diff"]).unwrap().closed_stdout_exit_code(), None);
     assert!(test_args(vec!["check", "--json", "--list-different"]).is_err());
     let check_cmd = parse_check_sub_command(vec!["check", "--json", "--fail-fast"]).unwrap();
     assert!(check_cmd.fail_fast);

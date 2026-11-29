@@ -630,7 +630,7 @@ mod test {
       logger: Arc::new(Logger::new(&LoggerOptions {
         initial_context_name: "test".to_string(),
         is_stdout_machine_readable: false,
-        exit_on_stdout_error: false,
+        closed_stdout_exit_code: None,
         log_level: LogLevel::Debug,
       })),
       no_proxy: NoProxy::from_string("dprint.dev"),
@@ -1010,7 +1010,7 @@ mod test {
       Arc::new(Logger::new(&LoggerOptions {
         initial_context_name: "dprint".to_string(),
         is_stdout_machine_readable: true,
-        exit_on_stdout_error: false,
+        closed_stdout_exit_code: None,
         log_level: LogLevel::Silent,
       })),
       no_proxy,
@@ -1027,7 +1027,7 @@ mod test {
         Arc::new(Logger::new(&LoggerOptions {
           initial_context_name: "dprint".to_string(),
           is_stdout_machine_readable: true,
-          exit_on_stdout_error: false,
+          closed_stdout_exit_code: None,
           log_level: LogLevel::Silent,
         })),
         NoProxy::from_string(""),

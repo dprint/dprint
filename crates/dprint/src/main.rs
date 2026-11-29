@@ -68,7 +68,7 @@ async fn run() -> Result<(), (AppError, LogLevel)> {
   let environment = RealEnvironment::new(RealEnvironmentOptions {
     log_level: args.log_level,
     is_stdout_machine_readable: args.is_stdout_machine_readable(),
-    exit_on_stdout_error: args.only_produces_output(),
+    closed_stdout_exit_code: args.closed_stdout_exit_code(),
   })
   .map_err(|err| (err.into(), args.log_level))?;
   let plugin_cache = plugins::PluginCache::new(environment.clone());
