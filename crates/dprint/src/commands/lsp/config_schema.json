@@ -11,7 +11,16 @@
     },
     "incremental": {
       "description": "Whether to format files only when they change.",
-      "type": "boolean",
+      "anyOf": [{
+        "description": "Whether this is enabled. When `true`, the best way for the system to find the files that changed is used.",
+        "type": "boolean"
+      }, {
+        "description": "Opens every file and compares its content.",
+        "const": "content"
+      }, {
+        "description": "Does not open the files whose metadata (ex. size, modified time and change time) has not changed. On Windows, this does not notice a change made through a memory mapped file and needs Windows 11 24H2 or Windows Server 2025, with the content being compared in older versions.",
+        "const": "metadata"
+      }],
       "default": true
     },
     "inherit": {

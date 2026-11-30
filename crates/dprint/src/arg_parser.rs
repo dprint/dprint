@@ -7,6 +7,7 @@ use thiserror::Error;
 
 use crate::cache::RemoteCacheMode;
 use crate::environment::Environment;
+use crate::incremental::IncrementalMode;
 use crate::utils::LogLevel;
 use crate::utils::MinimumDependencyAgeArg;
 use crate::utils::StdInReader;
@@ -247,7 +248,7 @@ pub enum DiffFormat {
 #[derive(Debug, PartialEq, Eq)]
 pub struct CheckSubCommand {
   pub patterns: FilePatternArgs,
-  pub incremental: Option<bool>,
+  pub incremental: Option<IncrementalMode>,
   pub list_different: bool,
   pub json: bool,
   pub diff_format: DiffFormat,
@@ -262,7 +263,7 @@ pub struct FmtSubCommand {
   pub diff: bool,
   pub diff_format: DiffFormat,
   pub patterns: FilePatternArgs,
-  pub incremental: Option<bool>,
+  pub incremental: Option<IncrementalMode>,
   pub enable_stable_format: bool,
   pub allow_no_files: bool,
   pub fail_on_change: bool,
@@ -575,7 +576,11 @@ fn inner_parse_args<TStdInReader: StdInReader>(args: Vec<String>, std_in_reader:
           diff: matches.get_flag("diff"),
           diff_format: parse_diff_format(matches, DiffFormat::Pretty),
           patterns,
-          incremental: if enable_stable_format { parse_incremental(matches) } else { Some(false) },
+          incremental: if enable_stable_format {
+            parse_incremental(matches)
+          } else {
+            Some(IncrementalMode::Disabled)
+          },
           enable_stable_format,
           allow_no_files: if matches.get_flag("staged") || matches.get_flag("dirty") {
             true
@@ -796,11 +801,11 @@ fn parse_line_ranges(matches: &ArgMatches) -> Vec<FileLineRanges> {
     .unwrap_or_default()
 }
 
-fn parse_incremental(matches: &ArgMatches) -> Option<bool> {
+fn parse_incremental(matches: &ArgMatches) -> Option<IncrementalMode> {
   if let Some(incremental) = matches.get_one::<String>("incremental") {
-    Some(incremental != "false")
+    IncrementalMode::parse(incremental)
   } else if matches.contains_id("incremental") {
-    Some(true)
+    Some(IncrementalMode::Auto)
   } else {
     None
   }
@@ -1430,7 +1435,7 @@ impl ClapExtensions for clap::Command {
         .long("incremental")
         .help("Only format files when they change. This may alternatively be specified in the configuration file.")
         .num_args(0..=1)
-        .value_parser(["true", "false"])
+        .value_parser(IncrementalMode::VALUES)
         .require_equals(true),
     )
   }
@@ -1603,11 +1608,16 @@ mod test {
     let fmt_cmd = parse_fmt_sub_command(vec!["fmt"]).unwrap();
     assert_eq!(fmt_cmd.incremental, None);
     let fmt_cmd = parse_fmt_sub_command(vec!["fmt", "--incremental=true"]).unwrap();
-    assert_eq!(fmt_cmd.incremental, Some(true));
+    assert_eq!(fmt_cmd.incremental, Some(IncrementalMode::Auto));
     let fmt_cmd = parse_fmt_sub_command(vec!["fmt", "--incremental=false"]).unwrap();
-    assert_eq!(fmt_cmd.incremental, Some(false));
+    assert_eq!(fmt_cmd.incremental, Some(IncrementalMode::Disabled));
     let fmt_cmd = parse_fmt_sub_command(vec!["fmt", "--incremental"]).unwrap();
-    assert_eq!(fmt_cmd.incremental, Some(true));
+    assert_eq!(fmt_cmd.incremental, Some(IncrementalMode::Auto));
+    let fmt_cmd = parse_fmt_sub_command(vec!["fmt", "--incremental=content"]).unwrap();
+    assert_eq!(fmt_cmd.incremental, Some(IncrementalMode::Content));
+    let fmt_cmd = parse_fmt_sub_command(vec!["fmt", "--incremental=metadata"]).unwrap();
+    assert_eq!(fmt_cmd.incremental, Some(IncrementalMode::Metadata));
+    assert!(parse_fmt_sub_command(vec!["fmt", "--incremental=other"]).is_err());
   }
 
   #[test]
@@ -1619,21 +1629,21 @@ mod test {
 
     let fmt_cmd = parse_fmt_sub_command(vec!["fmt", "--incremental"]).unwrap();
     assert_eq!(fmt_cmd.enable_stable_format, true);
-    assert_eq!(fmt_cmd.incremental, Some(true));
+    assert_eq!(fmt_cmd.incremental, Some(IncrementalMode::Auto));
 
     // with --skip-stable-format, incremental is forced to false
     let fmt_cmd = parse_fmt_sub_command(vec!["fmt", "--skip-stable-format"]).unwrap();
     assert_eq!(fmt_cmd.enable_stable_format, false);
-    assert_eq!(fmt_cmd.incremental, Some(false));
+    assert_eq!(fmt_cmd.incremental, Some(IncrementalMode::Disabled));
 
     // even if --incremental is explicitly set, --skip-stable-format forces it to false
     let fmt_cmd = parse_fmt_sub_command(vec!["fmt", "--skip-stable-format", "--incremental"]).unwrap();
     assert_eq!(fmt_cmd.enable_stable_format, false);
-    assert_eq!(fmt_cmd.incremental, Some(false));
+    assert_eq!(fmt_cmd.incremental, Some(IncrementalMode::Disabled));
 
     let fmt_cmd = parse_fmt_sub_command(vec!["fmt", "--skip-stable-format", "--incremental=true"]).unwrap();
     assert_eq!(fmt_cmd.enable_stable_format, false);
-    assert_eq!(fmt_cmd.incremental, Some(false));
+    assert_eq!(fmt_cmd.incremental, Some(IncrementalMode::Disabled));
   }
 
   #[test]

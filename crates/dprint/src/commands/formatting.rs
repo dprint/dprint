@@ -628,6 +628,7 @@ mod test {
   use crate::environment::Environment;
   use crate::environment::TestEnvironment;
   use crate::environment::TestEnvironmentBuilder;
+  use crate::incremental::IncrementalMode;
   use crate::incremental::should_use_file_stats;
   use crate::test_helpers;
   use crate::test_helpers::PROCESS_PLUGIN_ZIP_CHECKSUM;
@@ -5517,7 +5518,7 @@ text2"
     // files are too new), and then the file hashes, each 8 bytes
     let read_file_hashes = |bytes: &[u8]| -> Vec<u64> {
       assert_eq!(bytes.len() % 8, 0);
-      bytes[if should_use_file_stats(&environment) { 16 } else { 8 }..]
+      bytes[if should_use_file_stats(IncrementalMode::Auto, &environment) { 16 } else { 8 }..]
         .chunks_exact(8)
         .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
         .collect()
@@ -5637,6 +5638,45 @@ text2"
     let messages = environment.take_stderr_messages();
     assert!(messages.iter().any(|msg| msg.contains("No change: /file1.txt")), "{:?}", messages);
     assert_eq!(incremental_file_name(), file_name);
+  }
+
+  #[test]
+  fn should_use_specified_incremental_mode() {
+    const CONTENT: &[&str] = &["-v1"];
+    // not every version of Windows has what's necessary
+    let metadata: &[&str] = if crate::utils::has_fast_file_stat() { &["-v1-stats"] } else { &["-v1"] };
+    let config_texts = ["", r#""incremental": "content","#, r#""incremental": "metadata","#, r#""incremental": false,"#];
+    // for each of the config texts
+    let default = if cfg!(target_os = "macos") { metadata } else { CONTENT };
+    let args: [(&str, [&[&str]; 4]); 5] = [
+      ("", [default, CONTENT, metadata, &[]]),
+      ("--incremental", [default, CONTENT, metadata, default]),
+      ("--incremental=content", [CONTENT; 4]),
+      ("--incremental=metadata", [metadata; 4]),
+      ("--incremental=false", [&[]; 4]),
+    ];
+    for (arg, expected) in args {
+      for (config_text, expected) in config_texts.iter().zip(expected) {
+        let environment = TestEnvironmentBuilder::with_remote_wasm_plugin()
+          .write_file("/file1.txt", "text1_formatted")
+          .build();
+        let plugin = "https://plugins.dprint.dev/test-plugin.wasm";
+        let text = format!(r#"{{ {} "plugins": ["{}"] }}"#, config_text, plugin);
+        environment.write_file("/dprint.json", &text).unwrap();
+        let mut cli_args = vec!["check"];
+        cli_args.extend(Some(arg).filter(|arg| !arg.is_empty()));
+        run_test_cli(cli_args, &environment).unwrap();
+        environment.clear_logs();
+        let dir = environment.get_cache_dir().join_panic_relative("incremental");
+        let file_paths = if environment.path_exists(&dir) {
+          get_dir_file_paths(&environment, &dir.to_string_lossy())
+        } else {
+          Vec::new()
+        };
+        let suffixes = file_paths.iter().map(|path| &path[path.rfind("-v").unwrap()..]).collect::<Vec<_>>();
+        assert_eq!(suffixes, expected, "{:?} {}", arg, config_text);
+      }
+    }
   }
 
   #[test]
@@ -8305,7 +8345,11 @@ text_formatted"
       "{}/node_modules/.cache/dprint/incremental-{}-v1{}",
       node_modules_parent_dir.trim_end_matches('/'),
       crate::utils::get_bytes_hash(relative_path.as_bytes()),
-      if should_use_file_stats(environment) { "-stats" } else { "" }
+      if should_use_file_stats(IncrementalMode::Auto, environment) {
+        "-stats"
+      } else {
+        ""
+      }
     )
   }
 

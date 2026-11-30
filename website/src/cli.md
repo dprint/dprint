@@ -194,13 +194,20 @@ By default, dprint will only format files that have changed since the last time 
 
 The information about what was formatted is stored in the `.cache/dprint` folder of the nearest `node_modules` folder, which is the one beside the configuration file or, within a git repository, the closest one in an ancestor directory (ex. the root of a monorepo). Otherwise, it's stored in dprint's [cache directory](/setup#custom-cache-directory).
 
-If you want to disable this functionality, you may specify `--incremental=false` on the CLI:
+You can disable this or choose how dprint finds the files that changed on the CLI:
 
 ```sh
 dprint fmt --incremental=false
 ```
 
-Alternatively, specify the following in your dprint configuration file:
+The possible values are:
+
+- `true` (default) - Uses `metadata` on macOS except on a CI and `content` everywhere else.
+- `false` - Formats every file.
+- `content` - Opens every file and compares its content. Specify this if your files are on a file system where the metadata isn't reliable (ex. some network drives).
+- `metadata` - Does not open the files whose metadata (ex. size, modified time, and change time) has not changed and compares the content of the rest. On Windows, this does not notice a change made through a memory mapped file, and needs Windows 11 24H2 or Windows Server 2025 (`content` is used in older versions).
+
+Alternatively, specify the value in your dprint configuration file:
 
 ```json
 {
@@ -208,6 +215,8 @@ Alternatively, specify the following in your dprint configuration file:
   // etc...
 }
 ```
+
+Specifying only `--incremental` (or `--incremental=true`) uses the value in the configuration file when it's `"content"` or `"metadata"`.
 
 ## Using a Custom Config File Path or URL
 

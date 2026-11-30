@@ -49,6 +49,7 @@ use super::UrlDownloader;
 use crate::plugins::CompilationResult;
 use crate::utils::DownloadPolicy;
 use crate::utils::FastInsecureHasher;
+use crate::utils::FileStat;
 use crate::utils::LogLevel;
 use crate::utils::Logger;
 use crate::utils::LoggerOptions;
@@ -512,6 +513,10 @@ impl Environment for RealEnvironment {
     } else {
       PathKind::File
     })
+  }
+
+  fn file_stat(&self, path: &Path) -> io::Result<FileStat> {
+    crate::utils::real_file_stat(path)
   }
 
   fn read_link(&self, path: impl AsRef<Path>) -> io::Result<PathBuf> {

@@ -544,7 +544,7 @@ Inheriting is opt-in (rather than opt-out) so that adding a configuration file h
 
 By default, dprint will only format files that have changed since the last time you formatted the code in order to drastically improve performance.
 
-If you want to disable this functionality, you may specify the following in your dprint configuration file:
+You can disable this or choose how dprint finds the files that changed in your dprint configuration file:
 
 ```json
 {
@@ -554,11 +554,20 @@ If you want to disable this functionality, you may specify the following in your
 }
 ```
 
-Alternatively, specify `--incremental=false` on the CLI:
+The possible values are:
+
+- `true` (default) - Uses `"metadata"` on macOS except on a CI and `"content"` everywhere else.
+- `false` - Formats every file.
+- `"content"` - Opens every file and compares its content. Specify this if your files are on a file system where the metadata isn't reliable (ex. some network drives).
+- `"metadata"` - Does not open the files whose metadata (ex. size, modified time, and change time) has not changed and compares the content of the rest. On Windows, this does not notice a change made through a memory mapped file, and needs Windows 11 24H2 or Windows Server 2025 (`"content"` is used in older versions).
+
+Alternatively, specify the value on the CLI:
 
 ```sh
 dprint fmt --incremental=false
 ```
+
+Specifying only `--incremental` (or `--incremental=true`) uses the value in the configuration file when it's `"content"` or `"metadata"`.
 
 ## Global Configuration
 

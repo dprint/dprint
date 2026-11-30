@@ -6,19 +6,20 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use parking_lot::Mutex;
-use sys_traits::FsMetadata;
-use sys_traits::FsMetadataValue;
 
 use crate::environment::Environment;
 use crate::utils::FastInsecureHasher;
 use crate::utils::get_bytes_hash;
+use crate::utils::has_fast_file_stat;
+
+use super::IncrementalMode;
 
 /// A file that was changed this recently could be changed again without its
 /// times changing, because of how precise they are on some file systems and
 /// because the time of the last change is only provided in seconds.
 const MIN_AGE: Duration = Duration::from_secs(2);
 
-/// Whether to use the stats of files, which is only done on macOS.
+/// Whether to use the stats of files by default, which is only done on macOS.
 ///
 /// Opening a file there takes many times longer than a stat and doesn't scale to
 /// many threads. A change to a file's contents always changes its stats as well,
@@ -28,8 +29,9 @@ const MIN_AGE: Duration = Duration::from_secs(2);
 /// opening a file is fast enough that this saves little when nothing changed and
 /// makes it slower when nothing is cached.
 ///
-/// IMPORTANT: Don't enable this on Windows, even though it would be faster there
-/// as well. A changed file could then be considered formatted, because (tried on
+/// IMPORTANT: Don't enable this by default on Windows, even though it would be
+/// faster there as well. A changed file could then be considered formatted, which
+/// is something to opt in to with `IncrementalMode::Metadata`, because (tried on
 /// Windows 11 with both NTFS and ReFS):
 ///
 /// - Writing to a file that's mapped into memory doesn't change its modified time
@@ -39,14 +41,28 @@ const MIN_AGE: Duration = Duration::from_secs(2);
 /// - The size and modified time in a directory listing, which are there without
 ///   doing a stat, aren't updated when a file is changed through another hard
 ///   link, not even once it's closed, or while a file that was written to is
-///   still open.
+///   still open. This is why the listing isn't used even when opting in.
 const USE_FILE_STATS: bool = cfg!(target_os = "macos");
 
 /// Whether the stats of files should be used for this run.
-pub fn should_use_file_stats(environment: &impl Environment) -> bool {
-  // the files are usually newly created on the CI, and the incremental file's bytes
-  // should stay the same there when no file's contents changed in case it's cached
-  USE_FILE_STATS && !environment.is_ci()
+pub fn should_use_file_stats(mode: IncrementalMode, environment: &impl Environment) -> bool {
+  match mode {
+    IncrementalMode::Disabled | IncrementalMode::Content => false,
+    // the files are usually newly created on the CI, and the incremental file's bytes
+    // should stay the same there when no file's contents changed in case it's cached
+    IncrementalMode::Auto => USE_FILE_STATS && !environment.is_ci(),
+    IncrementalMode::Metadata => {
+      let can_use = has_fast_file_stat();
+      if !can_use {
+        // not an error because the configuration file could be shared between systems
+        log_debug!(
+          environment,
+          "Using the content of files for incremental because getting their metadata is not fast on this version of Windows."
+        );
+      }
+      can_use
+    }
+  }
 }
 
 /// The stats of files and the hash of the contents they had, which is for
@@ -144,23 +160,22 @@ impl<TEnvironment: Environment> FileStats<TEnvironment> {
   }
 
   fn get_stat_hash(&self, path: &Path) -> Option<StatHash> {
-    let metadata = self.environment.fs_symlink_metadata(path).ok()?;
-    if !metadata.file_type().is_file() {
+    // not trusting the stats on an error means the file gets read, which surfaces
+    // the error when it's a problem with the file
+    let stat = self.environment.file_stat(path).ok()?;
+    if !stat.is_file {
       return None; // what a symlink points at could change
     }
-    let modified = metadata.modified().ok()?;
-    // unlike the modified time, this can't be set to a previous time
-    let changed = metadata.changed().ok()?;
-    if self.start_time.duration_since(modified.max(changed)).ok()? < MIN_AGE {
+    if self.start_time.duration_since(stat.modified.max(stat.changed)).ok()? < MIN_AGE {
       return None;
     }
     let mut hasher = FastInsecureHasher::default();
-    hasher.write_u64(metadata.len());
-    hasher.write_u128(modified.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos());
-    hasher.write_u128(changed.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos());
+    hasher.write_u64(stat.size);
+    hasher.write_u128(stat.modified.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos());
+    hasher.write_u128(stat.changed.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos());
     // for a file that's replaced by another one
-    hasher.write_u64(metadata.ino().unwrap_or(0));
-    hasher.write_u64(metadata.dev().unwrap_or(0));
+    hasher.write_u128(stat.file_id);
+    hasher.write_u64(stat.device_id);
     Some(hasher.finish())
   }
 
@@ -173,7 +188,7 @@ impl<TEnvironment: Environment> FileStats<TEnvironment> {
 }
 
 // these use the real file system because what it does is what's relied on
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod test {
   use std::io::Write;
 
@@ -184,6 +199,9 @@ mod test {
 
   #[test]
   fn sees_changes_to_a_file() {
+    if !has_fast_file_stat() {
+      return;
+    }
     type Action = fn(&Path) -> Option<std::fs::File>;
     fn set_old_time(path: &Path) {
       let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -224,6 +242,7 @@ mod test {
         std::fs::remove_file(path).unwrap();
         None
       }),
+      #[cfg(unix)]
       ("changed to a symlink", true, |path| {
         let target_path = path.with_extension("target");
         std::fs::rename(path, &target_path).unwrap();
@@ -257,6 +276,9 @@ mod test {
 
   #[test]
   fn does_not_trust_recently_changed_files() {
+    if !has_fast_file_stat() {
+      return;
+    }
     let temp_dir = tempfile::tempdir().unwrap();
     let path = temp_dir.path().join("file.txt");
     std::fs::write(&path, "text").unwrap();
@@ -269,6 +291,7 @@ mod test {
     assert_eq!(stats.get_stat_hash(&path), None);
   }
 
+  #[cfg(unix)]
   #[test]
   fn does_not_trust_symlinks() {
     let temp_dir = tempfile::tempdir().unwrap();
@@ -285,6 +308,9 @@ mod test {
 
   #[test]
   fn keeps_entries() {
+    if !has_fast_file_stat() {
+      return;
+    }
     let temp_dir = tempfile::tempdir().unwrap();
     let paths = ["a", "b", "c"].map(|name| temp_dir.path().join(name));
     for path in &paths {
@@ -325,6 +351,9 @@ mod test {
 
   #[test]
   fn finds_entries_after_moving_directory() {
+    if !has_fast_file_stat() {
+      return;
+    }
     let temp_dir = tempfile::tempdir().unwrap();
     let dirs = ["a", "b"].map(|name| temp_dir.path().join(name));
     let new_stats = |dir: &Path, entries: FileStatEntries| {

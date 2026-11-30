@@ -28,6 +28,7 @@ use sys_traits::ThreadSleep;
 use crate::plugins::CompilationResult;
 use crate::utils::BasicShowConfirmStrategy;
 use crate::utils::DownloadPolicy;
+use crate::utils::FileStat;
 use crate::utils::LogLevel;
 use crate::utils::NpmrcProxy;
 use crate::utils::OutputSink;
@@ -394,6 +395,11 @@ pub trait Environment:
   fn path_kind(&self, path: impl AsRef<Path>) -> Option<PathKind>;
   /// Reads what a symlink points at without following it any further, which
   /// may be relative to the symlink's directory.
+  /// Stats a path without opening it or following symlinks. This is an
+  /// `Unsupported` error when the system is not capable of it.
+  fn file_stat(&self, path: &Path) -> io::Result<FileStat> {
+    FileStat::from_symlink_metadata(self, path)
+  }
   fn read_link(&self, path: impl AsRef<Path>) -> io::Result<PathBuf>;
   /// Gets whether the directory is the root of an automounter's file system
   /// (ex. `autofs` for `/net` on Linux and macOS), where looking up a child
