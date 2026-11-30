@@ -12,6 +12,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use sys_traits::FsDirEntry;
+use sys_traits::FsMetadataValue;
 use sys_traits::FsReadDir;
 
 use crate::arg_parser::ConfigDiscovery;
@@ -661,6 +662,9 @@ fn resolve_read_dir_thread_count(environment: &impl Environment) -> usize {
 
 struct DirEntries {
   entries: Vec<DirOrConfigEntry>,
+  /// The large files in the directory along with their sizes, including ones
+  /// that aren't in the entries because they didn't match.
+  large_files: Vec<(PathBuf, u64)>,
 }
 
 /// An entry that made it past the pattern and gitignore matching done on the
@@ -775,7 +779,12 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
   /// (it was empty, nothing in it matched, or it couldn't be read for a
   /// non-fatal reason).
   fn read_dir_entries(&self, current_dir: PathBuf) -> Result<Option<(usize, DirEntries)>> {
-    let ReadEntries { entries, entries_read, hint } = match self.read_entries(&current_dir) {
+    let ReadEntries {
+      entries,
+      entries_read,
+      hint,
+      large_files,
+    } = match self.read_entries(&current_dir) {
       Ok(entries) => entries,
       Err(err) => {
         if is_system_volume_error(&current_dir, &err) {
@@ -811,6 +820,7 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
         entries_read,
         DirEntries {
           entries: vec![DirOrConfigEntry::Config(config_file)],
+          large_files: Vec::new(),
         },
       )));
     }
@@ -828,7 +838,13 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
       // below this directory is ever traversed and its gitignore is never needed
       return Ok(None);
     }
-    Ok(Some((entries_read, DirEntries { entries: matched_entries })))
+    Ok(Some((
+      entries_read,
+      DirEntries {
+        entries: matched_entries,
+        large_files,
+      },
+    )))
   }
 
   /// Reads the entries of the directory that could be used.
@@ -851,9 +867,16 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
       if file_type.is_dir() {
         result.entries.push(DirEntry::Directory(entry.path().into_owned()));
       } else if self.glob_matcher.may_match_file_name(&name) || is_config_file_name(&name) {
-        result.entries.push(DirEntry::File {
-          path: entry.path().into_owned(),
-        });
+        let path = entry.path().into_owned();
+        // the directory's listing has the size on Windows, but it would need a
+        // stat elsewhere, so that's done while formatting instead
+        if cfg!(windows)
+          && let Ok(metadata) = entry.metadata()
+          && metadata.len() >= LARGE_FILE_SIZE
+        {
+          result.large_files.push((path.clone(), metadata.len()));
+        }
+        result.entries.push(DirEntry::File { path });
       }
     }
     Ok(result)
@@ -993,6 +1016,18 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
   }
 }
 
+/// Moves the large files to the front with the largest first, keeping the order
+/// of the other ones.
+///
+/// Files are formatted in order, so otherwise formatting could end with every
+/// thread waiting on a single one that's formatting a large file.
+fn move_large_files_first(file_paths: &mut [PathBuf], large_files: &HashMap<PathBuf, u64>) {
+  if large_files.is_empty() {
+    return;
+  }
+  file_paths.sort_by_cached_key(|path| std::cmp::Reverse(large_files.get(path).copied().unwrap_or(0)));
+}
+
 /// What was read from a directory.
 #[derive(Default)]
 struct ReadEntries {
@@ -1001,11 +1036,16 @@ struct ReadEntries {
   entries_read: usize,
   /// Derived from everything that was read.
   hint: DirEntriesHint,
+  large_files: Vec<(PathBuf, u64)>,
 }
 
 fn is_config_file_name(name: &OsStr) -> bool {
   name.to_str().is_some_and(|name| POSSIBLE_CONFIG_FILE_NAMES.contains(&name))
 }
+
+/// The size in bytes of a file that could take long enough to format on its own
+/// that it's worth starting on it early.
+pub const LARGE_FILE_SIZE: u64 = 256 * 1024;
 
 /// Maximum number of directories a reader grabs per lock acquisition. Kept small
 /// so work stays balanced across readers and the matching thread is fed steadily,
@@ -1057,16 +1097,21 @@ impl GlobMatchingProcessor {
 
   pub fn run(&mut self) -> Result<GlobOutput> {
     let mut output = GlobOutput::default();
+    let mut large_files = HashMap::new();
     self.reader_threads.ensure_started(1); // for the start directory
 
     loop {
       let mut pending_dirs = Vec::new();
 
       match self.get_next_entries() {
-        Ok(None) => return Ok(output),
+        Ok(None) => {
+          move_large_files_first(&mut output.file_paths, &large_files);
+          return Ok(output);
+        }
         Err(err) => return Err(err), // error
         Ok(Some(entries)) => {
           for dir in entries.into_iter().flatten() {
+            large_files.extend(dir.large_files);
             for entry in dir.entries {
               match entry {
                 DirOrConfigEntry::Dir(path) => {
@@ -1179,6 +1224,42 @@ mod test {
   use super::*;
   use crate::environment::TestEnvironmentBuilder;
   use crate::utils::GlobPattern;
+
+  #[cfg(windows)]
+  #[tokio::test]
+  async fn should_match_large_files_first() {
+    let large = "a".repeat(LARGE_FILE_SIZE as usize);
+    let environment = TestEnvironmentBuilder::new()
+      .write_file("/a.txt", "")
+      .write_file("/almost_large.txt", &large[1..])
+      .write_file("/z/large.txt", &large)
+      .write_file("/z/larger.txt", &format!("{}a", large))
+      .write_file("/z/not_matched.ts", &format!("{}aa", large))
+      .write_file("/z/z.txt", "")
+      .build();
+    let root_dir = environment.canonicalize("/").unwrap();
+    let result = glob(
+      &environment,
+      GlobOptions {
+        current_config_path: None,
+        start_dir: PathBuf::from("/"),
+        config_discovery: ConfigDiscovery::Default,
+        file_patterns: GlobPatterns {
+          config_includes_from_plugins: false,
+          shebangs: Vec::new(),
+          arg_includes: None,
+          config_includes: Some(vec![GlobPattern::new("**/*.txt".to_string(), root_dir.clone())]),
+          arg_excludes: None,
+          config_excludes: Vec::new(),
+        },
+        pattern_base: root_dir,
+        no_gitignore: false,
+      },
+    )
+    .unwrap();
+    let file_paths = result.file_paths.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>();
+    assert_eq!(file_paths, vec!["/z/larger.txt", "/z/large.txt", "/a.txt", "/almost_large.txt", "/z/z.txt"]);
+  }
 
   // `glob` internally uses tokio::spawn_blocking so that's why these
   // are using tokio::test, then that requires async

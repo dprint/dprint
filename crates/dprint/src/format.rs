@@ -22,6 +22,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
+use sys_traits::FsMetadata;
+use sys_traits::FsMetadataValue;
 use thiserror::Error;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -40,6 +42,7 @@ use crate::resolution::PluginsScope;
 use crate::resolution::PluginsScopeAndPaths;
 use crate::utils::AtomicCounter;
 use crate::utils::ErrorCountLogger;
+use crate::utils::LARGE_FILE_SIZE;
 use crate::utils::Semaphore;
 
 struct TaskWork {
@@ -551,6 +554,9 @@ const MAX_READ_BOUND_BATCHES: Option<usize> = if cfg!(target_os = "macos") { Som
 /// The amount of files to read before deciding what most of the time is spent on.
 const MIN_READ_BOUND_FILES: usize = 64;
 
+/// The amount of files there need to be to look for the large ones.
+const MIN_FILES_TO_STAT: usize = 64;
+
 /// A file to format in a batch (see `run_batches`).
 #[derive(Clone)]
 struct BatchFile {
@@ -619,6 +625,14 @@ async fn run_batches<F, TEnvironment: Environment>(
     read_nanos: AtomicU64::new(0),
     total_nanos: AtomicU64::new(0),
   });
+  // globbing already did this on Windows
+  if cfg!(not(windows)) && queue.len() >= MIN_FILES_TO_STAT {
+    dprint_core::async_runtime::spawn_blocking({
+      let queue = queue.clone();
+      let environment = context.environment.clone();
+      move || queue.move_large_files_first(|path| Some(environment.fs_metadata(path).ok()?.len()))
+    });
+  }
   let skip_stable_format = options.ensure_stable_format.0 && context.plugins_skip_stable_format();
   let mut handles = Vec::new();
   let running_count = Rc::new(Cell::new(0));
@@ -749,6 +763,28 @@ struct BatchQueue {
 impl BatchQueue {
   fn len(&self) -> usize {
     self.files.lock().len()
+  }
+
+  /// Moves the large files to the front, because otherwise formatting could
+  /// end with every thread waiting on a single one that's formatting a large
+  /// file. This is done while the files are being formatted.
+  fn move_large_files_first(&self, get_file_size: impl Fn(&Path) -> Option<u64>) {
+    // start with the files that would be formatted last
+    let paths = self.files.lock().iter().rev().map(|file| file.path.clone()).collect::<Vec<_>>();
+    for (i, path) in paths.into_iter().enumerate() {
+      if i % 16 == 0 && (self.stop.is_raised() || self.len() == 0) {
+        return;
+      }
+      if get_file_size(&path).is_some_and(|size| size >= LARGE_FILE_SIZE) {
+        let mut files = self.files.lock();
+        // it's rare for a file to be large, so this doesn't need to be fast
+        if let Some(index) = files.iter().rposition(|file| Arc::ptr_eq(&file.path, &path))
+          && let Some(file) = files.remove(index)
+        {
+          files.push_front(file);
+        }
+      }
+    }
   }
 
   /// Gets whether more batches would only slow down the others.
@@ -1137,6 +1173,43 @@ mod test {
 
   use super::*;
   use crate::utils::Semaphore;
+
+  #[test]
+  fn moves_large_files_first() {
+    let names = ["a", "large1", "b", "large2", "missing", "c"];
+    let queue = BatchQueue {
+      max_read_bound_batches: None,
+      running_count: AtomicUsize::new(0),
+      file_count: AtomicUsize::new(0),
+      read_nanos: AtomicU64::new(0),
+      total_nanos: AtomicU64::new(0),
+      files: Mutex::new(
+        names
+          .iter()
+          .map(|name| BatchFile {
+            path: Arc::new(PathBuf::from(name)),
+            override_config: Default::default(),
+          })
+          .collect(),
+      ),
+      stop: AtomicFlag::default(),
+      error_count: AtomicCounter::default(),
+    };
+    queue.move_large_files_first(|path| match path.to_str().unwrap() {
+      "missing" => None,
+      name if name.starts_with("large") => Some(LARGE_FILE_SIZE),
+      // a file that was taken to be formatted in the meantime isn't added again
+      "b" => {
+        queue.files.lock().retain(|file| !file.path.ends_with("large1"));
+        Some(LARGE_FILE_SIZE - 1)
+      }
+      _ => Some(0),
+    });
+    let result = std::iter::from_fn(|| queue.pop())
+      .map(|file| file.path.to_string_lossy().into_owned())
+      .collect::<Vec<_>>();
+    assert_eq!(result, vec!["large2", "a", "b", "missing", "c"]);
+  }
 
   #[test]
   fn batches_leave_only_when_bound_by_reading() {
