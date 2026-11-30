@@ -72,6 +72,11 @@ pub struct PluginCacheMeta {
   /// is shared, so a cache hit requires it to still be this tarball's.
   #[serde(skip_serializing_if = "Option::is_none", default)]
   pub npm_executable_checksum: Option<String>,
+  /// Path of the executable. Only for process plugins resolved from
+  /// node_modules whose executable is in a per-platform npm package there. A
+  /// cache hit requires it to still be where the executable resolves to.
+  #[serde(skip_serializing_if = "Option::is_none", default)]
+  pub node_modules_executable_path: Option<String>,
   /// Modification stamps for the local source file(s). Present only for local
   /// sources, where edits must invalidate the cache; absent for content-pinned
   /// remote and versioned-npm sources, whose mere presence is a cache hit.
@@ -102,13 +107,16 @@ impl PluginCacheMeta {
   pub fn artifact_file_path(&self, hash: &str, environment: &impl Environment) -> PathBuf {
     match self.plugin_kind {
       PluginKind::Wasm => wasm_artifact_path(hash, environment),
-      PluginKind::Process => match &self.npm_executable_sub_path {
-        Some(sub_path) => npm_cache_dir(environment).join(sub_path),
-        None => {
+      PluginKind::Process => {
+        if let Some(path) = &self.node_modules_executable_path {
+          PathBuf::from(path)
+        } else if let Some(sub_path) = &self.npm_executable_sub_path {
+          npm_cache_dir(environment).join(sub_path)
+        } else {
           let sub_path = self.executable_sub_path.as_deref().unwrap_or_default();
           process_dir_path(hash, environment).join(sub_path)
         }
-      },
+      }
     }
   }
 }
@@ -222,6 +230,7 @@ mod test {
       executable_sub_path: None,
       npm_executable_sub_path: None,
       npm_executable_checksum: None,
+      node_modules_executable_path: None,
       local_stamps: None,
       config_file_matching: Vec::new(),
     }

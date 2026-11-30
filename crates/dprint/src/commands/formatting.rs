@@ -8283,22 +8283,14 @@ text_formatted"
   #[test]
   fn should_format_with_unversioned_npm_process_plugin_from_node_modules() {
     // unversioned top-level process plugin: plugin.json lives in node_modules,
-    // and each per-platform entry references a versioned `npm:` package. The
-    // per-platform package's tarball is fetched from the registry and its
-    // SHA-256 verified against plugin.json's checksum (covering every file in
-    // the tarball, not just the binary).
+    // and each per-platform entry references a versioned `npm:` package, which is
+    // resolved from node_modules too without using the registry or verifying the
+    // checksum.
     use crate::test_helpers::PROCESS_PLUGIN_BINARY_BYTES;
-    use crate::test_helpers::create_test_npm_tarball;
     use crate::test_helpers::process_plugin_binary_filename;
-    use crate::utils::get_sha256_checksum;
 
     let binary_bytes: &[u8] = &PROCESS_PLUGIN_BINARY_BYTES;
     let binary_filename = process_plugin_binary_filename();
-
-    // build the per-platform npm tarball with the binary inside it
-    let tarball_inner_path = format!("package/{}", binary_filename);
-    let tarball = create_test_npm_tarball(&[(&tarball_inner_path, binary_bytes)]);
-    let tarball_checksum = get_sha256_checksum(&tarball);
 
     // craft a plugin.json whose every-platform reference is `npm:` and points
     // at the same dep package (so this test is platform-independent)
@@ -8314,22 +8306,16 @@ text_formatted"
   "windows-x86_64":  {{ "reference": "npm:test-process-bin@0.1.0/{1}", "checksum": "{0}" }},
   "windows-aarch64": {{ "reference": "npm:test-process-bin@0.1.0/{1}", "checksum": "{0}" }}
 }}"#,
-      tarball_checksum, binary_filename,
+      "not-verified", binary_filename,
     );
 
-    let packument = serde_json::json!({
-      "versions": {
-        "0.1.0": { "dist": { "tarball": "https://registry.npmjs.org/test-process-bin/-/test-process-bin-0.1.0.tgz" } }
-      }
-    });
-
+    let binary_path = format!("/node_modules/test-process-bin/{}", binary_filename);
     let environment = TestEnvironmentBuilder::new()
       .with_local_config("/dprint.json", |c| {
         c.add_plugin("npm:test-process/plugin.json");
       })
       .write_file("/node_modules/test-process/plugin.json", plugin_json.as_bytes())
-      .add_remote_file("https://registry.npmjs.org/test-process-bin", &packument.to_string())
-      .add_remote_file_bytes("https://registry.npmjs.org/test-process-bin/-/test-process-bin-0.1.0.tgz", tarball)
+      .write_file(&binary_path, binary_bytes)
       .write_file("/file.txt_ps", "text")
       .build();
 
@@ -8337,7 +8323,33 @@ text_formatted"
     assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
     assert_eq!(environment.read_file("/file.txt_ps").unwrap(), "text_formatted_process");
 
-    let _ = environment.take_stderr_messages(); // drain process-plugin extract progress
+    assert_eq!(environment.remote_file_request_count("https://registry.npmjs.org/test-process-bin"), 0);
+
+    // it's only set up once
+    let installed = || {
+      run_test_cli(vec!["install"], &environment).unwrap();
+      let text = environment.take_stdout_messages().remove(0);
+      environment.clear_logs();
+      text.contains("Already installed")
+    };
+    assert!(installed());
+    // set up again when the package manager changes the executable
+    environment.write_file_bytes(&binary_path, &[binary_bytes, b"\0"].concat()).unwrap();
+    assert!(!installed());
+    assert!(installed());
+    // or when it resolves elsewhere
+    environment.mk_dir_all("/node_modules/test-process/node_modules/test-process-bin").unwrap();
+    let nested_path = format!("/node_modules/test-process/node_modules/test-process-bin/{}", binary_filename);
+    environment.write_file_bytes(&nested_path, binary_bytes).unwrap();
+    assert!(!installed());
+    assert!(installed());
+    // never removes what's in node_modules, even when it can't be used
+    environment.remove_file(&nested_path).unwrap();
+    let err = run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).err().unwrap();
+    err.assert_exit_code(12);
+    assert!(environment.path_exists(&binary_path));
+    assert!(environment.path_exists("/node_modules/test-process/plugin.json"));
+    environment.clear_logs();
   }
 
   fn get_node_modules_incremental_file_path(environment: &TestEnvironment, node_modules_parent_dir: &str, relative_path: &str) -> String {

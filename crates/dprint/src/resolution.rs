@@ -1819,7 +1819,8 @@ fn get_process_plugin_config_hash(plugin_file: Option<String>, config: Option<&C
 /// which is an npm plugin without a version that's resolved from node_modules
 /// (ex. updating the package changes it). Every other process plugin needs a
 /// checksum in the config file, and the plugin file pins the executables with
-/// their checksums.
+/// their checksums. That's not the case for an executable in node_modules, which
+/// is trusted to be what the package manager installed for the plugin file.
 pub fn get_unpinned_plugin_file_checksum(plugin: &PluginSourceReference, environment: &impl Environment) -> Option<String> {
   let PathSource::Npm(npm_source) = &plugin.path_source else {
     return None;

@@ -39,8 +39,12 @@ impl AutoInstall {
   ///
   /// A Wasm plugin that's a file is always allowed because it only needs to be
   /// compiled. That's not the case for a process plugin, because setting one up
-  /// runs it and may download its executable.
+  /// runs it and may download its executable, unless it's resolved from
+  /// node_modules, where the user installed it and nothing is downloaded.
   pub fn allows(&self, plugin_reference: &PluginSourceReference) -> bool {
+    if plugin_reference.is_from_node_modules() {
+      return true;
+    }
     match plugin_reference.plugin_kind() {
       Some(kind) => self.allows_download(kind) || (kind == PluginKind::Wasm && !plugin_reference.is_downloaded()),
       None => *self == AutoInstall::Always,
@@ -84,7 +88,6 @@ mod test {
   use crate::plugins::PluginCache;
   use crate::plugins::PluginResolver;
   use crate::plugins::PluginResolverOptions;
-  use crate::plugins::npm_resolution::resolve_npm_from_node_modules;
   use crate::test_helpers::TestProcessPluginFile;
   use crate::test_helpers::create_test_npm_tarball;
   use crate::test_helpers::get_singular_formatted_text;
@@ -420,80 +423,30 @@ mod test {
   }
 
   #[test]
-  fn should_not_download_for_node_modules_process_plugin() {
-    let tarball = create_test_npm_tarball(&[("package/foo", b"not an executable")]);
-    let checksum = crate::utils::get_sha256_checksum(&tarball);
-    let packument_url = "https://registry.npmjs.org/foo-bin";
-    let tarball_url = "https://registry.npmjs.org/foo-bin/-/foo-bin-1.0.0.tgz";
-    let packument = serde_json::json!({ "versions": { "1.0.0": { "dist": { "tarball": tarball_url } } } });
-    let plugin_file = serde_json::json!({
-      "schemaVersion": 2,
-      "name": "foo",
-      "version": "1.0.0",
-      "linux-x86_64": { "reference": "npm:foo-bin@1.0.0/foo", "checksum": checksum },
-    });
-    let environment = TestEnvironmentBuilder::new()
-      .add_remote_file_bytes(tarball_url, tarball)
-      .add_remote_file(packument_url, &packument.to_string())
-      .write_file("/node_modules/foo/plugin.json", plugin_file.to_string())
-      .write_file("/file.txt", "text")
-      .with_default_config(|config| {
-        config.add_plugin("npm:foo/plugin.json");
-      })
-      .build();
-    environment.set_os("linux");
-    environment.set_cpu_arch("x86_64");
-    for value in ["0", "wasm"] {
-      environment.set_env_var(ENV_VAR, Some(value));
-      let err = run_test_cli(vec!["fmt", "/file.txt"], &environment).err().unwrap();
-      err.assert_exit_code(12);
-      assert_eq!(environment.remote_file_request_count(packument_url), 0);
-      assert_eq!(environment.remote_file_request_count(tarball_url), 0);
-    }
-
-    // uses the executable once it's in the npm cache
-    let specifier = crate::utils::NpmSpecifier {
-      name: "foo".to_string(),
-      version: None,
-      path: "plugin.json".to_string(),
-    };
-    environment.run_in_runtime({
-      let environment = environment.clone();
-      async move {
-        for auto_install in [AutoInstall::Always, AutoInstall::Wasm, AutoInstall::Never] {
-          let resolved = resolve_npm_from_node_modules(&specifier, "/".as_ref(), auto_install, &environment)
-            .await
-            .unwrap();
-          assert!(resolved.pre_resolved_executable.is_some());
-        }
-      }
-    });
-    assert_eq!(environment.remote_file_request_count(tarball_url), 1);
-  }
-
-  #[test]
-  fn should_not_run_node_modules_process_plugin_that_needs_no_download() {
+  fn should_use_process_plugin_in_node_modules() {
+    let binary: &[u8] = &crate::test_helpers::PROCESS_PLUGIN_BINARY_BYTES;
+    let binary_name = crate::test_helpers::process_plugin_binary_filename();
     let zip: &[u8] = &crate::test_helpers::PROCESS_PLUGIN_ZIP_BYTES;
-    let plugin_text = TestProcessPluginFile::default().text().replace(PROCESS_ZIP_URL, "plugin.zip");
+    let plugin_file = TestProcessPluginFile::default();
     for value in ["0", "wasm"] {
-      let environment = TestEnvironmentBuilder::new()
-        .write_file("/node_modules/foo/plugin.json", &plugin_text)
-        .write_file("/node_modules/foo/plugin.zip", zip)
-        .write_file("/file.txt_ps", "text")
-        .with_default_config(|config| {
-          config.add_plugin("npm:foo/plugin.json");
-        })
-        .build();
-      environment.set_env_var(ENV_VAR, Some(value));
-      let err = run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).err().unwrap();
-      err.assert_exit_code(12);
-      assert!(err.to_string().contains("The plugin is not installed"), "{}", err.to_string());
-      assert_eq!(environment.take_stderr_messages(), Vec::<String>::new());
-
-      run_test_cli(vec!["install"], &environment).unwrap();
-      environment.clear_logs();
-      run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).unwrap();
-      assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
+      // the executable is in another package or in the plugin's
+      for reference in [format!("npm:foo-bin@1.0.0/{}", binary_name), "plugin.zip".to_string()] {
+        let environment = TestEnvironmentBuilder::new()
+          .write_file("/node_modules/foo/plugin.json", plugin_file.text().replace(PROCESS_ZIP_URL, &reference))
+          .write_file("/node_modules/foo/plugin.zip", zip)
+          .write_file(format!("/node_modules/foo-bin/{}", binary_name), binary)
+          .write_file("/file.txt_ps", "text")
+          .with_default_config(|config| {
+            config.add_plugin("npm:foo/plugin.json");
+          })
+          .build();
+        environment.set_env_var(ENV_VAR, Some(value));
+        run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).unwrap();
+        assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
+        // nothing was looked up
+        assert_eq!(environment.remote_file_request_count("https://registry.npmjs.org/foo-bin"), 0);
+        environment.clear_logs();
+      }
     }
   }
 
