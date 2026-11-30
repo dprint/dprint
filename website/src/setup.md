@@ -112,11 +112,13 @@ Note: A process plugin that's already installed (ex. for another project) is sti
 
 ## Allowed Hosts
 
-By default, the CLI downloads from any host. Set the `DPRINT_ALLOWED_HOSTS` environment variable to a comma-separated list of the only hosts to connect to, which includes their subdomains:
+By default, the CLI downloads from any host. Set the `DPRINT_ALLOWED_HOSTS` environment variable to a comma-separated list of the only hosts to connect to:
 
 ```sh
 export DPRINT_ALLOWED_HOSTS=registry.npmjs.org
 ```
+
+Use a wildcard to allow the subdomains of a domain, which doesn't include the domain itself (ex. `*.example.com`), or any host (`*`).
 
 This applies to every command and only allows `https`. When using a proxy, its host needs to be in the list as well. Editors also still ask before downloading from a domain that isn't [trusted](#trusted-domains).
 

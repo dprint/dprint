@@ -8,15 +8,15 @@ use crate::environment::Environment;
 
 pub const ALLOWED_HOSTS_ENV_VAR_NAME: &str = "DPRINT_ALLOWED_HOSTS";
 
-/// The hosts that dprint may connect to, which includes their subdomains and is
-/// any host when the `DPRINT_ALLOWED_HOSTS` environment variable isn't set. The
-/// environment enforces it for every request it sends.
+/// The hosts that dprint may connect to, which is any host when the
+/// `DPRINT_ALLOWED_HOSTS` environment variable isn't set. The environment
+/// enforces it for every request it sends.
 ///
 /// IMPORTANT: This only ever limits what's downloaded. It must never allow what
 /// something else doesn't (ex. `DownloadPolicy`), because the environment may be
 /// from the project (see `TrustedDomains::from_settings`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AllowedHosts(Option<Vec<String>>);
+pub struct AllowedHosts(Option<Vec<HostPattern>>);
 
 impl AllowedHosts {
   #[cfg(test)]
@@ -28,7 +28,7 @@ impl AllowedHosts {
     Self::parse_env(environment).0
   }
 
-  /// Gets the hosts along with the values that aren't a host, which match nothing.
+  /// Gets the hosts along with the values that aren't valid, which match nothing.
   fn parse_env(environment: &impl Environment) -> (Self, Vec<String>) {
     let Some(text) = environment.env_var(ALLOWED_HOSTS_ENV_VAR_NAME).filter(|value| !value.is_empty()) else {
       return (AllowedHosts(None), Vec::new());
@@ -36,7 +36,7 @@ impl AllowedHosts {
     let mut hosts = Vec::new();
     let mut invalid_values = Vec::new();
     for value in text.to_string_lossy().split(',').map(|value| value.trim()) {
-      match TrustedDomains::parse_domain(value) {
+      match HostPattern::parse(value) {
         Some(host) => hosts.push(host),
         None if value.is_empty() => {}
         None => invalid_values.push(value.to_string()),
@@ -103,19 +103,70 @@ impl AllowedHosts {
 
   fn allows_host(&self, url: &Url) -> bool {
     match &self.0 {
-      Some(hosts) => TrustedDomains::contains_host_of(hosts, url),
+      Some(hosts) => hosts.iter().any(|pattern| pattern.matches(url)),
       None => true,
     }
   }
 }
 
-/// Warns about the values of the environment variable that aren't a host, which
+/// A value in the list of hosts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostPattern {
+  /// Any host (`*`).
+  Any,
+  /// Only this host.
+  Exact(String),
+  /// The subdomains of this domain at any depth, but not itself (`*.example.com`).
+  Subdomains(String),
+}
+
+impl HostPattern {
+  fn parse(value: &str) -> Option<Self> {
+    if value == "*" {
+      return Some(HostPattern::Any);
+    }
+    let (host, is_subdomains) = match value.strip_prefix("*.") {
+      Some(domain) => (domain, true),
+      None => (value, false),
+    };
+    // this may be meant to match subdomains (ex. like in `NO_PROXY`)
+    if host.starts_with('.') {
+      return None;
+    }
+    let host = TrustedDomains::parse_domain(host)?;
+    if !is_subdomains {
+      Some(HostPattern::Exact(host))
+    } else if matches!(url::Host::parse(&host), Ok(url::Host::Domain(_))) {
+      Some(HostPattern::Subdomains(host))
+    } else {
+      // an IP address doesn't have subdomains
+      None
+    }
+  }
+
+  fn matches(&self, url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+      return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    match self {
+      HostPattern::Any => true,
+      HostPattern::Exact(allowed_host) => host == *allowed_host,
+      HostPattern::Subdomains(domain) => host
+        .strip_suffix(domain.as_str())
+        .and_then(|prefix| prefix.strip_suffix('.'))
+        .is_some_and(|subdomain| !subdomain.is_empty()),
+    }
+  }
+}
+
+/// Warns about the values of the environment variable that aren't valid, which
 /// is separate from getting the hosts so it's only done once.
 pub fn warn_invalid_allowed_hosts(environment: &impl Environment) {
   for value in AllowedHosts::parse_env(environment).1 {
     log_warn!(
       environment,
-      "Ignoring invalid value \"{}\" in {}. Expected a comma-separated list of hosts (ex. \"registry.npmjs.org\").",
+      "Ignoring invalid value \"{}\" in {}. Expected a comma-separated list of hosts (ex. \"registry.npmjs.org\" or \"*.npmjs.org\" for its subdomains).",
       value,
       ALLOWED_HOSTS_ENV_VAR_NAME,
     );
@@ -171,25 +222,51 @@ mod test {
 
   #[test]
   fn should_parse_env_var() {
+    use HostPattern::Any;
+    let exact = |host: &str| HostPattern::Exact(host.to_string());
+    let subdomains = |host: &str| HostPattern::Subdomains(host.to_string());
     let environment = TestEnvironment::new();
-    let hosts = |hosts: &[&str]| AllowedHosts(Some(hosts.iter().map(|host| host.to_string()).collect()));
     for (value, expected, invalid_values) in [
-      (None, AllowedHosts(None), vec![]),
-      (Some(""), AllowedHosts(None), vec![]),
-      (Some("registry.npmjs.org"), hosts(&["registry.npmjs.org"]), vec![]),
-      (Some("a.com, B.com ,c.com,"), hosts(&["a.com", "b.com", "c.com"]), vec![]),
-      (Some("localhost,127.0.0.1,[::1]"), hosts(&["localhost", "127.0.0.1", "[::1]"]), vec![]),
+      (None, None, vec![]),
+      (Some(""), None, vec![]),
+      (Some("registry.npmjs.org"), Some(vec![exact("registry.npmjs.org")]), vec![]),
+      (
+        Some("a.com, B.com ,c.com.,"),
+        Some(vec![exact("a.com"), exact("b.com"), exact("c.com")]),
+        vec![],
+      ),
+      (
+        Some("localhost,127.0.0.1,[::1]"),
+        Some(vec![exact("localhost"), exact("127.0.0.1"), exact("[::1]")]),
+        vec![],
+      ),
+      (Some("*"), Some(vec![Any]), vec![]),
+      (Some(" * "), Some(vec![Any]), vec![]),
+      (Some("*.a.com, *.B.com"), Some(vec![subdomains("a.com"), subdomains("b.com")]), vec![]),
+      (Some("a.com,*.a.com,*"), Some(vec![exact("a.com"), subdomains("a.com"), Any]), vec![]),
       // allows nothing
-      (Some(","), hosts(&[]), vec![]),
-      (Some(" "), hosts(&[]), vec![]),
-      (Some("*"), hosts(&[]), vec!["*"]),
-      (Some("*.a.com,b.com"), hosts(&["b.com"]), vec!["*.a.com"]),
-      (Some("https://a.com"), hosts(&[]), vec!["https://a.com"]),
-      (Some("a.com:443"), hosts(&[]), vec!["a.com:443"]),
-      (Some("a.com/path"), hosts(&[]), vec!["a.com/path"]),
+      (Some(","), Some(vec![]), vec![]),
+      (Some(" "), Some(vec![]), vec![]),
+      (Some("*.,b.com"), Some(vec![exact("b.com")]), vec!["*."]),
+      (Some("**"), Some(vec![]), vec!["**"]),
+      (Some("*.*"), Some(vec![]), vec!["*.*"]),
+      (Some("*.*.a.com"), Some(vec![]), vec!["*.*.a.com"]),
+      (Some("*a.com"), Some(vec![]), vec!["*a.com"]),
+      (Some("a.*"), Some(vec![]), vec!["a.*"]),
+      (Some("a.*.com"), Some(vec![]), vec!["a.*.com"]),
+      (Some("a-*.a.com"), Some(vec![]), vec!["a-*.a.com"]),
+      (Some(".a.com"), Some(vec![]), vec![".a.com"]),
+      (Some("*..a.com"), Some(vec![]), vec!["*..a.com"]),
+      (Some("*.127.0.0.1"), Some(vec![]), vec!["*.127.0.0.1"]),
+      (Some("*.0.0.1"), Some(vec![]), vec!["*.0.0.1"]),
+      (Some("*.[::1]"), Some(vec![]), vec!["*.[::1]"]),
+      (Some("https://a.com"), Some(vec![]), vec!["https://a.com"]),
+      (Some("a.com:443"), Some(vec![]), vec!["a.com:443"]),
+      (Some("*:443"), Some(vec![]), vec!["*:443"]),
+      (Some("a.com/path"), Some(vec![]), vec!["a.com/path"]),
     ] {
       environment.set_env_var(ENV_VAR, value);
-      assert_eq!(AllowedHosts::from_env(&environment), expected, "{:?}", value);
+      assert_eq!(AllowedHosts::from_env(&environment), AllowedHosts(expected), "{:?}", value);
       warn_invalid_allowed_hosts(&environment);
       assert_eq!(
         environment.take_stderr_messages(),
@@ -202,43 +279,89 @@ mod test {
 
   #[test]
   fn should_allow_urls() {
-    let allowed_hosts = get_allowed_hosts("npmjs.org,127.0.0.1,[::1]");
-    for url in [
-      "https://npmjs.org",
-      "https://registry.npmjs.org/package",
-      "https://REGISTRY.npmjs.org./package",
-      "https://registry.npmjs.org:8443/package",
-      "https://user:pass@registry.npmjs.org/package",
-      "https://127.0.0.1/",
-      "https://127.1/",
-      "https://[::1]/",
+    for (value, allowed, not_allowed) in [
+      (
+        "npmjs.org,127.0.0.1,[::1]",
+        vec![
+          "https://npmjs.org",
+          "https://NPMJS.org./package",
+          "https://npmjs.org:8443/package",
+          "https://user:pass@npmjs.org/package",
+          "https://127.0.0.1/",
+          "https://127.1/",
+          "https://[::1]/",
+        ],
+        vec![
+          // only the exact host
+          ("https://registry.npmjs.org/", "registry.npmjs.org"),
+          ("https://notnpmjs.org/", "notnpmjs.org"),
+          ("https://npmjs.org.example.com/", "npmjs.org.example.com"),
+          ("https://npmjs.org@example.com/", "example.com"),
+          ("https://example.com/npmjs.org", "example.com"),
+          ("https://org/", "org"),
+          ("https://127.0.0.2/", "127.0.0.2"),
+          ("http://example.com/", "example.com"),
+        ],
+      ),
+      (
+        "*.npmjs.org",
+        vec![
+          "https://registry.npmjs.org/",
+          "https://REGISTRY.npmjs.org./",
+          "https://a.b.npmjs.org/",
+          "https://npmjs.org.npmjs.org/",
+        ],
+        vec![
+          // only the subdomains
+          ("https://npmjs.org/", "npmjs.org"),
+          ("https://npmjs.org./", "npmjs.org."),
+          ("https://notnpmjs.org/", "notnpmjs.org"),
+          ("https://registry.notnpmjs.org/", "registry.notnpmjs.org"),
+          ("https://registry.npmjs.org.example.com/", "registry.npmjs.org.example.com"),
+          ("https://registry.npmjs.org@example.com/", "example.com"),
+        ],
+      ),
+      (
+        "npmjs.org,*.npmjs.org",
+        vec!["https://npmjs.org/", "https://registry.npmjs.org/"],
+        vec![("https://example.com/", "example.com")],
+      ),
+      (
+        "*",
+        vec!["https://npmjs.org/", "https://127.0.0.1/", "https://[::1]/", "https://localhost/"],
+        vec![],
+      ),
+      (",", vec![], vec![("https://npmjs.org/", "npmjs.org")]),
     ] {
-      assert!(allowed_hosts.ensure_allows_url(&parse(url)).is_ok(), "{}", url);
-      assert!(get_allowed_hosts("").ensure_allows_url(&parse(url)).is_ok(), "{}", url);
-      assert!(get_allowed_hosts(",").ensure_allows_url(&parse(url)).is_err(), "{}", url);
+      let allowed_hosts = get_allowed_hosts(value);
+      for url in allowed {
+        assert!(allowed_hosts.ensure_allows_url(&parse(url)).is_ok(), "{} {}", value, url);
+        assert!(get_allowed_hosts("").ensure_allows_url(&parse(url)).is_ok(), "{}", url);
+      }
+      for (url, host) in not_allowed {
+        assert_eq!(
+          allowed_hosts.ensure_allows_url(&parse(url)).map_err(|err| err.to_string()),
+          Err(format!(
+            "Downloading {} is not allowed because {} is not in DPRINT_ALLOWED_HOSTS.",
+            display_url(&parse(url)),
+            host
+          )),
+          "{} {}",
+          value,
+          url,
+        );
+      }
     }
-    for (url, host) in [
-      ("https://notnpmjs.org/", "notnpmjs.org"),
-      ("https://npmjs.org.example.com/", "npmjs.org.example.com"),
-      ("https://npmjs.org@example.com/", "example.com"),
-      ("https://example.com/npmjs.org", "example.com"),
-      ("https://org/", "org"),
-      ("https://127.0.0.2/", "127.0.0.2"),
-      ("http://example.com/", "example.com"),
+    for (value, url) in [
+      ("npmjs.org", "http://npmjs.org/"),
+      ("*.npmjs.org", "http://registry.npmjs.org/"),
+      ("*", "http://npmjs.org/"),
     ] {
       assert_eq!(
-        allowed_hosts.ensure_allows_url(&parse(url)).err().unwrap().to_string(),
-        format!(
-          "Downloading {} is not allowed because {} is not in DPRINT_ALLOWED_HOSTS.",
-          display_url(&parse(url)),
-          host
-        ),
+        get_allowed_hosts(value).ensure_allows_url(&parse(url)).err().unwrap().to_string(),
+        format!("Downloading {} is not allowed because DPRINT_ALLOWED_HOSTS only allows https urls.", url)
       );
     }
-    assert_eq!(
-      allowed_hosts.ensure_allows_url(&parse("http://npmjs.org/")).err().unwrap().to_string(),
-      "Downloading http://npmjs.org/ is not allowed because DPRINT_ALLOWED_HOSTS only allows https urls."
-    );
     assert!(get_allowed_hosts("").ensure_allows_url(&parse("http://example.com")).is_ok());
   }
 
@@ -261,7 +384,7 @@ mod test {
   #[test]
   fn should_allow_proxies() {
     let url = parse("https://registry.npmjs.org/package");
-    let allowed_hosts = get_allowed_hosts("registry.npmjs.org,proxy.corp,127.0.0.1");
+    let allowed_hosts = get_allowed_hosts("registry.npmjs.org,proxy.corp,*.proxies.corp,127.0.0.1");
     // how the proxy is connected to doesn't matter because what's sent through it is https
     for proxy in [
       "http://proxy.corp:8080",
@@ -271,7 +394,8 @@ mod test {
       "proxy.corp:8080",
       "proxy.corp",
       "http://user:p@ss@proxy.corp:8080",
-      "http://sub.proxy.corp",
+      "http://sub.proxies.corp",
+      "socks5://SUB.proxies.corp:1080",
       "http://127.0.0.1:8080",
       "127.0.0.1:8080",
     ] {
@@ -282,6 +406,8 @@ mod test {
       ("proxy.example:8080", Some("proxy.example")),
       ("socks5://proxy.example", Some("proxy.example")),
       ("http://proxy.corp.example", Some("proxy.corp.example")),
+      ("http://sub.proxy.corp", Some("sub.proxy.corp")),
+      ("http://proxies.corp", Some("proxies.corp")),
       // the credentials and path aren't the host
       ("http://proxy.corp@proxy.example", Some("proxy.example")),
       ("http://user:proxy.corp@proxy.example", Some("proxy.example")),
@@ -305,6 +431,8 @@ mod test {
         proxy
       );
       assert!(get_allowed_hosts("").ensure_allows_proxy(&url, proxy).is_ok(), "{}", proxy);
+      // any host, but it still needs to be one
+      assert_eq!(get_allowed_hosts("*").ensure_allows_proxy(&url, proxy).is_ok(), !host.is_empty(), "{}", proxy);
     }
   }
 
@@ -411,11 +539,13 @@ mod test {
     assert_eq!(get_downloads(&url_plugin), vec!["https://example.com/plugin.wasm"]);
     assert_eq!(get_downloads(&npm_plugin).len(), 2);
     for (value, url_plugin_count, npm_plugin_count) in [
-      ("example.com", 1, 1),     // the registry is a subdomain, but its proxy isn't allowed
-      ("npm.example.com", 0, 1), // same
-      ("proxy.example", 0, 0),   // nothing to download through it
+      ("example.com", 1, 0),
+      ("*.example.com", 0, 1), // the registry, but not its proxy
+      ("npm.example.com", 0, 1),
+      ("proxy.example", 0, 0), // there's nothing to download through it
       ("registry.npmjs.org", 0, 0),
       ("npm.example.com,proxy.example", 0, 2),
+      ("*", 1, 2),
     ] {
       environment.set_env_var(ENV_VAR, Some(value));
       assert_eq!(get_downloads(&url_plugin).len(), url_plugin_count, "{}", value);
@@ -495,7 +625,7 @@ mod test {
   #[test]
   fn should_warn_once_about_invalid_values() {
     let environment = with_npm_plugin_environment(r#""npm:test-plugin@1.0.0""#);
-    environment.set_env_var(ENV_VAR, Some("*.example.com,registry.npmjs.org"));
+    environment.set_env_var(ENV_VAR, Some("a.*.com,registry.npmjs.org"));
     for args in [vec!["--version"], vec!["completions", "bash"], vec!["clear-cache"]] {
       run_test_cli(args, &environment).unwrap();
       assert_eq!(environment.take_stderr_messages(), Vec::<String>::new());
@@ -504,7 +634,7 @@ mod test {
     for args in [vec!["install"], vec!["fmt"], vec!["check"], vec!["--help"]] {
       run_test_cli(args, &environment).unwrap();
       let messages = environment.take_stderr_messages();
-      let count = messages.iter().filter(|message| **message == invalid_value_message("*.example.com")).count();
+      let count = messages.iter().filter(|message| **message == invalid_value_message("a.*.com")).count();
       assert_eq!(count, 1, "{:?}", messages);
       environment.clear_logs();
     }
@@ -536,6 +666,8 @@ mod test {
   }
 
   fn invalid_value_message(value: &str) -> String {
-    format!("Ignoring invalid value \"{value}\" in DPRINT_ALLOWED_HOSTS. Expected a comma-separated list of hosts (ex. \"registry.npmjs.org\").")
+    format!(
+      "Ignoring invalid value \"{value}\" in DPRINT_ALLOWED_HOSTS. Expected a comma-separated list of hosts (ex. \"registry.npmjs.org\" or \"*.npmjs.org\" for its subdomains)."
+    )
   }
 }

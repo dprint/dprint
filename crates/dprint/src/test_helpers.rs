@@ -412,8 +412,8 @@ ENVIRONMENT VARIABLES:
                        the rest.
   DPRINT_ALLOWED_HOSTS
                        Comma-separated list of the only hosts to connect to, which
-                       includes their subdomains and needs to include the host of
-                       a proxy (ex. registry.npmjs.org,plugins.dprint.dev).
+                       needs to include the host of a proxy. Use a wildcard for
+                       subdomains (ex. registry.npmjs.org,*.dprint.dev).
   HTTPS_PROXY          Proxy to use when downloading plugins or configuration
                        files (also supports HTTP_PROXY and NO_PROXY).
   NO_COLOR             Disables coloured output.
