@@ -544,7 +544,7 @@ Inheriting is opt-in (rather than opt-out) so that adding a configuration file h
 
 By default, dprint will only format files that have changed since the last time you formatted the code in order to drastically improve performance.
 
-If you want to disable this functionality, you may specify the following in your dprint configuration file:
+You can disable this or choose how dprint finds the files that changed in your dprint configuration file:
 
 ```json
 {
@@ -554,33 +554,17 @@ If you want to disable this functionality, you may specify the following in your
 }
 ```
 
-Alternatively, specify `--incremental=false` on the CLI:
+The possible values are:
+
+- `true` (default) - Uses `"metadata"` on macOS except on a CI and `"content"` everywhere else.
+- `false` - Formats every file.
+- `"content"` - Opens every file and compares its content. Specify this if your files are on a file system where the metadata isn't reliable (ex. some network drives).
+- `"metadata"` - Does not open the files whose metadata (ex. size, modified time, and change time) has not changed and compares the content of the rest. Windows always uses `"content"` because the metadata is not reliable there.
+
+Alternatively, specify the value on the CLI:
 
 ```sh
 dprint fmt --incremental=false
-```
-
-### Incremental mode
-
-To choose how dprint finds the files that changed, specify one of these values instead of `true` or `false`:
-
-- `"content"` - Opens every file and compares its content.
-- `"metadata"` - Does not open the files whose metadata (ex. size, modified time, and change time) has not changed and compares the content of the rest. Windows always uses `"content"` because the metadata is not reliable there.
-
-By default, `"metadata"` is used on macOS except on a CI and `"content"` is used everywhere else. Specify `"content"` if your files are on a file system where the metadata isn't reliable (ex. some network drives).
-
-```json
-{
-  // etc...
-  "incremental": "content"
-  // etc...
-}
-```
-
-Or on the CLI:
-
-```sh
-dprint fmt --incremental=content
 ```
 
 Specifying only `--incremental` (or `--incremental=true`) uses the value in the configuration file when it's `"content"` or `"metadata"`.
