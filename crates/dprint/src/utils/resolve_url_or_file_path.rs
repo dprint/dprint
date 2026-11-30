@@ -17,6 +17,7 @@ use crate::environment::Environment;
 use crate::plugins::config_file_not_installed_error;
 use crate::plugins::config_file_reload_error;
 use crate::utils::DownloadPolicy;
+use crate::utils::HostNotAllowedError;
 use crate::utils::RemotePathSource;
 use crate::utils::UntrustedDownloadError;
 
@@ -121,6 +122,8 @@ async fn resolve_url_to_file_with_cache<TEnvironment: Environment>(
       // one that needs to be allowed (ex. in an editor) isn't a failure to reach the server, so
       // the next check isn't deferred, which would be for the cli too
       Ok(Some(cached)) if UntrustedDownloadError::find(&err).is_some() => Ok(cached),
+      // the user chose to not connect to it, so only say so when they ask to
+      Ok(Some(cached)) if HostNotAllowedError::is_in(&err) && cache_mode != RemoteCacheMode::Reload => Ok(cached),
       Ok(Some(cached)) => {
         log_warn!(
           environment,
@@ -129,7 +132,9 @@ async fn resolve_url_to_file_with_cache<TEnvironment: Environment>(
           url,
           err
         );
-        defer_next_check(&cache, url);
+        if !HostNotAllowedError::is_in(&err) {
+          defer_next_check(&cache, url);
+        }
         Ok(cached)
       }
       // the download error is the useful one

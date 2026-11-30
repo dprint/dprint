@@ -1,3 +1,4 @@
+mod allowed_hosts;
 mod cached_downloader;
 mod certs;
 mod checksums;
@@ -31,6 +32,7 @@ mod update_checker;
 mod url;
 
 pub use self::url::*;
+pub use allowed_hosts::*;
 pub use cached_downloader::*;
 pub use checksums::*;
 pub use command::*;

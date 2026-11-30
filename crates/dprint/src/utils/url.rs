@@ -12,6 +12,7 @@ use url::Url;
 
 use self::unsafe_certs::NoCertificateVerification;
 
+use super::AllowedHosts;
 use super::Logger;
 use super::certs::get_root_cert_store;
 use super::logging::ProgressBarStyle;
@@ -56,8 +57,8 @@ impl RealUrlDownloader {
     })
   }
 
-  pub async fn download(&self, url: &Url, options: DownloadOptions<'_>) -> Result<Option<DownloadedFile>> {
-    let client = self.get_client(url, options.proxy).await?;
+  pub async fn download(&self, url: &Url, options: DownloadOptions<'_>, allowed_hosts: &AllowedHosts) -> Result<Option<DownloadedFile>> {
+    let client = self.get_client(url, options.proxy, allowed_hosts).await?;
     let max_retries = if options.fail_fast { 0 } else { MAX_RETRIES };
     let mut last_error = None;
     for retry_count in 0..=max_retries {
@@ -79,18 +80,24 @@ impl RealUrlDownloader {
     let url = Url::parse(url)?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
-      let client = self.get_client(&url, DownloadProxy::Environment).await?;
+      let client = self.get_client(&url, DownloadProxy::Environment, &AllowedHosts::any()).await?;
       Ok(self.inner_download(&url, DownloadOptions::default(), 0, &client).await?.map(|r| r.content))
     })
   }
 
-  async fn get_client(&self, url: &Url, proxy: DownloadProxy<'_>) -> Result<ClientWithProxy> {
+  async fn get_client(&self, url: &Url, proxy: DownloadProxy<'_>, allowed_hosts: &AllowedHosts) -> Result<ClientWithProxy> {
     let kind = match url.scheme() {
       "https" => UrlKind::Https,
       "http" => UrlKind::Http,
       _ => bail!("Not implemented url scheme: {}", url),
     };
+    allowed_hosts.ensure_allows_url(url)?;
     let proxy = self.client_store.resolve_proxy(kind, url, proxy);
+    // IMPORTANT: Check what the request is really sent through, whichever setting
+    // it's from, because that's what's connected to.
+    if let Some(proxy) = &proxy {
+      allowed_hosts.ensure_allows_proxy(url, proxy)?;
+    }
     // creating a client is expensive because it loads the certificates
     let client_store = self.client_store.clone();
     dprint_core::async_runtime::spawn_blocking(move || client_store.get(proxy)).await?
@@ -346,10 +353,36 @@ impl<TProxyUrlProvider: ProxyProvider> ClientStore<TProxyUrlProvider> {
   }
 }
 
+/// Gets the url of the proxy that's connected to without its credentials from
+/// the text of a proxy setting (see `parse_proxy`).
+pub fn get_proxy_url(text: &str) -> Result<Url> {
+  let (url, _) = split_proxy_credentials(text)?;
+  Url::parse(&url).map_err(|_| anyhow::anyhow!("Invalid proxy {}.", display_proxy(text)))
+}
+
 /// Creates a proxy from the text of a proxy setting, which has the
 /// form `<protocol>://<user>:<password>@<host>:<port>` where everything
 /// but the host is optional.
 fn parse_proxy(text: &str) -> Result<reqwest::Proxy> {
+  let (_, credentials) = split_proxy_credentials(text)?;
+  // IMPORTANT: Use the parsed url so that what's connected to is what's checked
+  // by `AllowedHosts`.
+  let Ok(proxy) = reqwest::Proxy::all(get_proxy_url(text)?) else {
+    bail!("Invalid proxy {}.", display_proxy(text));
+  };
+  Ok(match credentials {
+    Some(credentials) => {
+      let (username, password) = credentials.split_once(':').unwrap_or((credentials, ""));
+      // these get percent decoded before they're sent, so
+      // escape the percent signs to have them sent as written
+      proxy.basic_auth(&username.replace('%', "%25"), &password.replace('%', "%25"))
+    }
+    None => proxy,
+  })
+}
+
+/// Splits the text of a proxy setting into the text of its url and its credentials.
+fn split_proxy_credentials(text: &str) -> Result<(String, Option<&str>)> {
   let (scheme, rest) = match split_proxy_scheme(text) {
     (Some(scheme), rest) => (scheme.to_ascii_lowercase(), rest),
     (None, rest) => ("http".to_string(), rest),
@@ -370,18 +403,7 @@ fn parse_proxy(text: &str) -> Result<reqwest::Proxy> {
   if address.is_empty() {
     bail!("Invalid proxy {}.", display_proxy(text));
   }
-  let Ok(proxy) = reqwest::Proxy::all(format!("{}://{}", scheme, address)) else {
-    bail!("Invalid proxy {}.", display_proxy(text));
-  };
-  Ok(match credentials {
-    Some(credentials) => {
-      let (username, password) = credentials.split_once(':').unwrap_or((credentials, ""));
-      // these get percent decoded before they're sent, so
-      // escape the percent signs to have them sent as written
-      proxy.basic_auth(&username.replace('%', "%25"), &password.replace('%', "%25"))
-    }
-    None => proxy,
-  })
+  Ok((format!("{}://{}", scheme, address), credentials))
 }
 
 /// Describes why a request failed without repeating the url, which reqwest's
@@ -615,6 +637,7 @@ mod test {
   use super::ClientStore;
   use super::RealUrlDownloader;
   use super::UrlKind;
+  use crate::utils::AllowedHosts;
 
   #[test]
   fn client_store_resolves_proxy() {
@@ -749,7 +772,9 @@ mod test {
     let downloader = create_direct_downloader();
     let download = async |path: &str, auth: Option<&str>| {
       let url = format!("{}{}", origin, path).parse().unwrap();
-      downloader.download(&url, DownloadOptions { auth, ..Default::default() }).await
+      downloader
+        .download(&url, DownloadOptions { auth, ..Default::default() }, &AllowedHosts::any())
+        .await
     };
 
     let file = download("/ok", None).await.unwrap().unwrap();
@@ -769,9 +794,12 @@ mod test {
         auth: Some("Bearer T"),
         ..Default::default()
       };
-      assert_eq!(downloader.download(&url, options).await.unwrap().unwrap().content, b"Bearer T");
+      assert_eq!(
+        downloader.download(&url, options, &AllowedHosts::any()).await.unwrap().unwrap().content,
+        b"Bearer T"
+      );
       // base64 of `user:pass`
-      let file = downloader.download(&url, Default::default()).await.unwrap().unwrap();
+      let file = downloader.download(&url, Default::default(), &AllowedHosts::any()).await.unwrap().unwrap();
       assert_eq!(file.content, b"Basic dXNlcjpwYXNz");
     }
 
@@ -831,7 +859,7 @@ mod test {
     let downloader = create_direct_downloader();
     let download = async |path: &str| {
       let url = format!("{}{}", origin, path).parse().unwrap();
-      downloader.download(&url, Default::default()).await
+      downloader.download(&url, Default::default(), &AllowedHosts::any()).await
     };
 
     let file = download("/accept-encoding").await.unwrap().unwrap();
@@ -873,7 +901,7 @@ mod test {
       proxy: DownloadProxy::Url(&proxy),
       ..Default::default()
     };
-    let file = downloader.download(&url, options).await.unwrap().unwrap();
+    let file = downloader.download(&url, options, &AllowedHosts::any()).await.unwrap().unwrap();
     // base64 of `DOMAIN\user:p@ss w%41rd`
     assert_eq!(
       String::from_utf8(file.content).unwrap(),
@@ -882,12 +910,82 @@ mod test {
   }
 
   #[tokio::test]
+  async fn only_connects_to_allowed_hosts() {
+    let environment = crate::environment::TestEnvironment::new();
+    let allowed_hosts = |value: &str| {
+      environment.set_env_var("DPRINT_ALLOWED_HOSTS", Some(value));
+      AllowedHosts::from_env(&environment)
+    };
+    // accepting a connection means it was connected to
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let was_connected_to = || listener.accept().is_ok();
+    let address = listener.local_addr().unwrap();
+    let downloader = create_downloader(NoProxy::from_string("direct.invalid"));
+    let download = async |url: &str, proxy: DownloadProxy<'_>, hosts: &str| {
+      let options = DownloadOptions {
+        proxy,
+        fail_fast: true,
+        ..Default::default()
+      };
+      downloader
+        .download(&url.parse().unwrap(), options, &allowed_hosts(hosts))
+        .await
+        .err()
+        .unwrap()
+        .to_string()
+    };
+
+    let direct_url = format!("https://{}/file", address);
+    let message = download(&direct_url, DownloadProxy::Direct, "example.com").await;
+    assert!(message.ends_with("127.0.0.1 is not in DPRINT_ALLOWED_HOSTS."), "{}", message);
+    assert!(!was_connected_to());
+
+    let url = "https://example.invalid/file";
+    for proxy in [
+      format!("http://{}", address),
+      format!("https://user:pass@{}", address),
+      format!("socks5://{}", address),
+      address.to_string(),
+    ] {
+      let source = crate::utils::NpmrcProxy {
+        npmrc_path: "/.npmrc".to_string(),
+        setting: proxy.clone(),
+      };
+      for proxy in [DownloadProxy::Url(&proxy), DownloadProxy::Npmrc { url: &proxy, source: &source }] {
+        let message = download(url, proxy, "example.invalid").await;
+        assert!(
+          message.ends_with("is not allowed because the host of its proxy (127.0.0.1) is not in DPRINT_ALLOWED_HOSTS."),
+          "{}",
+          message
+        );
+        assert!(!was_connected_to());
+        // and the host of the url still needs to be allowed
+        let message = download(url, proxy, "127.0.0.1").await;
+        assert!(message.ends_with("example.invalid is not in DPRINT_ALLOWED_HOSTS."), "{}", message);
+        assert!(!was_connected_to());
+      }
+    }
+
+    // a proxy that isn't used doesn't need to be allowed
+    let proxy = format!("http://{}", address);
+    let message = download("https://direct.invalid/file", DownloadProxy::Url(&proxy), "direct.invalid").await;
+    assert!(!message.contains("DPRINT_ALLOWED_HOSTS"), "{}", message);
+    assert!(!was_connected_to());
+
+    // nothing responds, but it's connected to once it's allowed
+    let message = download(url, DownloadProxy::Url(&proxy), "example.invalid,127.0.0.1").await;
+    assert!(!message.contains("DPRINT_ALLOWED_HOSTS"), "{}", message);
+    assert!(was_connected_to());
+  }
+
+  #[tokio::test]
   async fn request_error_message_says_when_proxy_is_unreachable() {
     let downloader = create_downloader(NoProxy::from_string(""));
     // without retries because failing to connect is slow on some systems
     let download = async |url: &str, proxy: &str| {
       let url = url.parse().unwrap();
-      let client = downloader.get_client(&url, DownloadProxy::Url(proxy)).await.unwrap();
+      let client = downloader.get_client(&url, DownloadProxy::Url(proxy), &AllowedHosts::any()).await.unwrap();
       downloader
         .inner_download(&url, DownloadOptions::default(), 0, &client)
         .await
@@ -950,12 +1048,12 @@ mod test {
       fail_fast: true,
       ..Default::default()
     };
-    let err = downloader.download(&url, options).await.err().unwrap();
+    let err = downloader.download(&url, options, &AllowedHosts::any()).await.err().unwrap();
     assert_eq!(err.to_string(), format!("Error downloading {url} - 500 Internal Server Error"));
     assert_eq!(requests.load(Ordering::SeqCst), 1);
 
     // retries otherwise
-    downloader.download(&url, DownloadOptions::default()).await.err().unwrap();
+    downloader.download(&url, DownloadOptions::default(), &AllowedHosts::any()).await.err().unwrap();
     assert_eq!(requests.load(Ordering::SeqCst), 1 + super::MAX_RETRIES as usize + 1);
   }
 

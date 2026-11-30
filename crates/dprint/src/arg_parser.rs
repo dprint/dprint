@@ -1082,6 +1082,10 @@ ENVIRONMENT VARIABLES:
                        automatically install ("wasm" for Wasm plugins and "config"
                        for configuration files). Run `dprint install` to install
                        the rest.
+  DPRINT_ALLOWED_HOSTS
+                       Comma-separated list of the only hosts to connect to, which
+                       includes their subdomains and needs to include the host of
+                       a proxy (ex. registry.npmjs.org,plugins.dprint.dev).
   HTTPS_PROXY          Proxy to use when downloading plugins or configuration
                        files (also supports HTTP_PROXY and NO_PROXY).
   NO_COLOR             Disables coloured output.

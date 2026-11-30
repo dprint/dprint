@@ -10,6 +10,7 @@ use crate::environment::Environment;
 use crate::paths::NoFilesFoundError;
 use crate::plugins::PluginResolver;
 use crate::plugins::warn_unknown_auto_install_values;
+use crate::utils::warn_invalid_allowed_hosts;
 
 use crate::arg_parser::CliArgs;
 use crate::arg_parser::ConfigSubCommand;
@@ -115,6 +116,10 @@ impl From<CheckError> for AppError {
 pub async fn run_cli<TEnvironment: Environment>(args: &CliArgs, environment: &TEnvironment, plugin_resolver: &Rc<PluginResolver<TEnvironment>>) -> Result<()> {
   if args.uses_auto_install() {
     warn_unknown_auto_install_values(environment);
+  }
+  // the others don't send requests
+  if !matches!(args.sub_command, SubCommand::Version | SubCommand::Completions(_) | SubCommand::ClearCache) {
+    warn_invalid_allowed_hosts(environment);
   }
   match &args.sub_command {
     SubCommand::Help(help_text) => commands::output_help(args, environment, plugin_resolver, help_text).await,

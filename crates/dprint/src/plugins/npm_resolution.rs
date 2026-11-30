@@ -21,6 +21,7 @@ use crate::environment::DownloadProxy;
 use crate::environment::Environment;
 use crate::plugins::AutoInstallPlugins;
 use crate::plugins::not_installed_error;
+use crate::utils::AllowedHosts;
 use crate::utils::DependencyAgeCutoff;
 use crate::utils::MinimumDependencyAge;
 use crate::utils::MinimumDependencyAgeArg;
@@ -67,10 +68,11 @@ impl NpmRegistryResolution {
 
   /// Gets the proxy of an `.npmrc` file that isn't the user's own that a
   /// request of the url is sent through, which the download policy needs to
-  /// allow (see `NpmrcProxy`).
-  pub fn npmrc_proxy_for(&self, url: &url::Url) -> Option<&NpmrcProxy> {
+  /// allow (see `NpmrcProxy`). It's `None` when the request errors anyway
+  /// because the proxy isn't an allowed host.
+  pub fn npmrc_proxy_for(&self, url: &url::Url, allowed_hosts: &AllowedHosts) -> Option<&NpmrcProxy> {
     match self.proxy_for(url) {
-      DownloadProxy::Npmrc { source, .. } => Some(source),
+      DownloadProxy::Npmrc { source, url: proxy } => allowed_hosts.ensure_allows_proxy(url, proxy).is_ok().then_some(source),
       DownloadProxy::Environment | DownloadProxy::Url(_) | DownloadProxy::Direct => None,
     }
   }

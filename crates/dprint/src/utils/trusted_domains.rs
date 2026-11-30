@@ -945,15 +945,17 @@ impl TrustedDomains {
   /// Gets whether the url is on a trusted domain, which is only for https
   /// because what's downloaded over http could be changed on the way.
   pub fn is_trusted(&self, url: &Url) -> bool {
-    if url.scheme() != "https" {
-      return false;
-    }
+    url.scheme() == "https" && Self::contains_host_of(&self.0, url)
+  }
+
+  /// Gets whether the host of the url is one of the domains (which are from
+  /// `parse_domain`) or a subdomain of one.
+  pub fn contains_host_of(domains: &[String], url: &Url) -> bool {
     let Some(host) = url.host_str() else {
       return false;
     };
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    self
-      .0
+    domains
       .iter()
       .any(|domain| host == *domain || host.strip_suffix(domain.as_str()).is_some_and(|prefix| prefix.ends_with('.')))
   }
