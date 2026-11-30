@@ -172,6 +172,15 @@ where
 
   let scope = Rc::new(scope_and_paths.scope);
   let mut file_paths_by_plugins = scope_and_paths.file_paths_by_plugins.into_vec();
+  if let Some(incremental_file) = &incremental_file {
+    for (_, file_paths) in &mut file_paths_by_plugins {
+      remove_known_formatted(file_paths, incremental_file, environment).await;
+    }
+    file_paths_by_plugins.retain(|(_, file_paths)| !file_paths.is_empty());
+    if file_paths_by_plugins.is_empty() {
+      return Ok(());
+    }
+  }
   // favour giving semaphore permits to ones with more items at the start
   file_paths_by_plugins.sort_by_key(|(_, file_paths)| 0i32 - file_paths.len() as i32);
   let collection_count = file_paths_by_plugins.len();
@@ -322,7 +331,7 @@ where
         let file_text = environment.read_file_bytes(file_path.as_ref())?;
 
         if let Some(incremental_file) = &incremental_file
-          && incremental_file.is_file_known_formatted(&file_text)
+          && incremental_file.is_file_known_formatted(&file_path, &file_text)
         {
           log_debug!(environment, "No change: {}", file_path.display());
           return Ok::<_, std::io::Error>(None);
@@ -454,6 +463,50 @@ where
 
     ensure_not_formatted_to_empty(original_text, &file_text)?;
     Ok((start_instant, file_text))
+  }
+}
+
+/// The most threads to stat files on. Using more than this isn't faster, and is
+/// slower on macOS.
+const MAX_STAT_THREADS: usize = 4;
+
+/// The amount of files that's worth using another thread for.
+const MIN_FILES_PER_STAT_THREAD: usize = 256;
+
+/// Removes the files that are known to be formatted without reading them.
+async fn remove_known_formatted<TEnvironment: Environment>(
+  file_paths: &mut Vec<PathBuf>,
+  incremental_file: &Arc<IncrementalFile<TEnvironment>>,
+  environment: &TEnvironment,
+) {
+  if !incremental_file.has_file_stats() {
+    return;
+  }
+  let thread_count = (file_paths.len() / MIN_FILES_PER_STAT_THREAD).clamp(1, MAX_STAT_THREADS.min(environment.max_threads().max(1)));
+  let chunk_size = file_paths.len().div_ceil(thread_count).max(1);
+  let all_file_paths = std::mem::take(file_paths);
+  let mut remaining = all_file_paths.into_iter();
+  let mut handles = Vec::with_capacity(thread_count);
+  loop {
+    let chunk = remaining.by_ref().take(chunk_size).collect::<Vec<_>>();
+    if chunk.is_empty() {
+      break;
+    }
+    let incremental_file = incremental_file.clone();
+    handles.push(dprint_core::async_runtime::spawn_blocking(move || {
+      let known_formatted = incremental_file.are_files_known_formatted(&chunk);
+      (chunk, known_formatted)
+    }));
+  }
+  for handle in handles {
+    let (chunk, known_formatted) = handle.await.unwrap();
+    for (file_path, is_known_formatted) in chunk.into_iter().zip(known_formatted) {
+      if is_known_formatted {
+        log_debug!(environment, "No change: {}", file_path.display());
+      } else {
+        file_paths.push(file_path);
+      }
+    }
   }
 }
 
@@ -912,7 +965,7 @@ where
       self.queue.read_nanos.fetch_add(start_instant.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
     if let Some(incremental_file) = &self.incremental_file
-      && incremental_file.is_file_known_formatted(&file_text)
+      && incremental_file.is_file_known_formatted(file_path, &file_text)
     {
       log_debug!(self.environment, "No change: {}", file_path.display());
       return Ok(());

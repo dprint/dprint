@@ -1,10 +1,13 @@
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::path::Path;
+use std::path::PathBuf;
 
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
 use crate::utils::get_bytes_hash;
+
+use super::file_stats::FileStats;
 
 /// The version of the incremental file's format, which is included in its
 /// file name so a file in a different format is never read. Before this was
@@ -62,6 +65,7 @@ pub struct IncrementalFile<TEnvironment: Environment> {
   /// Whether the run only covers some of the files, in which case the hashes
   /// of the files not seen this run are kept when writing.
   is_partial_run: bool,
+  file_stats: Option<FileStats<TEnvironment>>,
   environment: TEnvironment,
 }
 
@@ -76,6 +80,7 @@ impl<TEnvironment: Environment> IncrementalFile<TEnvironment> {
       }
     });
     IncrementalFile {
+      file_stats: FileStats::maybe_read(&file_path, &environment),
       file_path,
       read_data,
       write_data: Mutex::new(IncrementalFileData::new(plugins_hash)),
@@ -84,21 +89,69 @@ impl<TEnvironment: Environment> IncrementalFile<TEnvironment> {
     }
   }
 
+  /// Whether `are_files_known_formatted` might know that a file is formatted or
+  /// has something to remember about it.
+  pub fn has_file_stats(&self) -> bool {
+    self.file_stats.is_some()
+  }
+
+  /// If the files are known to be formatted without reading them. The files this
+  /// isn't known for need to be read after calling this.
+  pub fn are_files_known_formatted(&self, file_paths: &[PathBuf]) -> Vec<bool> {
+    let Some(file_stats) = &self.file_stats else {
+      return vec![false; file_paths.len()];
+    };
+    let mut found_files = Vec::with_capacity(file_paths.len());
+    let mut known_hashes = Vec::new();
+    let result = file_paths
+      .iter()
+      .map(|file_path| {
+        let mut found_file = file_stats.find(file_path);
+        // the incremental file says whether what has the hash is formatted
+        found_file.content_hash = found_file
+          .content_hash
+          .filter(|hash| self.read_data.as_ref().is_some_and(|data| data.file_hashes.contains(hash)));
+        known_hashes.extend(found_file.content_hash);
+        let is_known = found_file.content_hash.is_some();
+        found_files.push(found_file);
+        is_known
+      })
+      .collect();
+    file_stats.add_found(found_files);
+    self.write_data.lock().file_hashes.extend(known_hashes);
+    result
+  }
+
   /// If the file text is known to be formatted.
-  pub fn is_file_known_formatted(&self, file_text: &[u8]) -> bool {
+  pub fn is_file_known_formatted(&self, file_path: &Path, file_text: &[u8]) -> bool {
     let hash = get_bytes_hash(file_text);
     if self.read_data.as_ref().is_some_and(|data| data.file_hashes.contains(&hash)) {
       // the file is the same, so save it in the write data
       self.add_to_write_data(hash);
+      self.set_file_stats_hash(file_path, hash);
       true
     } else {
       false
     }
   }
 
+  /// Stores that a file that was read is formatted.
+  pub fn update_unchanged_file(&self, file_path: &Path, file_text: &[u8]) {
+    let hash = get_bytes_hash(file_text);
+    self.add_to_write_data(hash);
+    self.set_file_stats_hash(file_path, hash);
+  }
+
+  /// Stores that the text is formatted, which isn't what was read from a file.
   pub fn update_file(&self, file_text: &[u8]) {
     let hash = get_bytes_hash(file_text);
     self.add_to_write_data(hash)
+  }
+
+  fn set_file_stats_hash(&self, file_path: &Path, hash: u64) {
+    if let Some(file_stats) = &self.file_stats {
+      file_stats.set_content_hash(file_path, hash);
+    }
   }
 
   fn add_to_write_data(&self, hash: u64) {
@@ -107,6 +160,9 @@ impl<TEnvironment: Environment> IncrementalFile<TEnvironment> {
   }
 
   pub fn write(&self) {
+    if let Some(file_stats) = &self.file_stats {
+      file_stats.write(self.is_partial_run);
+    }
     let write_data = self.write_data.lock();
     if let Some(read_data) = &self.read_data {
       // don't rewrite the file when nothing new was learned, which is the case

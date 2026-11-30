@@ -278,7 +278,7 @@ pub async fn check<TEnvironment: Environment>(
             // correctly formatted file because it hasn't undergone a stable
             // formatting check
             if let Some(incremental_file) = &incremental_file {
-              incremental_file.update_file(formatted_bytes);
+              incremental_file.update_unchanged_file(file_path, formatted_bytes);
             }
           }
           Ok(())
@@ -463,7 +463,11 @@ pub async fn format<TEnvironment: Environment>(
         let incremental_file = incremental_file.clone();
         move |file_path, file_bytes, formatted_bytes, _, environment| {
           if let Some(incremental_file) = &incremental_file {
-            incremental_file.update_file(formatted_bytes);
+            if formatted_bytes == file_bytes {
+              incremental_file.update_unchanged_file(file_path, formatted_bytes);
+            } else {
+              incremental_file.update_file(formatted_bytes);
+            }
           }
 
           if formatted_bytes != file_bytes {

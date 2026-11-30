@@ -1,3 +1,4 @@
+mod file_stats;
 mod incremental_file;
 
 use incremental_file::INCREMENTAL_FILE_VERSION;
