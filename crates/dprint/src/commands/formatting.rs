@@ -5512,10 +5512,14 @@ text2"
         entry => panic!("Expected a file: {:?}", entry),
       }
     };
-    // the plugins hash followed by the file hashes, each 8 bytes
+    // the plugins hash, the number of file stats on macOS (none because the files
+    // are too new), and then the file hashes, each 8 bytes
     let read_file_hashes = |bytes: &[u8]| -> Vec<u64> {
       assert_eq!(bytes.len() % 8, 0);
-      bytes[8..].chunks_exact(8).map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap())).collect()
+      bytes[if cfg!(target_os = "macos") { 16 } else { 8 }..]
+        .chunks_exact(8)
+        .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
+        .collect()
     };
     let skipped_msg = "Incremental file unchanged. Skipping write.";
 
@@ -8268,9 +8272,10 @@ text_formatted"
 
   fn get_node_modules_incremental_file_path(node_modules_parent_dir: &str, relative_path: &str) -> String {
     format!(
-      "{}/node_modules/.cache/dprint/incremental-{}-v1",
+      "{}/node_modules/.cache/dprint/incremental-{}-v1{}",
       node_modules_parent_dir.trim_end_matches('/'),
-      crate::utils::get_bytes_hash(relative_path.as_bytes())
+      crate::utils::get_bytes_hash(relative_path.as_bytes()),
+      if cfg!(target_os = "macos") { "-stats" } else { "" }
     )
   }
 

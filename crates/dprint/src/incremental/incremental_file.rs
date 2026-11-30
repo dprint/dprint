@@ -7,6 +7,8 @@ use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
 use crate::utils::get_bytes_hash;
 
+use super::file_stats::FileStatEntries;
+use super::file_stats::FileStatEntry;
 use super::file_stats::FileStats;
 
 /// The version of the incremental file's format, which is included in its
@@ -19,6 +21,9 @@ const HASH_SIZE: usize = std::mem::size_of::<u64>();
 struct IncrementalFileData {
   plugins_hash: u64,
   file_hashes: HashSet<u64>,
+  /// For knowing the hash of a file without opening it. `None` when the stats of
+  /// files aren't used.
+  file_stats: Option<FileStatEntries>,
 }
 
 impl IncrementalFileData {
@@ -26,34 +31,71 @@ impl IncrementalFileData {
     IncrementalFileData {
       plugins_hash,
       file_hashes: Default::default(),
+      file_stats: Default::default(),
     }
   }
 
-  /// Serializes the data as the plugins hash followed by the file hashes,
-  /// each a little endian `u64`. The file hashes are sorted so the bytes are
-  /// the same for the same data.
+  /// Serializes the data as the plugins hash followed by the file hashes, each a
+  /// little endian `u64`. When the stats of files are used, the number of file
+  /// stats and then the file stats (the hashes of the path, stats and contents) are
+  /// before the file hashes. These are sorted so the bytes are the same for the
+  /// same data.
   fn to_bytes(&self) -> Vec<u8> {
-    let mut file_hashes = self.file_hashes.iter().copied().collect::<Vec<_>>();
-    file_hashes.sort_unstable();
-    let mut bytes = Vec::with_capacity((file_hashes.len() + 1) * HASH_SIZE);
-    bytes.extend_from_slice(&self.plugins_hash.to_le_bytes());
-    for hash in file_hashes {
-      bytes.extend_from_slice(&hash.to_le_bytes());
+    let mut values = Vec::with_capacity(2 + self.file_stats.as_ref().map_or(0, |s| s.len() * 3) + self.file_hashes.len());
+    values.push(self.plugins_hash);
+    if let Some(file_stats) = &self.file_stats {
+      let mut file_stats = file_stats.iter().collect::<Vec<_>>();
+      file_stats.sort_unstable_by_key(|(path_hash, _)| **path_hash);
+      values.push(file_stats.len() as u64);
+      for (path_hash, entry) in file_stats {
+        values.extend([*path_hash, entry.stat_hash, entry.content_hash]);
+      }
+    }
+    let file_hashes_start = values.len();
+    values.extend(&self.file_hashes);
+    values[file_hashes_start..].sort_unstable();
+    let mut bytes = Vec::with_capacity(values.len() * HASH_SIZE);
+    for value in values {
+      bytes.extend_from_slice(&value.to_le_bytes());
     }
     bytes
   }
 
-  fn from_bytes(bytes: &[u8]) -> Option<IncrementalFileData> {
-    if bytes.len() < HASH_SIZE || !bytes.len().is_multiple_of(HASH_SIZE) {
+  fn from_bytes(bytes: &[u8], use_file_stats: bool) -> Option<IncrementalFileData> {
+    if !bytes.len().is_multiple_of(HASH_SIZE) {
       return None;
     }
-    let mut hashes = bytes.chunks_exact(HASH_SIZE).map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()));
-    let plugins_hash = hashes.next()?;
+    let mut values = bytes.chunks_exact(HASH_SIZE).map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()));
+    let plugins_hash = values.next()?;
+    let file_stats = if use_file_stats {
+      let count = values.next()?;
+      // don't trust the count for how much to allocate
+      let mut file_stats = FileStatEntries::with_capacity(count.min(values.len() as u64) as usize);
+      for _ in 0..count {
+        let path_hash = values.next()?;
+        let entry = FileStatEntry {
+          stat_hash: values.next()?,
+          content_hash: values.next()?,
+        };
+        file_stats.insert(path_hash, entry);
+      }
+      Some(file_stats)
+    } else {
+      None
+    };
     Some(IncrementalFileData {
       plugins_hash,
-      file_hashes: hashes.collect(),
+      file_hashes: values.collect(),
+      file_stats,
     })
   }
+}
+
+pub struct IncrementalFilePath {
+  pub path: CanonicalizedPathBuf,
+  /// Whether the file has the stats of files, which is part of its name so that
+  /// only a single file ever needs to be read.
+  pub use_file_stats: bool,
 }
 
 pub struct IncrementalFile<TEnvironment: Environment> {
@@ -70,8 +112,12 @@ pub struct IncrementalFile<TEnvironment: Environment> {
 }
 
 impl<TEnvironment: Environment> IncrementalFile<TEnvironment> {
-  pub fn new(file_path: CanonicalizedPathBuf, plugins_hash: u64, is_partial_run: bool, environment: TEnvironment) -> Self {
-    let read_data = read_incremental(&file_path, &environment).and_then(|read_data| {
+  pub fn new(file_path: IncrementalFilePath, plugins_hash: u64, is_partial_run: bool, environment: TEnvironment) -> Self {
+    let IncrementalFilePath {
+      path: file_path,
+      use_file_stats,
+    } = file_path;
+    let read_data = read_incremental(&file_path, use_file_stats, &environment).and_then(|read_data| {
       if read_data.plugins_hash == plugins_hash {
         Some(read_data)
       } else {
@@ -80,7 +126,10 @@ impl<TEnvironment: Environment> IncrementalFile<TEnvironment> {
       }
     });
     IncrementalFile {
-      file_stats: FileStats::maybe_read(&file_path, &environment),
+      file_stats: use_file_stats.then(|| {
+        let read_entries = read_data.as_ref().and_then(|data| data.file_stats.clone()).unwrap_or_default();
+        FileStats::new(read_entries, &environment)
+      }),
       file_path,
       read_data,
       write_data: Mutex::new(IncrementalFileData::new(plugins_hash)),
@@ -160,16 +209,14 @@ impl<TEnvironment: Environment> IncrementalFile<TEnvironment> {
   }
 
   pub fn write(&self) {
-    if let Some(file_stats) = &self.file_stats {
-      file_stats.write(self.is_partial_run);
-    }
-    let write_data = self.write_data.lock();
+    let mut write_data = self.write_data.lock();
+    write_data.file_stats = self.file_stats.as_ref().map(|file_stats| file_stats.entries(self.is_partial_run));
     if let Some(read_data) = &self.read_data {
       // don't rewrite the file when nothing new was learned, which is the case
       // when every file seen this run was already known to be formatted; this
       // keeps the file's bytes stable so a CI cache of the incremental file can
       // detect it hasn't changed
-      if write_data.file_hashes.is_subset(&read_data.file_hashes) {
+      if write_data.file_stats == read_data.file_stats && write_data.file_hashes.is_subset(&read_data.file_hashes) {
         log_debug!(self.environment, "Incremental file unchanged. Skipping write.");
         return;
       }
@@ -177,19 +224,14 @@ impl<TEnvironment: Environment> IncrementalFile<TEnvironment> {
       // run writes only what it saw so the hashes of changed and deleted files
       // get pruned
       if self.is_partial_run {
-        let merged_data = IncrementalFileData {
-          plugins_hash: write_data.plugins_hash,
-          file_hashes: write_data.file_hashes.union(&read_data.file_hashes).copied().collect(),
-        };
-        write_incremental(&self.file_path, &merged_data, &self.environment);
-        return;
+        write_data.file_hashes.extend(&read_data.file_hashes);
       }
     }
     write_incremental(&self.file_path, &write_data, &self.environment);
   }
 }
 
-fn read_incremental(file_path: impl AsRef<Path>, environment: &impl Environment) -> Option<IncrementalFileData> {
+fn read_incremental(file_path: impl AsRef<Path>, use_file_stats: bool, environment: &impl Environment) -> Option<IncrementalFileData> {
   let bytes = match environment.read_file_bytes(&file_path) {
     Ok(bytes) => bytes,
     Err(err) => {
@@ -200,7 +242,7 @@ fn read_incremental(file_path: impl AsRef<Path>, environment: &impl Environment)
     }
   };
 
-  let file_data = IncrementalFileData::from_bytes(&bytes);
+  let file_data = IncrementalFileData::from_bytes(&bytes, use_file_stats);
   if file_data.is_none() {
     log_warn!(
       environment,
@@ -214,5 +256,51 @@ fn read_incremental(file_path: impl AsRef<Path>, environment: &impl Environment)
 fn write_incremental(file_path: impl AsRef<Path>, file_data: &IncrementalFileData, environment: &impl Environment) {
   if let Err(err) = environment.atomic_write_file_bytes(&file_path, &file_data.to_bytes()) {
     log_warn!(environment, "Error saving incremental file {}: {}", file_path.as_ref().display(), err);
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+
+  #[test]
+  fn serializes() {
+    let mut data = IncrementalFileData {
+      plugins_hash: 1,
+      file_hashes: HashSet::from([6, 5]),
+      file_stats: None,
+    };
+    assert_serializes(&data, &[1, 5, 6]);
+
+    data.file_stats = Some(Default::default());
+    assert_serializes(&data, &[1, 0, 5, 6]);
+
+    data.file_stats = Some(FileStatEntries::from([
+      (3, FileStatEntry { stat_hash: 8, content_hash: 6 }),
+      (2, FileStatEntry { stat_hash: 7, content_hash: 5 }),
+    ]));
+    assert_serializes(&data, &[1, 2, 2, 7, 5, 3, 8, 6, 5, 6]);
+
+    // too short, part of a hash, and a count that's more than what's there
+    for use_file_stats in [false, true] {
+      assert!(IncrementalFileData::from_bytes(&[], use_file_stats).is_none());
+      assert!(IncrementalFileData::from_bytes(&[0; 25], use_file_stats).is_none());
+    }
+    assert!(IncrementalFileData::from_bytes(&to_bytes(&[1]), true).is_none());
+    assert!(IncrementalFileData::from_bytes(&to_bytes(&[1, u64::MAX, 2, 7, 5]), true).is_none());
+  }
+
+  #[track_caller]
+  fn assert_serializes(data: &IncrementalFileData, expected: &[u64]) {
+    let bytes = data.to_bytes();
+    assert_eq!(bytes, to_bytes(expected));
+    let read_data = IncrementalFileData::from_bytes(&bytes, data.file_stats.is_some()).unwrap();
+    assert_eq!(read_data.plugins_hash, data.plugins_hash);
+    assert_eq!(read_data.file_hashes, data.file_hashes);
+    assert_eq!(read_data.file_stats, data.file_stats);
+  }
+
+  fn to_bytes(values: &[u64]) -> Vec<u8> {
+    values.iter().flat_map(|value| value.to_le_bytes()).collect()
   }
 }

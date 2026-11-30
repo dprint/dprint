@@ -1,8 +1,10 @@
 mod file_stats;
 mod incremental_file;
 
+use file_stats::should_use_file_stats;
 use incremental_file::INCREMENTAL_FILE_VERSION;
 pub use incremental_file::IncrementalFile;
+use incremental_file::IncrementalFilePath;
 
 use crate::configuration::ResolvedConfig;
 use crate::environment::CanonicalizedPathBuf;
@@ -31,13 +33,14 @@ pub fn get_incremental_file<TEnvironment: Environment>(
   }
 
   let base_path = config.base_path.clone();
-  let file_path = get_incremental_file_path(&base_path, environment)?;
+  let use_file_stats = should_use_file_stats(environment);
+  let path = get_incremental_file_path(&base_path, use_file_stats, environment)?;
   // running from a sub directory of the config only traverses that directory
   // (see paths.rs), so that's also a partial run
   let cwd = environment.cwd();
   let is_in_sub_dir = cwd != base_path && cwd.starts_with(&base_path);
   Some(IncrementalFile::new(
-    file_path,
+    IncrementalFilePath { path, use_file_stats },
     scope.plugins_hash(),
     options.is_partial_run || is_in_sub_dir,
     environment.clone(),
@@ -50,12 +53,18 @@ pub fn get_incremental_file<TEnvironment: Environment>(
 /// `node_modules` (see `find_node_modules_parent_dir`), so the file lives with
 /// the project and is cleaned up along with it. Otherwise, it's stored in the
 /// cache directory with a name based on the root directory.
-fn get_incremental_file_path<TEnvironment: Environment>(base_path: &CanonicalizedPathBuf, environment: &TEnvironment) -> Option<CanonicalizedPathBuf> {
-  get_node_modules_incremental_file_path(base_path, environment).or_else(|| {
+fn get_incremental_file_path<TEnvironment: Environment>(
+  base_path: &CanonicalizedPathBuf,
+  use_file_stats: bool,
+  environment: &TEnvironment,
+) -> Option<CanonicalizedPathBuf> {
+  // the format is different with stats, so it's a different file
+  let suffix = format!("v{}{}", INCREMENTAL_FILE_VERSION, if use_file_stats { "-stats" } else { "" });
+  get_node_modules_incremental_file_path(base_path, &suffix, environment).or_else(|| {
     let incremental_dir = environment.get_cache_dir().join_panic_relative("incremental");
     environment.mk_dir_all(&incremental_dir).ok()?;
     let base_path_hash = get_bytes_hash(base_path.to_string_lossy().as_bytes());
-    Some(incremental_dir.join_panic_relative(format!("{}-v{}", base_path_hash, INCREMENTAL_FILE_VERSION)))
+    Some(incremental_dir.join_panic_relative(format!("{}-{}", base_path_hash, suffix)))
   })
 }
 
@@ -67,6 +76,7 @@ fn get_incremental_file_path<TEnvironment: Environment>(base_path: &Canonicalize
 /// moved or shared between systems (ex. Windows and WSL).
 fn get_node_modules_incremental_file_path<TEnvironment: Environment>(
   base_path: &CanonicalizedPathBuf,
+  suffix: &str,
   environment: &TEnvironment,
 ) -> Option<CanonicalizedPathBuf> {
   let node_modules_parent_dir = find_node_modules_parent_dir(base_path, environment)?;
@@ -82,11 +92,7 @@ fn get_node_modules_incremental_file_path<TEnvironment: Environment>(
     .join_panic_relative(".cache")
     .join_panic_relative("dprint");
   match environment.mk_dir_all(&incremental_dir) {
-    Ok(()) => Some(incremental_dir.join_panic_relative(format!(
-      "incremental-{}-v{}",
-      get_bytes_hash(relative_path.as_bytes()),
-      INCREMENTAL_FILE_VERSION
-    ))),
+    Ok(()) => Some(incremental_dir.join_panic_relative(format!("incremental-{}-{}", get_bytes_hash(relative_path.as_bytes()), suffix))),
     Err(err) => {
       log_debug!(
         environment,
