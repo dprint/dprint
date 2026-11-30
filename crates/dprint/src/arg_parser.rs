@@ -7,6 +7,7 @@ use thiserror::Error;
 
 use crate::cache::RemoteCacheMode;
 use crate::environment::Environment;
+use crate::plugins::no_auto_install_env_var;
 use crate::utils::LogLevel;
 use crate::utils::MinimumDependencyAgeArg;
 use crate::utils::StdInReader;
@@ -129,6 +130,13 @@ impl CliArgs {
 
   pub fn remote_cache_mode(&self) -> RemoteCacheMode {
     if self.reload.config { RemoteCacheMode::Reload } else { RemoteCacheMode::Use }
+  }
+
+  /// Whether plugins may not be installed automatically. This doesn't apply to
+  /// the `config` sub commands (ex. `dprint install`, `dprint add`, and `dprint
+  /// config update`) because running one is choosing to change the plugins.
+  pub fn no_auto_install(&self, environment: &impl Environment) -> bool {
+    !matches!(self.sub_command, SubCommand::Config(_)) && no_auto_install_env_var(environment)
   }
 
   pub fn config_discovery_arg_set(&self) -> bool {
@@ -1019,6 +1027,9 @@ ENVIRONMENT VARIABLES:
   DPRINT_GLOBAL_GITIGNORE
                        Set to "1" to also respect git's global excludes file
                        (core.excludesFile). Disabled by default.
+  DPRINT_NO_AUTO_INSTALL
+                       Set to "1" to error instead of automatically installing
+                       plugins. Install them by running `dprint install`.
   HTTPS_PROXY          Proxy to use when downloading plugins or configuration
                        files (also supports HTTP_PROXY and NO_PROXY).
   NO_COLOR             Disables coloured output.

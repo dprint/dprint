@@ -88,15 +88,21 @@ See [global configuration](/global-config)
 
 By default, dprint stores information in the current system user's cache directory (`~/.cache/dprint` on Linux, `~/Library/Caches/dprint` on Mac, and `%LOCALAPPDATA%/dprint` on Windows) such as cached plugins and incremental formatting information. If you would like to store the cache in a custom location, then specify a `DPRINT_CACHE_DIR` environment variable. Note that this directory may be periodically deleted by the CLI, so if you set it please make sure it's set correctly and you're ok with the custom directory being deleted.
 
-## Skipping Automatic Plugin Installation
+## Disabling Automatic Plugin Installation
 
-By default, dprint downloads and sets up any plugin in the configuration file that isn't in the cache yet. Set the `DPRINT_SKIP_AUTO_INSTALL` environment variable to `1` or `true` to make dprint fail instead of setting up a missing plugin:
+By default, dprint downloads and sets up any plugin in the configuration file that isn't in the cache yet. Set the `DPRINT_NO_AUTO_INSTALL` environment variable to `1` or `true` to have dprint error instead, then install the plugins explicitly with `dprint install` (see [Installing Plugins via CLI](/config#installing-plugins-via-cli)):
 
 ```sh
-DPRINT_SKIP_AUTO_INSTALL=1 dprint fmt
+export DPRINT_NO_AUTO_INSTALL=1
+dprint install
+dprint fmt
 ```
 
-Install the plugins explicitly first with `dprint config install`, then run dprint as usual. `dprint config install` is exempt from this setting so that it can populate the cache. Cached plugins and local plugin files continue to work, so this is useful in offline or locked-down environments where formatting must not fetch anything from the network.
+This also applies to editors when the environment variable is set for them. It doesn't apply to the commands for changing the plugins to use (`dprint init`, `dprint add`, and `dprint config update`).
+
+A plugin that's a local file doesn't need to be installed, except for a process plugin whose executable is downloaded. To download remote plugins again, run `dprint install --reload` because specifying `--reload` on other commands errors.
+
+Note: This only prevents downloading plugins. Remote configuration files (ex. in `extends`) are still downloaded.
 
 ## Trusted Domains
 

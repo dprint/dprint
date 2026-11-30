@@ -1,3 +1,4 @@
+mod auto_install;
 mod cache;
 mod cache_fs_locks;
 mod cache_meta;
@@ -11,6 +12,7 @@ mod repo;
 mod resolver;
 mod types;
 
+pub use auto_install::*;
 pub use cache::*;
 pub use helpers::*;
 pub use plugin::*;

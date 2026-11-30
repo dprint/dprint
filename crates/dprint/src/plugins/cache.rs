@@ -40,6 +40,7 @@ use url::Url;
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::DownloadOptions;
 use crate::environment::Environment;
+use crate::plugins::PluginDownloads;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::ReceivedPluginInfo;
 use crate::utils::NpmSpecifier;
@@ -118,6 +119,7 @@ pub struct PluginCache<TEnvironment: Environment> {
   /// The hashes of the entries this process set up, which is used to tell a
   /// plugin that was just set up from one that was already in the cache.
   set_up_hashes: Mutex<HashSet<String>>,
+  downloads: PluginDownloads,
 }
 
 impl<TEnvironment> PluginCache<TEnvironment>
@@ -130,8 +132,22 @@ where
       registry_cache: Mutex::new(HashMap::new()),
       npmrc_cache: Mutex::new(HashMap::new()),
       set_up_hashes: Mutex::new(HashSet::new()),
+      downloads: PluginDownloads::Allow,
       environment,
     }
+  }
+
+  pub fn with_downloads(mut self, downloads: PluginDownloads) -> Self {
+    self.downloads = downloads;
+    self
+  }
+
+  /// Whether a plugin that fails to be used may be removed from the cache in
+  /// order to set it up again. It's not when that might need a download that's
+  /// denied, which a process plugin might even when it's a file because its
+  /// executable may be downloaded.
+  pub fn can_set_up_again(&self, source_reference: &PluginSourceReference) -> bool {
+    !self.downloads.is_denied() || (!source_reference.is_downloaded() && source_reference.plugin_kind() == Some(PluginKind::Wasm))
   }
 
   pub async fn forget_and_recreate(&self, source_reference: &PluginSourceReference) -> Result<PluginCacheItem> {
@@ -360,7 +376,7 @@ where
           let base_dir = npm_source.base_dir.as_ref().map(|d| d.as_ref());
           let fallback_dir = self.environment.cwd();
           let config_dir = base_dir.unwrap_or(fallback_dir.as_ref());
-          let resolved = npm_resolution::resolve_npm_from_node_modules(&npm_source.specifier, config_dir, &self.environment)
+          let resolved = npm_resolution::resolve_npm_from_node_modules(&npm_source.specifier, config_dir, self.downloads, &self.environment)
             .await
             .with_context(|| format!("Resolving {}", npm_source.specifier.display()))?;
           let local_ref = PluginSourceReference {
@@ -381,6 +397,8 @@ where
       CacheLookup::Hit(item) => return Ok(item),
       CacheLookup::Miss { cache_key, hash, guard } => (cache_key, hash, guard),
     };
+
+    self.downloads.ensure_allowed()?;
 
     let specifier = &npm_source.specifier;
     let checksum = source_reference.checksum.as_deref();
@@ -600,6 +618,7 @@ where
     // get bytes (resolved_source may differ from the original due to redirects)
     let (file_bytes, resolved_source) = match &source_reference.path_source {
       PathSource::Remote(remote) => {
+        self.downloads.ensure_allowed()?;
         let (url, file) = self.environment.download_file_err_404(&remote.url, DownloadOptions::default()).await?;
         (file.content, PathSource::new_remote(url.into_owned()))
       }
@@ -735,6 +754,7 @@ where
         plugin_kind,
         pre_resolved_executable,
         dest: &dest,
+        downloads: self.downloads,
       },
       &self.environment,
     )

@@ -14,8 +14,10 @@ use super::InitializedPlugin;
 use super::implementations::WasmModuleCreator;
 use super::implementations::create_plugin;
 use crate::environment::Environment;
+use crate::plugins::NO_AUTO_INSTALL_ENV_VAR_NAME;
 use crate::plugins::Plugin;
 use crate::plugins::PluginCache;
+use crate::plugins::PluginDownloads;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::ReceivedPluginInfo;
 use crate::utils::AsyncCell;
@@ -67,23 +69,9 @@ pub struct PluginResolverOptions {
   /// Whether to download remote plugins again instead of using the cached
   /// ones (`--reload`).
   pub reload_plugins: bool,
-  /// Whether to error instead of downloading or setting up plugins that are
-  /// not in the cache yet (`DPRINT_SKIP_AUTO_INSTALL`).
-  pub skip_auto_install: bool,
-}
-
-/// Prevents dprint from automatically downloading or setting up plugins.
-/// Set to `1` or `true` to enable. Set up plugins explicitly with
-/// `dprint config install` instead.
-pub const SKIP_AUTO_INSTALL_ENV_VAR_NAME: &str = "DPRINT_SKIP_AUTO_INSTALL";
-
-/// Gets whether the user opted out of automatic plugin installation.
-pub fn skip_auto_install_from_env(environment: &impl Environment) -> bool {
-  environment.env_var(SKIP_AUTO_INSTALL_ENV_VAR_NAME).is_some_and(|value| {
-    let value = value.to_string_lossy();
-    let value = value.trim();
-    value == "1" || value.eq_ignore_ascii_case("true")
-  })
+  /// Whether to error instead of downloading plugins that are not in the
+  /// cache yet (`DPRINT_NO_AUTO_INSTALL`).
+  pub no_auto_install: bool,
 }
 
 pub struct PluginResolver<TEnvironment: Environment> {
@@ -102,9 +90,14 @@ pub struct PluginResolver<TEnvironment: Environment> {
 
 impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
   pub fn new(environment: TEnvironment, plugin_cache: PluginCache<TEnvironment>, options: PluginResolverOptions) -> Self {
+    let downloads = if options.no_auto_install {
+      PluginDownloads::Deny
+    } else {
+      PluginDownloads::Allow
+    };
     PluginResolver {
       environment,
-      plugin_cache,
+      plugin_cache: plugin_cache.with_downloads(downloads),
       memory_cache: Default::default(),
       wasm_module_creator: Default::default(),
       next_config_id: Default::default(),
@@ -235,6 +228,8 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
     let mut downloads = Vec::new();
     let is_npm = matches!(plugin_reference.path_source, PathSource::Npm(_));
     match self.plugin_cache.get_download_url(plugin_reference) {
+      // resolving it errors instead of downloading it, so there's nothing to ask about
+      Ok(_) if self.options.no_auto_install => return downloads,
       // a registry allows each package from it, unlike a url
       Ok(Some(url)) if is_npm => {
         if let Err(err) = download_policy.ensure_allows_npm_registry(&url) {
@@ -265,16 +260,12 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
     };
     cell
       .get_or_try_init(|| async {
-        if self.options.skip_auto_install {
-          let needs_setup =
-            !self.is_installed(&plugin_reference) || self.options.reload_plugins && matches!(plugin_reference.path_source, PathSource::Remote(_));
-          if needs_setup {
-            bail!(
-              "Plugin {} is not installed. Run `dprint config install` to set it up when {} is enabled.",
-              plugin_reference.display(),
-              SKIP_AUTO_INSTALL_ENV_VAR_NAME,
-            );
-          }
+        if self.options.no_auto_install && self.is_reloadable(&plugin_reference) {
+          bail!(
+            "Cannot reload plugin {} because {} is set. Run `dprint install --reload` to reload it.",
+            plugin_reference.display(),
+            NO_AUTO_INSTALL_ENV_VAR_NAME,
+          );
         }
         if self.should_reload(&plugin_reference) {
           self
@@ -289,6 +280,10 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
             ..PluginWrapper::new(created.plugin)
           })),
           Err(err) => {
+            // keep what's in the cache when it couldn't be set up again
+            if !self.plugin_cache.can_set_up_again(&plugin_reference) {
+              return Err(err).with_context(|| format!("Error resolving plugin {}", plugin_reference.display()));
+            }
             match self.plugin_cache.forget(&plugin_reference).await {
               Ok(()) => {}
               Err(inner_err) => {
@@ -313,7 +308,11 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
   /// language server after a config change). Local plugins are already
   /// checked for changes.
   fn should_reload(&self, plugin_reference: &PluginSourceReference) -> bool {
-    self.options.reload_plugins && matches!(plugin_reference.path_source, PathSource::Remote(_)) && self.reloaded.borrow_mut().insert(plugin_reference.clone())
+    self.is_reloadable(plugin_reference) && self.reloaded.borrow_mut().insert(plugin_reference.clone())
+  }
+
+  fn is_reloadable(&self, plugin_reference: &PluginSourceReference) -> bool {
+    self.options.reload_plugins && matches!(plugin_reference.path_source, PathSource::Remote(_))
   }
 }
 
@@ -417,9 +416,8 @@ mod test {
   }
 
   #[test]
-  fn should_skip_auto_install_when_env_var_enabled() {
+  fn should_not_install_plugin_when_no_auto_install() {
     let environment = TestEnvironmentBuilder::with_remote_wasm_plugin().build();
-    environment.set_env_var(SKIP_AUTO_INSTALL_ENV_VAR_NAME, Some("1"));
     let url = "https://plugins.dprint.dev/test-plugin.wasm";
     let reference = PluginSourceReference {
       path_source: PathSource::new_remote(url.parse().unwrap()),
@@ -428,24 +426,26 @@ mod test {
     environment.run_in_runtime({
       let environment = environment.clone();
       async move {
-        assert!(skip_auto_install_from_env(&environment));
         let resolver = Rc::new(PluginResolver::new(
           environment.clone(),
           PluginCache::new(environment.clone()),
           PluginResolverOptions {
-            skip_auto_install: true,
+            no_auto_install: true,
             ..Default::default()
           },
         ));
         let err = resolver.resolve_plugins(vec![reference]).await.err().unwrap();
-        assert!(format!("{:#}", err).contains("Run `dprint config install` to set it up when DPRINT_SKIP_AUTO_INSTALL is enabled."));
+        assert_eq!(
+          format!("{:#}", err),
+          format!("Error resolving plugin {url}: The plugin is not installed and DPRINT_NO_AUTO_INSTALL is set. Run `dprint install` to install it.")
+        );
         assert_eq!(environment.remote_file_request_count(url), 0);
       }
     });
   }
 
   #[test]
-  fn should_use_cached_plugin_when_skip_auto_install_enabled() {
+  fn should_use_cached_plugin_when_no_auto_install() {
     let environment = TestEnvironmentBuilder::with_remote_wasm_plugin().build();
     let url = "https://plugins.dprint.dev/test-plugin.wasm";
     let reference = PluginSourceReference {
@@ -470,7 +470,7 @@ mod test {
           environment.clone(),
           PluginCache::new(environment.clone()),
           PluginResolverOptions {
-            skip_auto_install: true,
+            no_auto_install: true,
             ..Default::default()
           },
         ));
@@ -484,7 +484,7 @@ mod test {
           PluginCache::new(environment.clone()),
           PluginResolverOptions {
             reload_plugins: true,
-            skip_auto_install: true,
+            no_auto_install: true,
           },
         ));
         assert!(resolver.resolve_plugins(vec![reference]).await.is_err());
