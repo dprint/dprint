@@ -559,7 +559,7 @@ The possible values are:
 - `true` (default) - Uses `"metadata"` on macOS except on a CI and `"content"` everywhere else.
 - `false` - Formats every file.
 - `"content"` - Opens every file and compares its content. Specify this if your files are on a file system where the metadata isn't reliable (ex. some network drives).
-- `"metadata"` - Does not open the files whose metadata (ex. size, modified time, and change time) has not changed and compares the content of the rest. Windows always uses `"content"` because the metadata is not reliable there.
+- `"metadata"` - Does not open the files whose metadata (ex. size, modified time, and change time) has not changed and compares the content of the rest. On Windows, this does not notice a change made through a memory mapped file, and needs Windows 11 24H2 or Windows Server 2025 (`"content"` is used in older versions).
 
 Alternatively, specify the value on the CLI:
 

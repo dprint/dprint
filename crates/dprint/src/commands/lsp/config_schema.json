@@ -18,7 +18,7 @@
         "description": "Opens every file and compares its content.",
         "const": "content"
       }, {
-        "description": "Does not open the files whose metadata (ex. size, modified time and change time) has not changed. Windows always compares the content because the metadata is not reliable there.",
+        "description": "Does not open the files whose metadata (ex. size, modified time and change time) has not changed. On Windows, this does not notice a change made through a memory mapped file and needs Windows 11 24H2 or Windows Server 2025, with the content being compared in older versions.",
         "const": "metadata"
       }],
       "default": true

@@ -5643,15 +5643,16 @@ text2"
   #[test]
   fn should_use_specified_incremental_mode() {
     const CONTENT: &[&str] = &["-v1"];
-    const METADATA: &[&str] = if cfg!(unix) { &["-v1-stats"] } else { &["-v1"] };
+    // not every version of Windows has what's necessary
+    let metadata: &[&str] = if crate::utils::has_fast_file_stat() { &["-v1-stats"] } else { &["-v1"] };
     let config_texts = ["", r#""incremental": "content","#, r#""incremental": "metadata","#, r#""incremental": false,"#];
     // for each of the config texts
-    let default = if cfg!(target_os = "macos") { METADATA } else { CONTENT };
+    let default = if cfg!(target_os = "macos") { metadata } else { CONTENT };
     let args: [(&str, [&[&str]; 4]); 5] = [
-      ("", [default, CONTENT, METADATA, &[]]),
-      ("--incremental", [default, CONTENT, METADATA, default]),
+      ("", [default, CONTENT, metadata, &[]]),
+      ("--incremental", [default, CONTENT, metadata, default]),
       ("--incremental=content", [CONTENT; 4]),
-      ("--incremental=metadata", [METADATA; 4]),
+      ("--incremental=metadata", [metadata; 4]),
       ("--incremental=false", [&[]; 4]),
     ];
     for (arg, expected) in args {
