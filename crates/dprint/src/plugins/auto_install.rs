@@ -1,7 +1,5 @@
 use anyhow::Error;
-use anyhow::Result;
 use anyhow::anyhow;
-use anyhow::bail;
 
 use crate::environment::Environment;
 use crate::plugins::PluginSourceReference;
@@ -28,34 +26,52 @@ impl AutoInstall {
     config_files: false,
   };
 
-  /// Gets the value of the `DPRINT_AUTO_INSTALL` environment variable, which
-  /// errors when it's a list with anything that's not known.
+  /// Gets the value of the `DPRINT_AUTO_INSTALL` environment variable.
   ///
-  /// IMPORTANT: Any other value that's not known installs nothing (ex. a typo)
-  /// so that it doesn't install what the user was trying to prevent.
-  pub fn from_env(environment: &impl Environment) -> Result<Self> {
+  /// IMPORTANT: What's not known allows nothing (ex. a typo, or a value of a
+  /// newer version of dprint) so that it doesn't install what the user was trying
+  /// to prevent. It's warned about by `warn_unknown_auto_install_values`.
+  pub fn from_env(environment: &impl Environment) -> Self {
+    Self::parse_env(environment).0
+  }
+
+  /// Gets the value along with the values in it that aren't known.
+  fn parse_env(environment: &impl Environment) -> (Self, Vec<String>) {
     let Some(value) = environment.env_var(AUTO_INSTALL_ENV_VAR_NAME).filter(|value| !value.is_empty()) else {
-      return Ok(AutoInstall::ALL);
+      return (AutoInstall::ALL, Vec::new());
     };
     let value = value.to_string_lossy();
     match value.as_ref() {
-      "1" | "true" => Ok(AutoInstall::ALL),
-      value => {
+      "1" | "true" => (AutoInstall::ALL, Vec::new()),
+      "0" | "false" => (AutoInstall::NONE, Vec::new()),
+      list => {
         let mut result = AutoInstall::NONE;
-        for item in value.split(',') {
+        let mut unknown_values = Vec::new();
+        for item in list.split(',') {
           if item.eq_ignore_ascii_case("wasm") {
             result.plugins = AutoInstallPlugins::Wasm;
           } else if item.eq_ignore_ascii_case("config") {
             result.config_files = true;
-          } else if value.contains(',') {
-            bail!("Unknown value \"{item}\" in {AUTO_INSTALL_ENV_VAR_NAME}. Expected \"wasm\" and \"config\" separated by a comma without spaces.");
           } else {
-            return Ok(AutoInstall::NONE);
+            unknown_values.push(item.to_string());
           }
         }
-        Ok(result)
+        (result, unknown_values)
       }
     }
+  }
+}
+
+/// Warns about what's not known in the `DPRINT_AUTO_INSTALL` environment
+/// variable, which is separate from getting its value so it's only done once.
+pub fn warn_unknown_auto_install_values(environment: &impl Environment) {
+  for value in AutoInstall::parse_env(environment).1 {
+    log_warn!(
+      environment,
+      "Ignoring unknown value \"{}\" in {}. Expected \"1\", \"0\", or a comma-separated list of \"wasm\" and \"config\" without spaces.",
+      value,
+      AUTO_INSTALL_ENV_VAR_NAME,
+    );
   }
 }
 
@@ -154,47 +170,46 @@ mod test {
     let only_wasm = auto_install(AutoInstallPlugins::Wasm, false);
     let only_config = auto_install(AutoInstallPlugins::Never, true);
     let wasm_and_config = auto_install(AutoInstallPlugins::Wasm, true);
-    for (value, expected) in [
-      (None, AutoInstall::ALL),
-      (Some(""), AutoInstall::ALL),
-      (Some("1"), AutoInstall::ALL),
-      (Some("true"), AutoInstall::ALL),
-      (Some("wasm"), only_wasm),
-      (Some("WASM"), only_wasm),
-      (Some("Wasm"), only_wasm),
-      (Some("config"), only_config),
-      (Some("Config"), only_config),
-      (Some("config,wasm"), wasm_and_config),
-      (Some("WASM,CONFIG"), wasm_and_config),
-      (Some("wasm,wasm"), only_wasm),
-      (Some("0"), AutoInstall::NONE),
-      (Some("false"), AutoInstall::NONE),
+    for (value, expected, unknown_values) in [
+      (None, AutoInstall::ALL, vec![]),
+      (Some(""), AutoInstall::ALL, vec![]),
+      (Some("1"), AutoInstall::ALL, vec![]),
+      (Some("true"), AutoInstall::ALL, vec![]),
+      (Some("0"), AutoInstall::NONE, vec![]),
+      (Some("false"), AutoInstall::NONE, vec![]),
+      (Some("wasm"), only_wasm, vec![]),
+      (Some("WASM"), only_wasm, vec![]),
+      (Some("Wasm"), only_wasm, vec![]),
+      (Some("config"), only_config, vec![]),
+      (Some("Config"), only_config, vec![]),
+      (Some("config,wasm"), wasm_and_config, vec![]),
+      (Some("WASM,CONFIG"), wasm_and_config, vec![]),
+      (Some("wasm,wasm"), only_wasm, vec![]),
       // strict about what enables it
-      (Some("TRUE"), AutoInstall::NONE),
-      (Some(" 1"), AutoInstall::NONE),
-      (Some("wasm "), AutoInstall::NONE),
-      (Some("1 "), AutoInstall::NONE),
-      (Some(" "), AutoInstall::NONE),
-      (Some("yes"), AutoInstall::NONE),
-      (Some("process"), AutoInstall::NONE),
+      (Some("TRUE"), AutoInstall::NONE, vec!["TRUE"]),
+      (Some(" 1"), AutoInstall::NONE, vec![" 1"]),
+      (Some("wasm "), AutoInstall::NONE, vec!["wasm "]),
+      (Some(" "), AutoInstall::NONE, vec![" "]),
+      (Some("yes"), AutoInstall::NONE, vec!["yes"]),
+      (Some("process"), AutoInstall::NONE, vec!["process"]),
+      (Some("a,b"), AutoInstall::NONE, vec!["a", "b"]),
+      (Some(","), AutoInstall::NONE, vec!["", ""]),
+      // what's known in a list is still used
+      (Some("wasm,"), only_wasm, vec![""]),
+      (Some("wasm, config"), only_wasm, vec![" config"]),
+      (Some("confg,wasm"), only_wasm, vec!["confg"]),
+      (Some("wasm,confg,config"), wasm_and_config, vec!["confg"]),
+      // these aren't part of a list
+      (Some("0,wasm"), only_wasm, vec!["0"]),
+      (Some("1,wasm"), only_wasm, vec!["1"]),
+      (Some("true,config"), only_config, vec!["true"]),
     ] {
       environment.set_env_var(ENV_VAR, value);
-      assert_eq!(AutoInstall::from_env(&environment).unwrap(), expected, "{:?}", value);
-    }
-    for (value, unknown_item) in [
-      (",", ""),
-      ("wasm,", ""),
-      (",config", ""),
-      ("wasm, config", " config"),
-      ("wasm,confg", "confg"),
-      ("0,wasm", "0"),
-      ("1,wasm", "1"),
-      ("true,config", "true"),
-    ] {
-      environment.set_env_var(ENV_VAR, Some(value));
+      assert_eq!(AutoInstall::from_env(&environment), expected, "{:?}", value);
+      warn_unknown_auto_install_values(&environment);
       assert_eq!(
-        AutoInstall::from_env(&environment).err().unwrap().to_string(),
-        format!("Unknown value \"{unknown_item}\" in DPRINT_AUTO_INSTALL. Expected \"wasm\" and \"config\" separated by a comma without spaces."),
+        environment.take_stderr_messages(),
+        unknown_values.into_iter().map(unknown_value_message).collect::<Vec<_>>(),
         "{:?}",
         value
       );
@@ -202,34 +217,36 @@ mod test {
   }
 
   #[test]
-  fn should_error_for_list_with_unknown_value() {
-    let message = "Unknown value \" config\" in DPRINT_AUTO_INSTALL. Expected \"wasm\" and \"config\" separated by a comma without spaces.";
+  fn should_warn_once_about_unknown_values() {
     let environment = with_uninstalled_plugin_environment();
+    environment.mk_dir_all("/sub").unwrap();
+    environment
+      .write_file("/sub/dprint.json", &format!(r#"{{ "plugins": ["{}"] }}"#, WASM_URL))
+      .unwrap();
+    environment.write_file("/sub/file.txt", "text").unwrap();
     environment.set_env_var(ENV_VAR, Some("wasm, config"));
+    // not for what doesn't use it
+    for args in [vec!["--version"], vec!["completions", "bash"], vec!["clear-cache"], vec!["install"]] {
+      run_test_cli(args, &environment).unwrap();
+      assert!(!environment.take_stderr_messages().contains(&unknown_value_message(" config")));
+      environment.clear_logs();
+    }
     for args in [
       vec!["fmt"],
       vec!["check"],
       vec!["resolved-config"],
-      // without a config file
-      vec!["fmt", "--plugins", WASM_URL, "--config-discovery=false", "--", "/file.txt"],
+      vec!["file-paths"],
+      vec!["--help"],
+      vec!["license"],
+      vec!["editor-info"],
     ] {
-      let err = run_test_cli(args, &environment).err().unwrap();
-      assert_contains_error(&err, message);
-    }
-    // only informational for these
-    for args in [vec!["--help"], vec!["license"], vec!["editor-info"]] {
       run_test_cli(args, &environment).unwrap();
-      assert_eq!(
-        environment.take_stderr_messages(),
-        vec![format!("Failed resolving the configuration. {}", message)]
-      );
+      assert_eq!(environment.take_stderr_messages(), vec![unknown_value_message(" config")]);
       environment.clear_logs();
     }
-    // doesn't apply to these
-    run_test_cli(vec!["--version"], &environment).unwrap();
-    assert_eq!(environment.remote_file_request_count(WASM_URL), 0);
-    run_test_cli(vec!["install"], &environment).unwrap();
-    assert_eq!(environment.remote_file_request_count(WASM_URL), 1);
+    // a warning isn't output with a lower log level
+    run_test_cli(vec!["check", "--log-level=error"], &environment).unwrap();
+    assert_eq!(environment.take_stderr_messages(), Vec::<String>::new());
     environment.clear_logs();
   }
 
@@ -677,16 +694,22 @@ mod test {
     for value in ["0", "wasm", "unknown"] {
       let environment = with_remote_config_environment(&format!(r#"{{ "extends": "{}" }}"#, CONFIG_URL));
       environment.set_env_var(ENV_VAR, Some(value));
+      let warnings = if value == "unknown" { vec![unknown_value_message(value)] } else { Vec::new() };
       for args in [vec!["fmt"], vec!["check"], vec!["resolved-config"], vec!["file-paths"]] {
         let err = run_test_cli(args, &environment).err().unwrap();
         assert_contains_error(&err, &not_installed_message(CONFIG_URL));
+        assert_eq!(environment.take_stderr_messages(), warnings);
       }
       // only informational for these
       for args in [vec!["--help"], vec!["license"], vec!["editor-info"]] {
         run_test_cli(args, &environment).unwrap();
         assert_eq!(
           environment.take_stderr_messages(),
-          vec![format!("Failed resolving the configuration. {}", not_installed_message(CONFIG_URL))]
+          [
+            warnings.clone(),
+            vec![format!("Failed resolving the configuration. {}", not_installed_message(CONFIG_URL))]
+          ]
+          .concat()
         );
         environment.clear_logs();
       }
@@ -864,6 +887,12 @@ mod test {
     environment.add_remote_file_with_headers(CONFIG_URL, br#"{ "extends": "./other.json" }"#, &headers);
     environment.add_remote_file_with_headers(OTHER_CONFIG_URL, OTHER_CONFIG_TEXT.as_bytes(), &headers);
     environment
+  }
+
+  fn unknown_value_message(value: &str) -> String {
+    format!(
+      "Ignoring unknown value \"{value}\" in DPRINT_AUTO_INSTALL. Expected \"1\", \"0\", or a comma-separated list of \"wasm\" and \"config\" without spaces."
+    )
   }
 
   fn not_installed_message(specifier: &str) -> String {
