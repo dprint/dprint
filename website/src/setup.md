@@ -88,21 +88,27 @@ See [global configuration](/global-config)
 
 By default, dprint stores information in the current system user's cache directory (`~/.cache/dprint` on Linux, `~/Library/Caches/dprint` on Mac, and `%LOCALAPPDATA%/dprint` on Windows) such as cached plugins and incremental formatting information (the incremental formatting information is stored in the nearest `node_modules/.cache/dprint` folder instead when there is one, see [incremental formatting](/cli#incremental-formatting)). If you would like to store the cache in a custom location, then specify a `DPRINT_CACHE_DIR` environment variable. Note that this directory may be periodically deleted by the CLI, so if you set it please make sure it's set correctly and you're ok with the custom directory being deleted.
 
-## Disabling Automatic Plugin Installation
+## Automatic Plugin Installation
 
-By default, dprint downloads and sets up any plugin in the configuration file that isn't in the cache yet. Set the `DPRINT_NO_AUTO_INSTALL` environment variable to `1` or `true` to have dprint error instead, then install the plugins explicitly with `dprint install` (see [Installing Plugins via CLI](/config#installing-plugins-via-cli)):
+By default, dprint downloads and sets up any plugin in the configuration file that isn't in the cache yet. Set the `DPRINT_AUTO_INSTALL` environment variable to change this:
+
+- `1` or `true` - Automatically install plugins (default).
+- `wasm` - Only automatically install Wasm plugins and not process plugins.
+- `0`, `false`, or any other value - Don't automatically install plugins.
+
+When a plugin isn't installed and can't be installed automatically, dprint errors. Install the plugins explicitly by running `dprint install` (see [Installing Plugins via CLI](/config#installing-plugins-via-cli)):
 
 ```sh
-export DPRINT_NO_AUTO_INSTALL=1
+export DPRINT_AUTO_INSTALL=0
 dprint install
 dprint fmt
 ```
 
 This also applies to editors when the environment variable is set for them. It doesn't apply to the commands for changing the plugins to use (`dprint init`, `dprint add`, and `dprint config update`).
 
-A plugin that's a local file doesn't need to be installed, except for a process plugin whose executable is downloaded. To download remote plugins again, run `dprint install --reload` because specifying `--reload` on other commands errors.
+A Wasm plugin that's a local file doesn't need to be installed, but a local process plugin does because setting it up runs it. To download remote plugins that can't be installed automatically again, run `dprint install --reload` because specifying `--reload` on other commands errors.
 
-Note: This only prevents downloading plugins. Remote configuration files (ex. in `extends`) are still downloaded.
+Note: This only prevents installing plugins. Remote configuration files (ex. in `extends`) are still downloaded and a process plugin that's already installed (ex. for another project) is still used, so this doesn't make it safe to run dprint with a configuration file you don't trust.
 
 ## Trusted Domains
 

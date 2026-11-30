@@ -213,7 +213,7 @@ pub fn run_test_cli_with_stdin(args: Vec<&str>, environment: &TestEnvironment, s
     plugin_cache,
     PluginResolverOptions {
       reload_plugins: args.reload.plugins,
-      no_auto_install: args.no_auto_install(environment),
+      auto_install: args.auto_install(environment),
     },
   ));
   environment.set_stdout_machine_readable(args.is_stdout_machine_readable());
@@ -404,9 +404,9 @@ ENVIRONMENT VARIABLES:
   DPRINT_GLOBAL_GITIGNORE
                        Set to "1" to also respect git's global excludes file
                        (core.excludesFile). Disabled by default.
-  DPRINT_NO_AUTO_INSTALL
-                       Set to "1" to error instead of automatically installing
-                       plugins. Install them by running `dprint install`.
+  DPRINT_AUTO_INSTALL  Set to "0" to error instead of automatically installing
+                       plugins or "wasm" to only automatically install Wasm
+                       plugins. Run `dprint install` to install the others.
   HTTPS_PROXY          Proxy to use when downloading plugins or configuration
                        files (also supports HTTP_PROXY and NO_PROXY).
   NO_COLOR             Disables coloured output.

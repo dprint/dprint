@@ -19,7 +19,8 @@ use deno_semver::Version;
 use crate::environment::DownloadOptions;
 use crate::environment::DownloadProxy;
 use crate::environment::Environment;
-use crate::plugins::PluginDownloads;
+use crate::plugins::AutoInstall;
+use crate::plugins::not_installed_error;
 use crate::utils::DependencyAgeCutoff;
 use crate::utils::MinimumDependencyAge;
 use crate::utils::MinimumDependencyAgeArg;
@@ -604,7 +605,7 @@ pub async fn resolve_npm_from_registry(options: ResolveNpmRegistryOptions<'_>, e
   // verify its checksum (same flow as the node_modules path). File/relative
   // references resolve against the extract dir via the standard setup flow.
   let pre_resolved_executable = if plugin_kind == PluginKind::Process {
-    try_resolve_process_plugin_per_platform_executable(&plugin_bytes, config_dir, PluginDownloads::Allow, environment).await?
+    try_resolve_process_plugin_per_platform_executable(&plugin_bytes, config_dir, AutoInstall::Always, environment).await?
   } else {
     None
   };
@@ -627,13 +628,13 @@ pub async fn resolve_npm_from_registry(options: ResolveNpmRegistryOptions<'_>, e
 pub async fn resolve_npm_from_node_modules(
   specifier: &NpmSpecifier,
   config_dir: &Path,
-  downloads: PluginDownloads,
+  auto_install: AutoInstall,
   environment: &impl Environment,
 ) -> Result<NpmResolvedPlugin> {
   let package_dir = match find_package_in_node_modules(&specifier.name, config_dir, environment)? {
     Some(dir) => dir,
     // finding the version to suggest makes a network request
-    None if downloads.is_denied() => bail!(node_modules_missing_message_without_version(specifier)),
+    None if !auto_install.allows_download(specifier.plugin_kind()) => bail!(node_modules_missing_message_without_version(specifier)),
     None => bail!(node_modules_missing_message(specifier, Some(config_dir), environment).await),
   };
   let plugin_path = package_dir.join(&specifier.path);
@@ -655,7 +656,7 @@ pub async fn resolve_npm_from_node_modules(
     .with_context(|| format!("Failed to read {}", canonical.display()))?;
 
   let pre_resolved_executable = if specifier.plugin_kind() == PluginKind::Process {
-    try_resolve_process_plugin_per_platform_executable(&plugin_bytes, Some(config_dir), downloads, environment).await?
+    try_resolve_process_plugin_per_platform_executable(&plugin_bytes, Some(config_dir), auto_install, environment).await?
   } else {
     None
   };
@@ -832,7 +833,7 @@ fn npm_specifier_with_path(specifier: &NpmSpecifier, path: &str) -> String {
 async fn try_resolve_process_plugin_per_platform_executable(
   plugin_json_bytes: &[u8],
   config_dir: Option<&Path>,
-  downloads: PluginDownloads,
+  auto_install: AutoInstall,
   environment: &impl Environment,
 ) -> Result<Option<PreResolvedProcessPluginExecutable>> {
   use crate::plugins::implementations::get_process_plugin_os_path;
@@ -855,8 +856,8 @@ async fn try_resolve_process_plugin_per_platform_executable(
     .ok_or_else(|| anyhow::anyhow!("npm reference in plugin '{}' must include a version: {}", plugin_file.name, os_path.reference,))?;
 
   let registry = resolve_registry_for_package(name, config_dir, environment)?;
-  if !is_npm_package_extracted(name, version, &registry, environment) {
-    downloads.ensure_allowed()?;
+  if !auto_install.allows_download(PluginKind::Process) && !is_npm_package_extracted(name, version, &registry, environment) {
+    return Err(not_installed_error());
   }
   let package = ensure_npm_package_extracted(name, version, &registry, environment)
     .await
@@ -3499,7 +3500,7 @@ mod tests {
       version: None,
       path: "plugin.json".to_string(),
     };
-    let resolved = resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), PluginDownloads::Allow, &environment)
+    let resolved = resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment)
       .await
       .unwrap();
     let executable = resolved.pre_resolved_executable.expect("process plugin should have a pre-resolved executable");
@@ -3539,7 +3540,7 @@ mod tests {
 
     // errors on the download and also when the package is already in the npm cache
     for _ in 0..2 {
-      let err = resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), PluginDownloads::Allow, &environment)
+      let err = resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment)
         .await
         .err()
         .unwrap();
@@ -3610,7 +3611,7 @@ mod tests {
       version: None,
       path: "plugin.json".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), PluginDownloads::Allow, &environment).await {
+    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -3649,7 +3650,7 @@ mod tests {
       version: None,
       path: "plugin.json".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), PluginDownloads::Allow, &environment).await {
+    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -3674,7 +3675,7 @@ mod tests {
       version: None,
       path: "plugin.json".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), PluginDownloads::Allow, &environment).await {
+    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -3709,7 +3710,7 @@ mod tests {
       version: None,
       path: "plugin.json".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), PluginDownloads::Allow, &environment).await {
+    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -3827,7 +3828,7 @@ mod tests {
       version: None,
       path: "plugin.wasm".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), PluginDownloads::Allow, &environment).await {
+    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -3859,7 +3860,7 @@ mod tests {
       version: None,
       path: "plugin.json".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), PluginDownloads::Allow, &environment).await {
+    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -3883,7 +3884,7 @@ mod tests {
       version: None,
       path: "plugin.wasm".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), PluginDownloads::Allow, &environment).await {
+    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -3911,7 +3912,7 @@ mod tests {
       version: None,
       path: "plugin.json".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), PluginDownloads::Allow, &environment).await {
+    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };

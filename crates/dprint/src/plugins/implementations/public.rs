@@ -9,7 +9,6 @@ use crate::environment::Environment;
 use crate::plugins::Plugin;
 use crate::plugins::PluginCache;
 use crate::plugins::PluginCacheItem;
-use crate::plugins::PluginDownloads;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::ReceivedPluginInfo;
 use crate::plugins::unusable_plugin_error;
@@ -45,8 +44,6 @@ pub struct SetupPluginOptions<'a> {
   pub plugin_kind: PluginKind,
   pub pre_resolved_executable: Option<crate::plugins::npm_resolution::PreResolvedProcessPluginExecutable>,
   pub dest: &'a SetupPluginDest,
-  /// Whether the executable of a process plugin may be downloaded.
-  pub downloads: PluginDownloads,
 }
 
 pub async fn setup_plugin<TEnvironment: Environment>(options: SetupPluginOptions<'_>, environment: &TEnvironment) -> Result<SetupPluginResult> {
@@ -56,21 +53,10 @@ pub async fn setup_plugin<TEnvironment: Environment>(options: SetupPluginOptions
     plugin_kind,
     pre_resolved_executable,
     dest,
-    downloads,
   } = options;
   match plugin_kind {
     PluginKind::Wasm => wasm::setup_wasm_plugin(resolved_source, file_bytes, &dest.wasm_file_path, environment).await,
-    PluginKind::Process => {
-      process::setup_process_plugin(
-        resolved_source,
-        &file_bytes,
-        pre_resolved_executable,
-        &dest.process_dir_path,
-        downloads,
-        environment,
-      )
-      .await
-    }
+    PluginKind::Process => process::setup_process_plugin(resolved_source, &file_bytes, pre_resolved_executable, &dest.process_dir_path, environment).await,
   }
 }
 
@@ -89,7 +75,7 @@ pub async fn create_plugin<TEnvironment: Environment>(
 ) -> Result<CreatedPlugin> {
   let cache_item = match plugin_cache.get_plugin_cache_item(plugin_reference).await {
     Ok(cache_item) => cache_item,
-    Err(err) if !plugin_cache.can_set_up_again(plugin_reference) => return Err(err),
+    Err(err) if !plugin_cache.can_set_up(plugin_reference) => return Err(err),
     Err(err) => {
       log_debug!(
         environment,
@@ -110,7 +96,7 @@ pub async fn create_plugin<TEnvironment: Environment>(
       // forget the cache, recompile from source, and try once more.
       let (plugin, was_set_up) = match create_wasm_plugin(&environment, &cache_item, wasm_module_creator).await {
         Ok(plugin) => (plugin, cache_item.was_set_up),
-        Err(err) if !plugin_cache.can_set_up_again(plugin_reference) => return Err(unusable_plugin_error(err)),
+        Err(err) if !plugin_cache.can_set_up(plugin_reference) => return Err(unusable_plugin_error(err)),
         Err(err) => {
           log_debug!(
             environment,
@@ -130,7 +116,7 @@ pub async fn create_plugin<TEnvironment: Environment>(
     }
     PluginKind::Process => {
       let cache_item = if !environment.path_exists(&cache_item.file_path) {
-        if !plugin_cache.can_set_up_again(plugin_reference) {
+        if !plugin_cache.can_set_up(plugin_reference) {
           return Err(unusable_plugin_error(anyhow!("Could not find {}", cache_item.file_path.display())));
         }
         log_debug!(
