@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::hash::Hasher;
 use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 use std::time::SystemTime;
 
@@ -52,6 +53,7 @@ pub fn should_use_file_stats(environment: &impl Environment) -> bool {
 /// knowing a file's hash without having to open it.
 pub struct FileStats<TEnvironment: Environment> {
   environment: TEnvironment,
+  base_path: PathBuf,
   start_time: SystemTime,
   read_entries: FileStatEntries,
   /// The stats the files had before they were read this run.
@@ -79,8 +81,9 @@ pub struct FoundFile {
 }
 
 impl<TEnvironment: Environment> FileStats<TEnvironment> {
-  pub fn new(read_entries: FileStatEntries, environment: &TEnvironment) -> Self {
+  pub fn new(base_path: PathBuf, read_entries: FileStatEntries, environment: &TEnvironment) -> Self {
     Self {
+      base_path,
       start_time: environment.sys_time_now(),
       environment: environment.clone(),
       read_entries,
@@ -91,7 +94,7 @@ impl<TEnvironment: Environment> FileStats<TEnvironment> {
 
   /// Stats a file, which needs to be done before the file is read.
   pub fn find(&self, path: &Path) -> FoundFile {
-    let path_hash = get_path_hash(path);
+    let path_hash = self.get_path_hash(path);
     let stat_hash = self.get_stat_hash(path);
     FoundFile {
       path_hash,
@@ -122,7 +125,7 @@ impl<TEnvironment: Environment> FileStats<TEnvironment> {
 
   /// Stores the hash of the contents that were read for a file.
   pub fn set_content_hash(&self, path: &Path, content_hash: u64) {
-    let path_hash = get_path_hash(path);
+    let path_hash = self.get_path_hash(path);
     let stat_hash = self.found_stats.lock().remove(&path_hash);
     if let Some(stat_hash) = stat_hash {
       self.write_entries.lock().insert(path_hash, FileStatEntry { stat_hash, content_hash });
@@ -160,17 +163,19 @@ impl<TEnvironment: Environment> FileStats<TEnvironment> {
     hasher.write_u64(metadata.dev().unwrap_or(0));
     Some(hasher.finish())
   }
-}
 
-fn get_path_hash(path: &Path) -> PathHash {
-  get_bytes_hash(path.as_os_str().as_encoded_bytes())
+  fn get_path_hash(&self, path: &Path) -> PathHash {
+    // relative so that the stats are still found after the directory is moved, which
+    // keeps the stats of the files and could move the incremental file along with it
+    let path = path.strip_prefix(&self.base_path).unwrap_or(path);
+    get_bytes_hash(path.as_os_str().as_encoded_bytes())
+  }
 }
 
 // these use the real file system because what it does is what's relied on
 #[cfg(all(test, unix))]
 mod test {
   use std::io::Write;
-  use std::path::PathBuf;
 
   use super::*;
   use crate::environment::RealEnvironment;
@@ -318,6 +323,34 @@ mod test {
     assert_eq!(find_hashes(&stats.entries(false)), vec![None, Some(1), Some(2)]);
   }
 
+  #[test]
+  fn finds_entries_after_moving_directory() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let dirs = ["a", "b"].map(|name| temp_dir.path().join(name));
+    let new_stats = |dir: &Path, entries: FileStatEntries| {
+      let mut stats = new_stats();
+      stats.start_time += Duration::from_secs(100);
+      stats.base_path = dir.to_path_buf();
+      stats.read_entries = entries;
+      stats
+    };
+    std::fs::create_dir(&dirs[0]).unwrap();
+    std::fs::write(dirs[0].join("file"), "text").unwrap();
+    let stats = new_stats(&dirs[0], Default::default());
+    stats.add_found(stats.find(&dirs[0].join("file")));
+    stats.set_content_hash(&dirs[0].join("file"), 1);
+
+    std::fs::rename(&dirs[0], &dirs[1]).unwrap();
+    let stats = new_stats(&dirs[1], stats.entries(false));
+    assert_eq!(stats.find(&dirs[1].join("file")).content_hash, Some(1));
+
+    // a copy has the same relative path, but isn't the same file
+    std::fs::create_dir(&dirs[0]).unwrap();
+    std::fs::copy(dirs[1].join("file"), dirs[0].join("file")).unwrap();
+    let stats = new_stats(&dirs[0], stats.read_entries);
+    assert_eq!(stats.find(&dirs[0].join("file")).content_hash, None);
+  }
+
   fn new_stats() -> FileStats<RealEnvironment> {
     let environment = RealEnvironment::new(RealEnvironmentOptions {
       log_level: LogLevel::Info,
@@ -326,6 +359,7 @@ mod test {
     })
     .unwrap();
     FileStats {
+      base_path: PathBuf::from("/"),
       read_entries: Default::default(),
       start_time: SystemTime::now(),
       environment,

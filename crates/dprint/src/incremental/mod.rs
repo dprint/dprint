@@ -1,7 +1,7 @@
 mod file_stats;
 mod incremental_file;
 
-use file_stats::should_use_file_stats;
+pub use file_stats::should_use_file_stats;
 use incremental_file::INCREMENTAL_FILE_VERSION;
 pub use incremental_file::IncrementalFile;
 use incremental_file::IncrementalFilePath;
@@ -40,7 +40,11 @@ pub fn get_incremental_file<TEnvironment: Environment>(
   let cwd = environment.cwd();
   let is_in_sub_dir = cwd != base_path && cwd.starts_with(&base_path);
   Some(IncrementalFile::new(
-    IncrementalFilePath { path, use_file_stats },
+    IncrementalFilePath {
+      path,
+      base_path,
+      use_file_stats,
+    },
     scope.plugins_hash(),
     options.is_partial_run || is_in_sub_dir,
     environment.clone(),

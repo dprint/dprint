@@ -92,6 +92,8 @@ impl IncrementalFileData {
 
 pub struct IncrementalFilePath {
   pub path: CanonicalizedPathBuf,
+  /// The directory of the configuration.
+  pub base_path: CanonicalizedPathBuf,
   /// Whether the file has the stats of files, which is part of its name so that
   /// only a single file ever needs to be read.
   pub use_file_stats: bool,
@@ -114,6 +116,7 @@ impl<TEnvironment: Environment> IncrementalFile<TEnvironment> {
   pub fn new(file_path: IncrementalFilePath, plugins_hash: u64, is_partial_run: bool, environment: TEnvironment) -> Self {
     let IncrementalFilePath {
       path: file_path,
+      base_path,
       use_file_stats,
     } = file_path;
     let read_data = read_incremental(&file_path, use_file_stats, &environment).and_then(|read_data| {
@@ -127,7 +130,7 @@ impl<TEnvironment: Environment> IncrementalFile<TEnvironment> {
     IncrementalFile {
       file_stats: use_file_stats.then(|| {
         let read_entries = read_data.as_ref().and_then(|data| data.file_stats.clone()).unwrap_or_default();
-        FileStats::new(read_entries, &environment)
+        FileStats::new(base_path.into_path_buf(), read_entries, &environment)
       }),
       file_path,
       read_data,
