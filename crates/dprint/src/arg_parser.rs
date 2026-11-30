@@ -152,15 +152,36 @@ impl CliArgs {
     if self.reload.config { RemoteCacheMode::Reload } else { RemoteCacheMode::Use }
   }
 
-  /// The plugins that may be installed automatically. The environment variable
-  /// for this doesn't apply to the `config` sub commands (ex. `dprint install`,
-  /// `dprint add`, and `dprint config update`) because running one is choosing
-  /// to change the plugins.
+  /// How the cached responses of the remote files that a configuration file
+  /// extends are used, which are only downloaded when what may be installed
+  /// automatically allows it. This isn't for the configuration file specified
+  /// on the command line, because specifying it is choosing to download it.
+  pub fn extends_remote_cache_mode(&self, environment: &impl Environment) -> RemoteCacheMode {
+    if self.auto_install(environment).config_files {
+      self.remote_cache_mode()
+    } else {
+      RemoteCacheMode::CacheOnly { reload: self.reload.config }
+    }
+  }
+
+  /// What may be installed automatically. The environment variable for this
+  /// doesn't apply to the `config` sub commands (ex. `dprint install`, `dprint
+  /// add`, and `dprint config update`) because running one is choosing to
+  /// change the plugins and configuration files.
   pub fn auto_install(&self, environment: &impl Environment) -> AutoInstall {
     match self.sub_command {
-      SubCommand::Config(_) => AutoInstall::Always,
+      SubCommand::Config(_) => AutoInstall::ALL,
       _ => AutoInstall::from_env(environment),
     }
+  }
+
+  /// Whether the command resolves the configuration and plugins with what may
+  /// be installed automatically.
+  pub fn uses_auto_install(&self) -> bool {
+    !matches!(
+      self.sub_command,
+      SubCommand::Config(_) | SubCommand::Version | SubCommand::Completions(_) | SubCommand::ClearCache | SubCommand::Upgrade
+    )
   }
 
   pub fn config_discovery_arg_set(&self) -> bool {
@@ -1056,8 +1077,11 @@ ENVIRONMENT VARIABLES:
                        Set to "1" to also respect git's global excludes file
                        (core.excludesFile). Disabled by default.
   DPRINT_AUTO_INSTALL  Set to "0" to error instead of automatically installing
-                       plugins or "wasm" to only automatically install Wasm
-                       plugins. Run `dprint install` to install the others.
+                       plugins and the remote configuration files in "extends".
+                       Alternatively, set to a comma-separated list of what to
+                       automatically install ("wasm" for Wasm plugins and "config"
+                       for configuration files). Run `dprint install` to install
+                       the rest.
   HTTPS_PROXY          Proxy to use when downloading plugins or configuration
                        files (also supports HTTP_PROXY and NO_PROXY).
   NO_COLOR             Disables coloured output.

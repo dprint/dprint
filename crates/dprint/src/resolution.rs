@@ -1243,7 +1243,7 @@ impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
     async move {
       // a config file that opts into inheriting does so from the config
       // files in its own ancestor directories
-      let mut config = resolve_config_from_path_with_ancestors(&config_path, self.args.remote_cache_mode(), self.environment).await?;
+      let mut config = resolve_config_from_path_with_ancestors(&config_path, self.args.extends_remote_cache_mode(self.environment), self.environment).await?;
       if !self.args.plugins.is_empty() {
         config.plugins.clone_from(&parent_config.plugins);
       }
@@ -1326,6 +1326,8 @@ enum OutsideScopeConfigKey {
   RebasedCurrentConfig(CanonicalizedPathBuf),
 }
 
+/// Gets the plugins for a command that only outputs information, so failing to
+/// resolve the configuration is reported without failing the command.
 pub async fn get_plugins_scope_from_args<TEnvironment: Environment>(
   args: &CliArgs,
   environment: &TEnvironment,
@@ -1333,17 +1335,23 @@ pub async fn get_plugins_scope_from_args<TEnvironment: Environment>(
 ) -> Result<PluginsScope<TEnvironment>, ResolvePluginsError> {
   match resolve_config_from_args(args, environment).await {
     Ok(config) => resolve_plugins_scope(Rc::new(config), environment, plugin_resolver).await,
-    // ignore
-    Err(_) => Ok(PluginsScope {
-      environment: environment.clone(),
-      config: None,
-      plugin_name_maps: Default::default(),
-      plugins: Default::default(),
-      untrusted_downloads: Default::default(),
-      unapproved_process_plugins: Default::default(),
-      global_config_diagnostics: Default::default(),
-      cached_editor_file_matcher: Default::default(),
-    }),
+    Err(err) => {
+      match err {
+        // these commands don't need one
+        ResolveConfigError::NotFound { .. } | ResolveConfigError::ConfigDiscoveryDisabled => {}
+        ResolveConfigError::Other(err) => log_warn!(environment, "Failed resolving the configuration. {:#}", err),
+      }
+      Ok(PluginsScope {
+        environment: environment.clone(),
+        config: None,
+        plugin_name_maps: Default::default(),
+        plugins: Default::default(),
+        untrusted_downloads: Default::default(),
+        unapproved_process_plugins: Default::default(),
+        global_config_diagnostics: Default::default(),
+        cached_editor_file_matcher: Default::default(),
+      })
+    }
   }
 }
 

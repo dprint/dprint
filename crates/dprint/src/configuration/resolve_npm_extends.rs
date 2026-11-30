@@ -9,9 +9,11 @@ use anyhow::Result;
 use anyhow::bail;
 use url::Url;
 
+use crate::cache::RemoteCacheMode;
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
 use crate::plugins::NpmrcChain;
+use crate::plugins::config_file_not_installed_error;
 use crate::plugins::ensure_npm_package_extracted;
 use crate::plugins::find_package_in_node_modules;
 use crate::plugins::is_npm_package_extracted;
@@ -64,7 +66,13 @@ impl NpmExtendsResolver {
   /// A checksum (ex. `npm:@scope/name@version/sub/path@<checksum>`) is verified
   /// against the SHA-256 checksum of the package's tarball the same as for npm
   /// plugins, so it covers every file in the package.
-  pub async fn resolve(&self, text: &str, base: &PathSource, environment: &impl Environment) -> Result<ResolvedFilePathWithBytes> {
+  pub async fn resolve(
+    &self,
+    text: &str,
+    base: &PathSource,
+    remote_cache_mode: RemoteCacheMode,
+    environment: &impl Environment,
+  ) -> Result<ResolvedFilePathWithBytes> {
     let parsed = parse_npm_specifier(text)?;
     let checksum = parsed.checksum;
     let name = parsed.specifier.name;
@@ -77,7 +85,9 @@ impl NpmExtendsResolver {
           PathSource::Npm(npm) => npm.base_dir.clone(),
           PathSource::Remote(_) => None,
         };
-        let package = self.ensure_registry_package(&name, &version, base_dir.as_ref(), environment).await?;
+        let package = self
+          .ensure_registry_package(&name, &version, base_dir.as_ref(), remote_cache_mode, environment)
+          .await?;
         if let Some(checksum) = &checksum
           && package.tarball_checksum != checksum.to_ascii_lowercase()
         {
@@ -187,7 +197,13 @@ impl NpmExtendsResolver {
 
   /// Resolves a relative path in the `extends` property of a configuration file
   /// that came from an npm registry package to another file in that package.
-  pub async fn resolve_relative(&self, relative_path: &str, base: &NpmPathSource, environment: &impl Environment) -> Result<ResolvedFilePathWithBytes> {
+  pub async fn resolve_relative(
+    &self,
+    relative_path: &str,
+    base: &NpmPathSource,
+    remote_cache_mode: RemoteCacheMode,
+    environment: &impl Environment,
+  ) -> Result<ResolvedFilePathWithBytes> {
     let specifier = &base.specifier;
     let Some(version) = &specifier.version else {
       // configuration files from node_modules are local files
@@ -199,7 +215,7 @@ impl NpmExtendsResolver {
     let path = join_package_path(&specifier.path, relative_path)
       .with_context(|| format!("Failed resolving '{}' in the \"extends\" of {}", relative_path, specifier.display()))?;
     let package = self
-      .ensure_registry_package(&specifier.name, version, base.base_dir.as_ref(), environment)
+      .ensure_registry_package(&specifier.name, version, base.base_dir.as_ref(), remote_cache_mode, environment)
       .await?;
     let content = read_package_file(&package.dir, &specifier.name, &path, environment)?;
     Ok(ResolvedFilePathWithBytes {
@@ -234,6 +250,7 @@ impl NpmExtendsResolver {
     name: &str,
     version: &str,
     base_dir: Option<&CanonicalizedPathBuf>,
+    remote_cache_mode: RemoteCacheMode,
     environment: &impl Environment,
   ) -> Result<RegistryPackageDir> {
     let base_dir = base_dir.map(|d| -> &Path { d.as_ref() });
@@ -249,6 +266,9 @@ impl NpmExtendsResolver {
       });
     }
     let registry = self.npmrc_chain(base_dir, environment).registry_for_package(name, environment)?;
+    if matches!(remote_cache_mode, RemoteCacheMode::CacheOnly { .. }) && !is_npm_package_extracted(name, version, &registry, environment) {
+      return Err(config_file_not_installed_error(&format!("npm:{}@{}", name, version)));
+    }
     let package = ensure_npm_package_extracted(name, version, &registry, environment).await?;
     let package = RegistryPackageDir {
       dir: package.dir,
@@ -1090,7 +1110,7 @@ Expected: wrong",
     environment.clone().run_in_runtime(async move {
       let resolver = NpmExtendsResolver::default();
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/project"));
-      let file = resolver.resolve("npm:config@1.0.0/a", &base, &environment).await.unwrap();
+      let file = resolver.resolve("npm:config@1.0.0/a", &base, RemoteCacheMode::Use, &environment).await.unwrap();
       assert_eq!(file.source.display(), "npm:config@1.0.0/a.json");
       assert!(file.is_first_download);
 
@@ -1099,11 +1119,14 @@ Expected: wrong",
       environment.write_file(package_dir.join("package.json"), "{}").unwrap();
       environment.remove_file("/project/.npmrc").unwrap();
 
-      let file = resolver.resolve("npm:config@1.0.0/b", &base, &environment).await.unwrap();
+      let file = resolver.resolve("npm:config@1.0.0/b", &base, RemoteCacheMode::Use, &environment).await.unwrap();
       assert_eq!(file.source.display(), "npm:config@1.0.0/b.json");
       assert!(!file.is_first_download);
       let PathSource::Npm(npm_source) = &file.source else { unreachable!() };
-      let file = resolver.resolve_relative("./c.json", npm_source, &environment).await.unwrap();
+      let file = resolver
+        .resolve_relative("./c.json", npm_source, RemoteCacheMode::Use, &environment)
+        .await
+        .unwrap();
       assert_eq!(file.source.display(), "npm:config@1.0.0/c.json");
       assert_eq!(environment.remote_file_request_count(tarball_url), 1);
     });

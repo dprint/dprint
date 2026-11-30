@@ -16,7 +16,7 @@ use super::implementations::WasmModuleCreator;
 use super::implementations::create_plugin;
 use crate::environment::Environment;
 use crate::plugins::AUTO_INSTALL_ENV_VAR_NAME;
-use crate::plugins::AutoInstall;
+use crate::plugins::AutoInstallPlugins;
 use crate::plugins::Plugin;
 use crate::plugins::PluginCache;
 use crate::plugins::PluginSourceReference;
@@ -77,7 +77,7 @@ pub struct PluginResolverOptions {
   pub reload_plugins: bool,
   /// The plugins that may be set up when they're not in the cache, erroring
   /// for the others (`DPRINT_AUTO_INSTALL`).
-  pub auto_install: AutoInstall,
+  pub auto_install: AutoInstallPlugins,
 }
 
 pub struct PluginResolver<TEnvironment: Environment> {
@@ -431,7 +431,7 @@ mod test {
           environment.clone(),
           PluginCache::new(environment.clone()),
           PluginResolverOptions {
-            auto_install: AutoInstall::Never,
+            auto_install: AutoInstallPlugins::Never,
             ..Default::default()
           },
         ));
@@ -471,7 +471,7 @@ mod test {
           environment.clone(),
           PluginCache::new(environment.clone()),
           PluginResolverOptions {
-            auto_install: AutoInstall::Never,
+            auto_install: AutoInstallPlugins::Never,
             ..Default::default()
           },
         ));
@@ -485,7 +485,7 @@ mod test {
           PluginCache::new(environment.clone()),
           PluginResolverOptions {
             reload_plugins: true,
-            auto_install: AutoInstall::Never,
+            auto_install: AutoInstallPlugins::Never,
           },
         ));
         assert!(resolver.resolve_plugins(vec![reference]).await.is_err());

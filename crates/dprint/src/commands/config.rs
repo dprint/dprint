@@ -1864,7 +1864,7 @@ async fn resolve_extends_update(
   // resolving the new version ensures it still has the configuration file and
   // gets the checksum of its tarball
   let resolved = npm_extends_resolver
-    .resolve(&new_specifier, &PathSource::new_local(config_path.clone()), environment)
+    .resolve(&new_specifier, &PathSource::new_local(config_path.clone()), RemoteCacheMode::Use, environment)
     .await?;
   let has_checksum = parsed.checksum.is_some();
   if has_checksum {

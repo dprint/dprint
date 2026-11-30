@@ -14,6 +14,8 @@ use crate::environment::CacheValidators;
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::DownloadOptions;
 use crate::environment::Environment;
+use crate::plugins::config_file_not_installed_error;
+use crate::plugins::config_file_reload_error;
 use crate::utils::DownloadPolicy;
 use crate::utils::RemotePathSource;
 use crate::utils::UntrustedDownloadError;
@@ -102,6 +104,14 @@ async fn resolve_url_to_file_with_cache<TEnvironment: Environment>(
 
   if let Some(cached) = read_cached_chain(&cache, url, |metadata| cache.uses_cached(metadata, cache_mode))? {
     return Ok(cached);
+  }
+
+  if let RemoteCacheMode::CacheOnly { reload } = cache_mode {
+    return Err(if reload && is_url_cached(url, environment) {
+      config_file_reload_error(url.as_str())
+    } else {
+      config_file_not_installed_error(url.as_str())
+    });
   }
 
   match download_through_cache(&cache, url, cache_mode, environment).await {

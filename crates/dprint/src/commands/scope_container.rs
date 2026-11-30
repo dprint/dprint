@@ -52,9 +52,9 @@ pub struct PluginsScopeContainer<TEnvironment: Environment> {
   /// When the remote files that were downloaded since are used whatever their
   /// caching headers say (see `download_remote_files_again`).
   remote_files_since_secs: Cell<u64>,
-  /// Whether the remote files are downloaded even when they're fresh, which
-  /// is still only once until `download_remote_files_again` (`--reload`).
-  reload_remote_files: bool,
+  /// How the cached responses of the remote files are used. Reloading them is
+  /// still only once until `download_remote_files_again`.
+  remote_cache_mode: RemoteCacheMode,
   session_permissions: Arc<SessionPermissions>,
   /// Whether the plugins that aren't used anymore weren't shut down because a
   /// config file was being resolved (see `shutdown_unused_plugins`).
@@ -66,7 +66,7 @@ impl<TEnvironment: Environment> PluginsScopeContainer<TEnvironment> {
     environment: TEnvironment,
     plugin_resolver: Rc<plugins::PluginResolver<TEnvironment>>,
     config_override: Option<PathBuf>,
-    reload_remote_files: bool,
+    remote_cache_mode: RemoteCacheMode,
     session_permissions: Arc<SessionPermissions>,
   ) -> Self {
     Self {
@@ -75,7 +75,7 @@ impl<TEnvironment: Environment> PluginsScopeContainer<TEnvironment> {
       plugin_resolver,
       plugins_scope_by_config: Default::default(),
       config_override,
-      reload_remote_files,
+      remote_cache_mode,
       session_permissions,
       has_unused_plugins_to_shut_down: Default::default(),
     }
@@ -279,9 +279,10 @@ impl<TEnvironment: Environment> PluginsScopeContainer<TEnvironment> {
     // after it again
     let since_secs = std::cmp::min(self.remote_files_since_secs.get(), now_secs(&self.environment));
     self.remote_files_since_secs.set(since_secs);
-    let remote_cache_mode = RemoteCacheMode::ReceivedSince {
-      since_secs,
-      reload: self.reload_remote_files,
+    let remote_cache_mode = match self.remote_cache_mode {
+      RemoteCacheMode::Use => RemoteCacheMode::ReceivedSince { since_secs, reload: false },
+      RemoteCacheMode::Reload => RemoteCacheMode::ReceivedSince { since_secs, reload: true },
+      mode @ (RemoteCacheMode::ReceivedSince { .. } | RemoteCacheMode::CacheOnly { .. }) => mode,
     };
     Ok(resolve_config_from_path_with_ancestors(config_file, remote_cache_mode, &self.environment).await?)
   }

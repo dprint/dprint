@@ -41,7 +41,7 @@ use url::Url;
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::DownloadOptions;
 use crate::environment::Environment;
-use crate::plugins::AutoInstall;
+use crate::plugins::AutoInstallPlugins;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::ReceivedPluginInfo;
 use crate::plugins::not_installed_error;
@@ -121,7 +121,7 @@ pub struct PluginCache<TEnvironment: Environment> {
   /// The hashes of the entries this process set up, which is used to tell a
   /// plugin that was just set up from one that was already in the cache.
   set_up_hashes: Mutex<HashSet<String>>,
-  auto_install: AutoInstall,
+  auto_install: AutoInstallPlugins,
 }
 
 impl<TEnvironment> PluginCache<TEnvironment>
@@ -134,12 +134,12 @@ where
       registry_cache: Mutex::new(HashMap::new()),
       npmrc_cache: Mutex::new(HashMap::new()),
       set_up_hashes: Mutex::new(HashSet::new()),
-      auto_install: AutoInstall::Always,
+      auto_install: AutoInstallPlugins::Always,
       environment,
     }
   }
 
-  pub fn with_auto_install(mut self, auto_install: AutoInstall) -> Self {
+  pub fn with_auto_install(mut self, auto_install: AutoInstallPlugins) -> Self {
     self.auto_install = auto_install;
     self
   }

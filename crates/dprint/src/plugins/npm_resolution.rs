@@ -19,7 +19,7 @@ use deno_semver::Version;
 use crate::environment::DownloadOptions;
 use crate::environment::DownloadProxy;
 use crate::environment::Environment;
-use crate::plugins::AutoInstall;
+use crate::plugins::AutoInstallPlugins;
 use crate::plugins::not_installed_error;
 use crate::utils::DependencyAgeCutoff;
 use crate::utils::MinimumDependencyAge;
@@ -634,7 +634,7 @@ pub async fn resolve_npm_from_registry(options: ResolveNpmRegistryOptions<'_>, e
 pub async fn resolve_npm_from_node_modules(
   specifier: &NpmSpecifier,
   config_dir: &Path,
-  auto_install: AutoInstall,
+  auto_install: AutoInstallPlugins,
   environment: &impl Environment,
 ) -> Result<NpmResolvedPlugin> {
   let package_dir = match find_package_in_node_modules(&specifier.name, config_dir, environment)? {
@@ -917,7 +917,7 @@ async fn resolve_process_plugin_executable_from_node_modules(
   plugin_json_bytes: &[u8],
   plugin_dir: &Path,
   config_dir: &Path,
-  auto_install: AutoInstall,
+  auto_install: AutoInstallPlugins,
   environment: &impl Environment,
 ) -> Result<Option<PreResolvedProcessPluginExecutable>> {
   let Some(reference) = NpmExecutableReference::parse(plugin_json_bytes, environment)? else {
@@ -3742,7 +3742,7 @@ mod tests {
         version: None,
         path: "plugin.json".to_string(),
       };
-      let resolved = resolve_npm_from_node_modules(&specifier, Path::new(case.config_dir), AutoInstall::Never, &environment)
+      let resolved = resolve_npm_from_node_modules(&specifier, Path::new(case.config_dir), AutoInstallPlugins::Never, &environment)
         .await
         .unwrap();
       let executable = resolved.pre_resolved_executable.unwrap();
@@ -3759,7 +3759,7 @@ mod tests {
     let environment = linux_environment("x86_64");
     environment.mk_dir_all("/node_modules/foo").unwrap();
     let checksum = stage_per_platform_npm_package(&environment, "foo-linux", "1.0.0", &[("package/foo", b"contents")]);
-    let resolve = async |reference: &str, checksum: &str, auto_install: AutoInstall| {
+    let resolve = async |reference: &str, checksum: &str, auto_install: AutoInstallPlugins| {
       resolve_process_plugin_executable_from_node_modules(
         &process_plugin_manifest(reference, checksum),
         Path::new("/node_modules/foo"),
@@ -3777,24 +3777,24 @@ mod tests {
     const REFERENCE: &str = "npm:foo-linux@1.0.0/foo";
 
     // only downloaded when that's allowed
-    for auto_install in [AutoInstall::Never, AutoInstall::Wasm] {
+    for auto_install in [AutoInstallPlugins::Never, AutoInstallPlugins::Wasm] {
       let err = resolve(REFERENCE, &checksum, auto_install).await.err().unwrap();
       assert_eq!(format!("{:#}", err), format!("{}{}", message, not_installed_error()));
     }
     assert_eq!(environment.remote_file_request_count(PACKUMENT_URL), 0);
 
     // it's verified because it's not from node_modules
-    let err = resolve(REFERENCE, "wrong", AutoInstall::Always).await.err().unwrap();
+    let err = resolve(REFERENCE, "wrong", AutoInstallPlugins::Always).await.err().unwrap();
     assert!(format!("{:#}", err).starts_with(message), "{:#}", err);
     assert!(format!("{:#}", err).contains("Invalid checksum for npm package foo-linux@1.0.0"), "{:#}", err);
-    let err = resolve("npm:foo-linux/foo", &checksum, AutoInstall::Always).await.err().unwrap();
+    let err = resolve("npm:foo-linux/foo", &checksum, AutoInstallPlugins::Always).await.err().unwrap();
     assert!(format!("{:#}", err).contains("must include a version"), "{:#}", err);
     // the version isn't known, so it can't be in the cache
-    let err = resolve("npm:foo-linux/foo", &checksum, AutoInstall::Never).await.err().unwrap();
+    let err = resolve("npm:foo-linux/foo", &checksum, AutoInstallPlugins::Never).await.err().unwrap();
     assert_eq!(format!("{:#}", err), format!("{}{}", message, not_installed_error()));
 
     // then the cached one is used without downloading it
-    for auto_install in [AutoInstall::Always, AutoInstall::Wasm, AutoInstall::Never] {
+    for auto_install in [AutoInstallPlugins::Always, AutoInstallPlugins::Wasm, AutoInstallPlugins::Never] {
       let executable = resolve(REFERENCE, &checksum, auto_install).await.unwrap();
       assert_eq!(
         executable.executable_path,
@@ -3808,13 +3808,13 @@ mod tests {
     // until it's in node_modules
     environment.mk_dir_all("/node_modules/foo-linux").unwrap();
     environment.write_file("/node_modules/foo-linux/foo", "contents").unwrap();
-    let executable = resolve(REFERENCE, &checksum, AutoInstall::Always).await.unwrap();
+    let executable = resolve(REFERENCE, &checksum, AutoInstallPlugins::Always).await.unwrap();
     assert_eq!(executable.executable_path, PathBuf::from("/node_modules/foo-linux/foo"));
     assert!(matches!(executable.location, NpmExecutableLocation::NodeModules));
 
     // which is trusted to have the executable
     environment.remove_file("/node_modules/foo-linux/foo").unwrap();
-    let err = resolve(REFERENCE, &checksum, AutoInstall::Always).await.err().unwrap();
+    let err = resolve(REFERENCE, &checksum, AutoInstallPlugins::Always).await.err().unwrap();
     assert_eq!(
       err.to_string(),
       format!(
@@ -3830,7 +3830,7 @@ mod tests {
       "npm:../foo-linux@1.0.0/foo",
       "npm:foo-linux@1.0.0//node_modules/other",
     ] {
-      assert!(resolve(reference, &checksum, AutoInstall::Always).await.is_err(), "{}", reference);
+      assert!(resolve(reference, &checksum, AutoInstallPlugins::Always).await.is_err(), "{}", reference);
     }
   }
 
@@ -3849,7 +3849,7 @@ mod tests {
       environment.mk_dir_all(plugin_dir).unwrap();
       environment.mk_dir_all(Path::new(link).parent().unwrap()).unwrap();
       environment.symlink(original, link).unwrap();
-      let err = resolve_process_plugin_executable_from_node_modules(&manifest, plugin_dir, Path::new("/repo"), AutoInstall::Always, &environment)
+      let err = resolve_process_plugin_executable_from_node_modules(&manifest, plugin_dir, Path::new("/repo"), AutoInstallPlugins::Always, &environment)
         .await
         .err()
         .unwrap();
@@ -3900,7 +3900,7 @@ mod tests {
       version: None,
       path: "plugin.json".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
+    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstallPlugins::Always, &environment).await {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -3935,7 +3935,7 @@ mod tests {
       version: None,
       path: "plugin.json".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
+    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstallPlugins::Always, &environment).await {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -4053,7 +4053,7 @@ mod tests {
       version: None,
       path: "plugin.wasm".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
+    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstallPlugins::Always, &environment).await {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -4085,7 +4085,7 @@ mod tests {
       version: None,
       path: "plugin.json".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
+    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstallPlugins::Always, &environment).await {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -4109,7 +4109,7 @@ mod tests {
       version: None,
       path: "plugin.wasm".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
+    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstallPlugins::Always, &environment).await {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -4137,7 +4137,7 @@ mod tests {
       version: None,
       path: "plugin.json".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
+    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstallPlugins::Always, &environment).await {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };

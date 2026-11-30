@@ -53,6 +53,10 @@ pub enum RemoteCacheMode {
   /// the current time (the clock went back since) doesn't. The editors lower
   /// the time to the current one when the clock went back before it.
   ReceivedSince { since_secs: u64, reload: bool },
+  /// Only use a cached response, whatever its caching headers say, and error
+  /// instead of checking the server when there isn't one or when reloading
+  /// (see `AutoInstall`).
+  CacheOnly { reload: bool },
 }
 
 impl RemoteCacheMode {
@@ -65,18 +69,19 @@ impl RemoteCacheMode {
       Self::ReceivedSince { since_secs, reload } => {
         metadata.time.is_some_and(|secs| secs >= *since_secs && secs <= now_secs) || !*reload && metadata.is_fresh_at(now_secs)
       }
+      Self::CacheOnly { reload } => !*reload,
     }
   }
 
   /// Gets the mode to get a remote file with again when what was got doesn't
   /// match its checksum, which checks the server for a newer response, apart
   /// from one that was received since the time of `ReceivedSince`, so that's
-  /// once for each time. It's `None` when this mode already reloads.
+  /// once for each time. It's `None` when this mode already reloads or can't.
   pub fn reloading(self) -> Option<Self> {
     match self {
       Self::Use => Some(Self::Reload),
       Self::ReceivedSince { since_secs, reload: false } => Some(Self::ReceivedSince { since_secs, reload: true }),
-      Self::Reload | Self::ReceivedSince { reload: true, .. } => None,
+      Self::Reload | Self::ReceivedSince { reload: true, .. } | Self::CacheOnly { .. } => None,
     }
   }
 }
@@ -519,6 +524,13 @@ mod test {
     assert!(RemoteCacheMode::Use.uses_cached_at(&metadata(999, "max-age=300"), 1000));
     assert!(!RemoteCacheMode::Use.uses_cached_at(&metadata(1000, "no-cache"), 1000));
     assert!(!RemoteCacheMode::Reload.uses_cached_at(&metadata(1000, "max-age=300"), 1000));
+    // whether or not it's fresh
+    for cache_control in ["max-age=300", "no-cache"] {
+      assert!(RemoteCacheMode::CacheOnly { reload: false }.uses_cached_at(&metadata(1, cache_control), 1000));
+      assert!(!RemoteCacheMode::CacheOnly { reload: true }.uses_cached_at(&metadata(1, cache_control), 1000));
+    }
+    assert_eq!(RemoteCacheMode::CacheOnly { reload: false }.reloading(), None);
+    assert_eq!(RemoteCacheMode::CacheOnly { reload: true }.reloading(), None);
   }
 
   fn create_cache() -> HttpCache<sys_traits::impls::InMemorySys> {
