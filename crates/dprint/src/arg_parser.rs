@@ -9,6 +9,7 @@ use crate::cache::RemoteCacheMode;
 use crate::environment::Environment;
 use crate::incremental::IncrementalMode;
 use crate::plugins::AutoInstall;
+use crate::plugins::AutoInstallPlugins;
 use crate::utils::LogLevel;
 use crate::utils::MinimumDependencyAgeArg;
 use crate::utils::StdInReader;
@@ -156,21 +157,31 @@ impl CliArgs {
   /// extends are used, which are only downloaded when what may be installed
   /// automatically allows it. This isn't for the configuration file specified
   /// on the command line, because specifying it is choosing to download it.
-  pub fn extends_remote_cache_mode(&self, environment: &impl Environment) -> RemoteCacheMode {
-    if self.auto_install(environment).config_files {
+  pub fn extends_remote_cache_mode(&self, environment: &impl Environment) -> Result<RemoteCacheMode> {
+    Ok(if self.auto_install(environment)?.config_files {
       self.remote_cache_mode()
     } else {
       RemoteCacheMode::CacheOnly { reload: self.reload.config }
-    }
+    })
+  }
+
+  /// The plugins that may be installed automatically. It's none of them when
+  /// the environment variable is invalid, which is an error when resolving the
+  /// configuration because not every command uses it (ex. `dprint --version`).
+  pub fn auto_install_plugins(&self, environment: &impl Environment) -> AutoInstallPlugins {
+    self
+      .auto_install(environment)
+      .map(|auto_install| auto_install.plugins)
+      .unwrap_or(AutoInstallPlugins::Never)
   }
 
   /// What may be installed automatically. The environment variable for this
   /// doesn't apply to the `config` sub commands (ex. `dprint install`, `dprint
   /// add`, and `dprint config update`) because running one is choosing to
   /// change the plugins and configuration files.
-  pub fn auto_install(&self, environment: &impl Environment) -> AutoInstall {
+  fn auto_install(&self, environment: &impl Environment) -> Result<AutoInstall> {
     match self.sub_command {
-      SubCommand::Config(_) => AutoInstall::ALL,
+      SubCommand::Config(_) => Ok(AutoInstall::ALL),
       _ => AutoInstall::from_env(environment),
     }
   }

@@ -1,5 +1,7 @@
 use anyhow::Error;
+use anyhow::Result;
 use anyhow::anyhow;
+use anyhow::bail;
 
 use crate::environment::Environment;
 use crate::plugins::PluginSourceReference;
@@ -26,35 +28,34 @@ impl AutoInstall {
     config_files: false,
   };
 
-  /// Gets the value of the `DPRINT_AUTO_INSTALL` environment variable.
+  /// Gets the value of the `DPRINT_AUTO_INSTALL` environment variable, which
+  /// errors when it's a list with anything that's not known.
   ///
-  /// IMPORTANT: A value with anything that's not known installs nothing (ex. a
-  /// typo, or a value of a newer version of dprint) so that it doesn't install
-  /// what the user was trying to prevent.
-  pub fn from_env(environment: &impl Environment) -> Self {
-    match environment.env_var(AUTO_INSTALL_ENV_VAR_NAME).filter(|value| !value.is_empty()) {
-      None => AutoInstall::ALL,
-      Some(value) => match value.to_str() {
-        Some("1" | "true") => AutoInstall::ALL,
-        Some(value) => AutoInstall::parse_list(value).unwrap_or(AutoInstall::NONE),
-        None => AutoInstall::NONE,
-      },
-    }
-  }
-
-  /// Parses a comma-separated list, which is `None` when it has something unknown.
-  fn parse_list(text: &str) -> Option<Self> {
-    let mut result = AutoInstall::NONE;
-    for value in text.split(',') {
-      if value.eq_ignore_ascii_case("wasm") {
-        result.plugins = AutoInstallPlugins::Wasm;
-      } else if value.eq_ignore_ascii_case("config") {
-        result.config_files = true;
-      } else {
-        return None;
+  /// IMPORTANT: Any other value that's not known installs nothing (ex. a typo)
+  /// so that it doesn't install what the user was trying to prevent.
+  pub fn from_env(environment: &impl Environment) -> Result<Self> {
+    let Some(value) = environment.env_var(AUTO_INSTALL_ENV_VAR_NAME).filter(|value| !value.is_empty()) else {
+      return Ok(AutoInstall::ALL);
+    };
+    let value = value.to_string_lossy();
+    match value.as_ref() {
+      "1" | "true" => Ok(AutoInstall::ALL),
+      value => {
+        let mut result = AutoInstall::NONE;
+        for item in value.split(',') {
+          if item.eq_ignore_ascii_case("wasm") {
+            result.plugins = AutoInstallPlugins::Wasm;
+          } else if item.eq_ignore_ascii_case("config") {
+            result.config_files = true;
+          } else if value.contains(',') {
+            bail!("Unknown value \"{item}\" in {AUTO_INSTALL_ENV_VAR_NAME}. Expected \"wasm\" and \"config\" separated by a comma without spaces.");
+          } else {
+            return Ok(AutoInstall::NONE);
+          }
+        }
+        Ok(result)
       }
     }
-    Some(result)
   }
 }
 
@@ -172,19 +173,64 @@ mod test {
       (Some("TRUE"), AutoInstall::NONE),
       (Some(" 1"), AutoInstall::NONE),
       (Some("wasm "), AutoInstall::NONE),
+      (Some("1 "), AutoInstall::NONE),
       (Some(" "), AutoInstall::NONE),
-      (Some(","), AutoInstall::NONE),
       (Some("yes"), AutoInstall::NONE),
       (Some("process"), AutoInstall::NONE),
-      (Some("wasm,"), AutoInstall::NONE),
-      (Some("wasm, config"), AutoInstall::NONE),
-      (Some("wasm,confg"), AutoInstall::NONE),
-      (Some("1,wasm"), AutoInstall::NONE),
-      (Some("true,config"), AutoInstall::NONE),
     ] {
       environment.set_env_var(ENV_VAR, value);
-      assert_eq!(AutoInstall::from_env(&environment), expected, "{:?}", value);
+      assert_eq!(AutoInstall::from_env(&environment).unwrap(), expected, "{:?}", value);
     }
+    for (value, unknown_item) in [
+      (",", ""),
+      ("wasm,", ""),
+      (",config", ""),
+      ("wasm, config", " config"),
+      ("wasm,confg", "confg"),
+      ("0,wasm", "0"),
+      ("1,wasm", "1"),
+      ("true,config", "true"),
+    ] {
+      environment.set_env_var(ENV_VAR, Some(value));
+      assert_eq!(
+        AutoInstall::from_env(&environment).err().unwrap().to_string(),
+        format!("Unknown value \"{unknown_item}\" in DPRINT_AUTO_INSTALL. Expected \"wasm\" and \"config\" separated by a comma without spaces."),
+        "{:?}",
+        value
+      );
+    }
+  }
+
+  #[test]
+  fn should_error_for_list_with_unknown_value() {
+    let message = "Unknown value \" config\" in DPRINT_AUTO_INSTALL. Expected \"wasm\" and \"config\" separated by a comma without spaces.";
+    let environment = with_uninstalled_plugin_environment();
+    environment.set_env_var(ENV_VAR, Some("wasm, config"));
+    for args in [
+      vec!["fmt"],
+      vec!["check"],
+      vec!["resolved-config"],
+      // without a config file
+      vec!["fmt", "--plugins", WASM_URL, "--config-discovery=false", "--", "/file.txt"],
+    ] {
+      let err = run_test_cli(args, &environment).err().unwrap();
+      assert_contains_error(&err, message);
+    }
+    // only informational for these
+    for args in [vec!["--help"], vec!["license"], vec!["editor-info"]] {
+      run_test_cli(args, &environment).unwrap();
+      assert_eq!(
+        environment.take_stderr_messages(),
+        vec![format!("Failed resolving the configuration. {}", message)]
+      );
+      environment.clear_logs();
+    }
+    // doesn't apply to these
+    run_test_cli(vec!["--version"], &environment).unwrap();
+    assert_eq!(environment.remote_file_request_count(WASM_URL), 0);
+    run_test_cli(vec!["install"], &environment).unwrap();
+    assert_eq!(environment.remote_file_request_count(WASM_URL), 1);
+    environment.clear_logs();
   }
 
   #[test]
@@ -205,6 +251,9 @@ mod test {
     // still outputs the help
     run_test_cli(vec!["--help"], &environment).unwrap();
     assert!(environment.take_stdout_messages().join("\n").contains(ENV_VAR));
+    let stderr = environment.take_stderr_messages();
+    assert_eq!(stderr.len(), 1);
+    assert!(stderr[0].starts_with("Failed resolving the plugins. Error resolving plugin"), "{}", stderr[0]);
     assert_eq!(environment.remote_file_request_count(WASM_URL), 0);
 
     run_test_cli(vec!["install"], &environment).unwrap();
@@ -632,7 +681,15 @@ mod test {
         let err = run_test_cli(args, &environment).err().unwrap();
         assert_contains_error(&err, &not_installed_message(CONFIG_URL));
       }
-      run_test_cli(vec!["--help"], &environment).unwrap();
+      // only informational for these
+      for args in [vec!["--help"], vec!["license"], vec!["editor-info"]] {
+        run_test_cli(args, &environment).unwrap();
+        assert_eq!(
+          environment.take_stderr_messages(),
+          vec![format!("Failed resolving the configuration. {}", not_installed_message(CONFIG_URL))]
+        );
+        environment.clear_logs();
+      }
       assert_eq!(environment.remote_file_request_count(CONFIG_URL), 0);
       assert_eq!(environment.remote_file_request_count(OTHER_CONFIG_URL), 0);
 

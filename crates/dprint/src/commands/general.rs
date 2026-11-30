@@ -53,7 +53,7 @@ pub async fn output_help<TEnvironment: Environment>(
       }
     }
     Err(err) => {
-      log_debug!(environment, "Error getting plugins for help. {:#}", err.to_string());
+      log_warn!(environment, "Failed resolving the plugins. {:#}", err);
     }
   }
 

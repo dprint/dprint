@@ -213,7 +213,7 @@ pub fn run_test_cli_with_stdin(args: Vec<&str>, environment: &TestEnvironment, s
     plugin_cache,
     PluginResolverOptions {
       reload_plugins: args.reload.plugins,
-      auto_install: args.auto_install(environment).plugins,
+      auto_install: args.auto_install_plugins(environment),
     },
   ));
   environment.set_stdout_machine_readable(args.is_stdout_machine_readable());

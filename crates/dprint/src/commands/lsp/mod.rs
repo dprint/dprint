@@ -260,7 +260,7 @@ pub async fn run_language_server<TEnvironment: Environment>(
     environment,
     plugin_resolver,
     config_path,
-    args.extends_remote_cache_mode(environment),
+    args.extends_remote_cache_mode(environment)?,
     session_permissions.clone(),
     rx,
   );

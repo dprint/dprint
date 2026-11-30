@@ -93,7 +93,7 @@ By default, dprint stores information in the current system user's cache directo
 By default, dprint downloads and sets up any plugin in the configuration file that isn't in the cache yet and downloads any remote configuration file it extends. Set the `DPRINT_AUTO_INSTALL` environment variable to change this:
 
 - `1` or `true` - Automatically install everything (default).
-- A comma-separated list of what to automatically install (ex. `config,wasm`):
+- A comma-separated list without spaces of what to automatically install (ex. `config,wasm`):
   - `wasm` - Wasm plugins, but not process plugins.
   - `config` - Remote configuration files in `extends` (a url or an `npm:` specifier with a version).
 - `0`, `false`, or any other value - Don't automatically install anything.

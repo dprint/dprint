@@ -77,7 +77,7 @@ async fn run() -> Result<(), (AppError, LogLevel)> {
     plugin_cache,
     plugins::PluginResolverOptions {
       reload_plugins: args.reload.plugins,
-      auto_install: args.auto_install(&environment).plugins,
+      auto_install: args.auto_install_plugins(&environment),
     },
   ));
 

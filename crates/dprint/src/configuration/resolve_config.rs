@@ -181,6 +181,7 @@ pub async fn resolve_config_from_args(args: &CliArgs, environment: &impl Environ
     }
   }
 
+  let extends_remote_cache_mode = args.extends_remote_cache_mode(environment)?;
   let config_path_and_bytes = resolve_main_config_path_and_bytes(args, environment).await?;
   let mut resolved_config = match config_path_and_bytes {
     Some(resolved_config_path) => {
@@ -201,7 +202,7 @@ pub async fn resolve_config_from_args(args: &CliArgs, environment: &impl Environ
           return Err(ResolveConfigError::Other(anyhow::anyhow!("Confirmation cancelled.")));
         }
       }
-      resolve_config_from_path_with_ancestors(&resolved_config_path, args.extends_remote_cache_mode(environment), environment).await?
+      resolve_config_from_path_with_ancestors(&resolved_config_path, extends_remote_cache_mode, environment).await?
     }
     None => {
       if !args.plugins.is_empty() {
