@@ -12,7 +12,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use sys_traits::FsDirEntry;
-use sys_traits::FsMetadataValue;
 use sys_traits::FsReadDir;
 
 use crate::arg_parser::ConfigDiscovery;
@@ -662,9 +661,6 @@ fn resolve_read_dir_thread_count(environment: &impl Environment) -> usize {
 
 struct DirEntries {
   entries: Vec<DirOrConfigEntry>,
-  /// The large files in the directory along with their sizes, including ones
-  /// that aren't in the entries because they didn't match.
-  large_files: Vec<(PathBuf, u64)>,
 }
 
 /// An entry that made it past the pattern and gitignore matching done on the
@@ -673,6 +669,8 @@ enum DirOrConfigEntry {
   Dir(PathBuf),
   File {
     path: PathBuf,
+    /// The size in bytes when reading the directory provided it.
+    size: Option<u64>,
     /// The first line of an extensionless file when it matches a configured
     /// shebang, which the matching thread hands to plugin resolution.
     shebang_line: Option<Vec<u8>>,
@@ -779,12 +777,7 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
   /// (it was empty, nothing in it matched, or it couldn't be read for a
   /// non-fatal reason).
   fn read_dir_entries(&self, current_dir: PathBuf) -> Result<Option<(usize, DirEntries)>> {
-    let ReadEntries {
-      entries,
-      entries_read,
-      hint,
-      large_files,
-    } = match self.read_entries(&current_dir) {
+    let ReadEntries { entries, entries_read, hint } = match self.read_entries(&current_dir) {
       Ok(entries) => entries,
       Err(err) => {
         if is_system_volume_error(&current_dir, &err) {
@@ -820,7 +813,6 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
         entries_read,
         DirEntries {
           entries: vec![DirOrConfigEntry::Config(config_file)],
-          large_files: Vec::new(),
         },
       )));
     }
@@ -838,13 +830,7 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
       // below this directory is ever traversed and its gitignore is never needed
       return Ok(None);
     }
-    Ok(Some((
-      entries_read,
-      DirEntries {
-        entries: matched_entries,
-        large_files,
-      },
-    )))
+    Ok(Some((entries_read, DirEntries { entries: matched_entries })))
   }
 
   /// Reads the entries of the directory that could be used.
@@ -867,16 +853,7 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
       if file_type.is_dir() {
         result.entries.push(DirEntry::Directory(entry.path().into_owned()));
       } else if self.glob_matcher.may_match_file_name(&name) || is_config_file_name(&name) {
-        let path = entry.path().into_owned();
-        // the directory's listing has the size on Windows, but it would need a
-        // stat elsewhere, so that's done while formatting instead
-        if cfg!(windows)
-          && let Ok(metadata) = entry.metadata()
-          && metadata.len() >= LARGE_FILE_SIZE
-        {
-          result.large_files.push((path.clone(), metadata.len()));
-        }
-        result.entries.push(DirEntry::File { path });
+        result.entries.push(DirEntry::from_file_entry(&entry));
       }
     }
     Ok(result)
@@ -897,7 +874,7 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
         DirEntry::Directory(path) => {
           has_dot_config_dir |= is_dot_config_dir_name(&self.environment, path);
         }
-        DirEntry::File { path } => {
+        DirEntry::File { path, .. } => {
           if path.file_name().is_some_and(is_config_file_name) && is_not_current(path) {
             return Some(path.clone());
           }
@@ -935,7 +912,7 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
         }
         Some(DirOrConfigEntry::Dir(path))
       }
-      DirEntry::File { path } => {
+      DirEntry::File { path, size } => {
         // read the shebang here too since these threads run in parallel and
         // reading the file is I/O bound
         let shebang_line = self.maybe_read_shebang_line(&path);
@@ -947,7 +924,7 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
         if check_gitignore && gitignore.is_ignored(&path, /* is dir */ false) {
           return None;
         }
-        Some(DirOrConfigEntry::File { path, shebang_line })
+        Some(DirOrConfigEntry::File { path, size, shebang_line })
       }
     }
   }
@@ -1021,11 +998,16 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
 ///
 /// Files are formatted in order, so otherwise formatting could end with every
 /// thread waiting on a single one that's formatting a large file.
-fn move_large_files_first(file_paths: &mut [PathBuf], large_files: &HashMap<PathBuf, u64>) {
+fn move_large_files_first(file_paths: &mut Vec<PathBuf>, mut large_files: Vec<(u64, usize)>) {
   if large_files.is_empty() {
     return;
   }
-  file_paths.sort_by_cached_key(|path| std::cmp::Reverse(large_files.get(path).copied().unwrap_or(0)));
+  // a path that's been taken is left empty
+  let mut result = Vec::with_capacity(file_paths.len());
+  large_files.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
+  result.extend(large_files.into_iter().map(|(_, index)| std::mem::take(&mut file_paths[index])));
+  result.extend(file_paths.drain(..).filter(|path| !path.as_os_str().is_empty()));
+  *file_paths = result;
 }
 
 /// What was read from a directory.
@@ -1036,7 +1018,6 @@ struct ReadEntries {
   entries_read: usize,
   /// Derived from everything that was read.
   hint: DirEntriesHint,
-  large_files: Vec<(PathBuf, u64)>,
 }
 
 fn is_config_file_name(name: &OsStr) -> bool {
@@ -1097,7 +1078,8 @@ impl GlobMatchingProcessor {
 
   pub fn run(&mut self) -> Result<GlobOutput> {
     let mut output = GlobOutput::default();
-    let mut large_files = HashMap::new();
+    // the sizes and indexes of the large files
+    let mut large_files = Vec::new();
     self.reader_threads.ensure_started(1); // for the start directory
 
     loop {
@@ -1105,19 +1087,23 @@ impl GlobMatchingProcessor {
 
       match self.get_next_entries() {
         Ok(None) => {
-          move_large_files_first(&mut output.file_paths, &large_files);
+          move_large_files_first(&mut output.file_paths, large_files);
           return Ok(output);
         }
         Err(err) => return Err(err), // error
         Ok(Some(entries)) => {
           for dir in entries.into_iter().flatten() {
-            large_files.extend(dir.large_files);
             for entry in dir.entries {
               match entry {
                 DirOrConfigEntry::Dir(path) => {
                   pending_dirs.push(path);
                 }
-                DirOrConfigEntry::File { path, shebang_line } => {
+                DirOrConfigEntry::File { path, size, shebang_line } => {
+                  if let Some(size) = size
+                    && size >= LARGE_FILE_SIZE
+                  {
+                    large_files.push((size, output.file_paths.len()));
+                  }
                   if let Some(shebang_line) = shebang_line {
                     output.shebang_lines.insert(path.clone(), shebang_line);
                   }

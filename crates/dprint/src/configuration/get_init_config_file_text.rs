@@ -1359,7 +1359,7 @@ fn scan_project_files(environment: &impl Environment) -> ProjectFiles {
             pending_dirs.push_back(path);
           }
         }
-        DirEntry::File { path } => {
+        DirEntry::File { path, .. } => {
           if is_ignored(&path, false) {
             continue;
           }
