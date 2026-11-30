@@ -1,15 +1,16 @@
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
 
 use sys_traits::FsDirEntry;
+use sys_traits::FsMetadata;
+use sys_traits::FsMetadataValue;
 use sys_traits::FsReadDir;
 
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
-use crate::environment::PathKind;
+use crate::utils::fs::listed_file_size;
 
 /// The amount of paths that need to be in a directory for it to be listed.
 const MIN_PATHS_TO_LIST_DIR: usize = 8;
@@ -38,7 +39,17 @@ pub struct LiteralPathResolver<'a, TEnvironment: Environment> {
 
 struct ListedDir {
   path: CanonicalizedPathBuf,
-  file_names: HashSet<OsString>,
+  /// The files by name along with their sizes when listing provided them.
+  files: HashMap<OsString, Option<u64>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResolvedLiteralPath {
+  /// The canonicalized path.
+  pub path: PathBuf,
+  pub is_file: bool,
+  /// The size in bytes when finding out what's at the path provided it.
+  pub size: Option<u64>,
 }
 
 impl<'a, TEnvironment: Environment> LiteralPathResolver<'a, TEnvironment> {
@@ -54,16 +65,15 @@ impl<'a, TEnvironment: Environment> LiteralPathResolver<'a, TEnvironment> {
     }
   }
 
-  /// Gets the canonicalized path and whether it's a file, or `None` when
-  /// nothing exists at the path.
-  pub fn resolve(&mut self, path: &'a Path) -> Option<(PathBuf, bool)> {
+  /// Gets what's at the path, or `None` when nothing exists there.
+  pub fn resolve(&mut self, path: &'a Path) -> Option<ResolvedLiteralPath> {
     match self.resolve_from_listed_dir(path) {
-      Some(path) => Some((path, true)),
+      Some(resolved) => Some(resolved),
       None => resolve_path(self.environment, path),
     }
   }
 
-  fn resolve_from_listed_dir(&mut self, path: &'a Path) -> Option<PathBuf> {
+  fn resolve_from_listed_dir(&mut self, path: &'a Path) -> Option<ResolvedLiteralPath> {
     let file_name = path.file_name()?;
     let dir = path.parent()?;
     let path_count = *self.path_counts.get(dir)?;
@@ -73,55 +83,56 @@ impl<'a, TEnvironment: Environment> LiteralPathResolver<'a, TEnvironment> {
     let environment = self.environment;
     let listed_dir = self.listed_dirs.entry(dir).or_insert_with(|| {
       Some(ListedDir {
-        file_names: read_file_names(environment, dir, path_count.saturating_mul(MAX_ENTRIES_PER_PATH))?,
+        files: read_files(environment, dir, path_count.saturating_mul(MAX_ENTRIES_PER_PATH))?,
         path: environment.canonicalize(dir).ok()?,
       })
     });
     let listed_dir = listed_dir.as_ref()?;
-    if !listed_dir.file_names.contains(file_name) {
+    let size = *listed_dir.files.get(file_name)?;
+    let path = listed_dir.path.join(file_name);
+    if path.as_os_str().len() > MAX_LISTED_PATH_LEN {
       return None;
     }
-    let path = listed_dir.path.join(file_name);
-    (path.as_os_str().len() <= MAX_LISTED_PATH_LEN).then_some(path)
+    Some(ResolvedLiteralPath { path, is_file: true, size })
   }
 }
 
-/// Gets the names of the regular files in the directory, or `None` when the
-/// directory can't be read or has more entries than the maximum.
-fn read_file_names(environment: &impl Environment, dir: &Path, max_entries: usize) -> Option<HashSet<OsString>> {
-  let mut file_names = HashSet::new();
+/// Gets the regular files in the directory, or `None` when the directory can't
+/// be read or has more entries than the maximum.
+fn read_files(environment: &impl Environment, dir: &Path, max_entries: usize) -> Option<HashMap<OsString, Option<u64>>> {
+  let mut files = HashMap::new();
   for (i, entry) in environment.fs_read_dir(dir).ok()?.enumerate() {
     if i >= max_entries {
       return None;
     }
     let entry = entry.ok()?;
     if entry.file_type().ok()?.is_file() {
-      file_names.insert(entry.file_name().into_owned());
+      files.insert(entry.file_name().into_owned(), listed_file_size(&entry));
     }
   }
-  Some(file_names)
+  Some(files)
 }
 
-fn resolve_path(environment: &impl Environment, path: &Path) -> Option<(PathBuf, bool)> {
-  let kind = environment.path_kind(path)?;
+fn resolve_path(environment: &impl Environment, path: &Path) -> Option<ResolvedLiteralPath> {
+  let mut metadata = environment.fs_symlink_metadata(path).ok()?;
   // resolve symlinks and casing differences so the path gets classified
   // and matched based on where it actually is on the file system
   let path = match environment.canonicalize(path) {
     Ok(canonical) => canonical.into_path_buf(),
     Err(_) => path.to_path_buf(),
   };
-  let is_file = match kind {
-    PathKind::File => true,
-    PathKind::Dir => false,
+  if metadata.file_type().is_symlink() {
     // stat the canonicalized path to see what the symlink points at
-    PathKind::Symlink => match environment.path_kind(&path) {
-      Some(PathKind::File) => true,
-      Some(PathKind::Dir) => false,
-      // a broken symlink stays a glob like a nonexistent path
-      _ => return None,
-    },
-  };
-  Some((path, is_file))
+    metadata = environment.fs_symlink_metadata(&path).ok()?;
+    if metadata.file_type().is_symlink() {
+      return None; // a broken symlink stays a glob like a nonexistent path
+    }
+  }
+  Some(ResolvedLiteralPath {
+    path,
+    is_file: !metadata.file_type().is_dir(),
+    size: Some(metadata.len()),
+  })
 }
 
 #[cfg(test)]
@@ -166,7 +177,17 @@ mod test {
       let paths = names.iter().map(|name| dir.join(name)).collect::<Vec<_>>();
       let mut resolver = LiteralPathResolver::new(&environment, paths.iter().map(|path| path.as_path()));
       for path in &paths {
-        assert_eq!(resolver.resolve(path), resolve_path(&environment, path), "{}", path.display());
+        let mut expected = resolve_path(&environment, path);
+        let mut actual = resolver.resolve(path);
+        // the size isn't always provided when listing a directory
+        if let (Some(actual), Some(expected)) = (&mut actual, &mut expected) {
+          if cfg!(windows) && actual.is_file {
+            assert_eq!(actual.size, expected.size, "{}", path.display());
+          }
+          actual.size = None;
+          expected.size = None;
+        }
+        assert_eq!(actual, expected, "{}", path.display());
       }
     }
   }
@@ -186,7 +207,8 @@ mod test {
       let mut resolver = LiteralPathResolver::new(&environment, paths.iter().map(|path| path.as_path()));
       let start_count = environment.path_kind_count();
       for path in &paths {
-        assert_eq!(resolver.resolve(path), Some((path.clone(), true)));
+        let resolved = resolver.resolve(path).unwrap();
+        assert_eq!((&resolved.path, resolved.is_file), (path, true));
       }
       environment.path_kind_count() - start_count
     };

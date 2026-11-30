@@ -99,7 +99,7 @@ impl DirEntriesHint {
   pub fn from_dir_entries(entries: &[DirEntry]) -> Self {
     let mut hint = DirEntriesHint::default();
     for entry in entries {
-      let (DirEntry::Directory(path) | DirEntry::File { path }) = entry;
+      let (DirEntry::Directory(path) | DirEntry::File { path, .. }) = entry;
       if let Some(name) = path.file_name() {
         hint.add_entry_name(name);
       }

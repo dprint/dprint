@@ -743,7 +743,8 @@ impl BaseFsMetadata for TestEnvironment {
   }
 
   fn base_fs_symlink_metadata(&self, path: &Path) -> io::Result<Self::Metadata> {
-    (*self.sys).base_fs_symlink_metadata(path)
+    *self.path_kind_count.lock() += 1;
+    (*self.sys).base_fs_symlink_metadata(&self.clean_path(path))
   }
 }
 

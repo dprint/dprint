@@ -670,7 +670,7 @@ fn remove_session_files(environment: &impl Environment, is_removed: impl Fn(&Pat
   };
   let mut removed_lock_paths = Vec::new();
   for entry in entries {
-    let DirEntry::File { path } = entry else {
+    let DirEntry::File { path, .. } = entry else {
       continue;
     };
     // IMPORTANT: Only delete the files of sessions, which may be in a directory with others.
