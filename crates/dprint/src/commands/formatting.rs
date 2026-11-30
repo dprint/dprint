@@ -278,7 +278,7 @@ pub async fn check<TEnvironment: Environment>(
             // correctly formatted file because it hasn't undergone a stable
             // formatting check
             if let Some(incremental_file) = &incremental_file {
-              incremental_file.update_file(formatted_bytes);
+              incremental_file.update_unchanged_file(file_path, formatted_bytes);
             }
           }
           Ok(())
@@ -463,7 +463,11 @@ pub async fn format<TEnvironment: Environment>(
         let incremental_file = incremental_file.clone();
         move |file_path, file_bytes, formatted_bytes, _, environment| {
           if let Some(incremental_file) = &incremental_file {
-            incremental_file.update_file(formatted_bytes);
+            if formatted_bytes == file_bytes {
+              incremental_file.update_unchanged_file(file_path, formatted_bytes);
+            } else {
+              incremental_file.update_file(formatted_bytes);
+            }
           }
 
           if formatted_bytes != file_bytes {
@@ -624,6 +628,7 @@ mod test {
   use crate::environment::Environment;
   use crate::environment::TestEnvironment;
   use crate::environment::TestEnvironmentBuilder;
+  use crate::incremental::should_use_file_stats;
   use crate::test_helpers;
   use crate::test_helpers::PROCESS_PLUGIN_ZIP_CHECKSUM;
   use crate::test_helpers::TestAppError;
@@ -5508,10 +5513,14 @@ text2"
         entry => panic!("Expected a file: {:?}", entry),
       }
     };
-    // the plugins hash followed by the file hashes, each 8 bytes
+    // the plugins hash, the number of file stats when they're used (none because the
+    // files are too new), and then the file hashes, each 8 bytes
     let read_file_hashes = |bytes: &[u8]| -> Vec<u64> {
       assert_eq!(bytes.len() % 8, 0);
-      bytes[8..].chunks_exact(8).map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap())).collect()
+      bytes[if should_use_file_stats(&environment) { 16 } else { 8 }..]
+        .chunks_exact(8)
+        .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
+        .collect()
     };
     let skipped_msg = "Incremental file unchanged. Skipping write.";
 
@@ -5580,7 +5589,7 @@ text2"
       .initialize()
       .build();
     environment.mk_dir_all("/node_modules").unwrap();
-    let incremental_file_path = &get_node_modules_incremental_file_path("/", "");
+    let incremental_file_path = &get_node_modules_incremental_file_path(&environment, "/", "");
     let cache_incremental_dir = environment.get_cache_dir().join_panic_relative("incremental");
 
     run_test_cli(vec!["fmt"], &environment).unwrap();
@@ -5599,6 +5608,35 @@ text2"
     run_test_cli(vec!["fmt"], &environment).unwrap();
     assert!(!environment.path_exists(incremental_file_path));
     assert_eq!(collect_dir_entries(&environment, cache_incremental_dir.as_ref()).unwrap().len(), 1);
+  }
+
+  #[test]
+  fn should_not_use_file_stats_on_ci() {
+    let environment = TestEnvironmentBuilder::with_remote_wasm_plugin()
+      .with_default_config(|c| {
+        c.add_remote_wasm_plugin();
+      })
+      .write_file("/file1.txt", "text1_formatted")
+      .initialize()
+      .build();
+    environment.set_ci(true);
+    let incremental_file_name = || {
+      let dir = environment.get_cache_dir().join_panic_relative("incremental");
+      let file_paths = get_dir_file_paths(&environment, &dir.to_string_lossy());
+      assert_eq!(file_paths.len(), 1);
+      file_paths[0].clone()
+    };
+
+    run_test_cli(vec!["check"], &environment).unwrap();
+    let file_name = incremental_file_name();
+    assert!(file_name.ends_with("-v1"), "{}", file_name);
+
+    // the next run uses the same file
+    environment.clear_logs();
+    run_test_cli(vec!["check", "--log-level=debug"], &environment).unwrap();
+    let messages = environment.take_stderr_messages();
+    assert!(messages.iter().any(|msg| msg.contains("No change: /file1.txt")), "{:?}", messages);
+    assert_eq!(incremental_file_name(), file_name);
   }
 
   #[test]
@@ -5629,13 +5667,13 @@ text2"
     assert_eq!(
       get_dir_file_paths(&environment, "/node_modules/.cache/dprint"),
       sorted(vec![
-        get_node_modules_incremental_file_path("/", ""),
-        get_node_modules_incremental_file_path("/", "packages/b"),
+        get_node_modules_incremental_file_path(&environment, "/", ""),
+        get_node_modules_incremental_file_path(&environment, "/", "packages/b"),
       ])
     );
     assert_eq!(
       get_dir_file_paths(&environment, "/packages/a/node_modules/.cache/dprint"),
-      vec![get_node_modules_incremental_file_path("/packages/a", "")]
+      vec![get_node_modules_incremental_file_path(&environment, "/packages/a", "")]
     );
     assert!(!environment.path_exists(environment.get_cache_dir().join_panic_relative("incremental")));
 
@@ -5676,7 +5714,7 @@ text2"
     run_test_cli(vec!["fmt"], &environment).unwrap();
     assert_eq!(
       get_dir_file_paths(&environment, "/project/node_modules/.cache/dprint"),
-      vec![get_node_modules_incremental_file_path("/project", "sub")]
+      vec![get_node_modules_incremental_file_path(&environment, "/project", "sub")]
     );
     environment.clear_logs();
   }
@@ -5691,7 +5729,7 @@ text2"
       .initialize()
       .build();
     environment.mk_dir_all("/node_modules").unwrap();
-    let incremental_file_path = &get_node_modules_incremental_file_path("/", "");
+    let incremental_file_path = &get_node_modules_incremental_file_path(&environment, "/", "");
     run_test_cli(vec!["fmt"], &environment).unwrap();
     environment.write_file(incremental_file_path, "corrupt").unwrap();
 
@@ -8262,11 +8300,12 @@ text_formatted"
     let _ = environment.take_stderr_messages(); // drain process-plugin extract progress
   }
 
-  fn get_node_modules_incremental_file_path(node_modules_parent_dir: &str, relative_path: &str) -> String {
+  fn get_node_modules_incremental_file_path(environment: &TestEnvironment, node_modules_parent_dir: &str, relative_path: &str) -> String {
     format!(
-      "{}/node_modules/.cache/dprint/incremental-{}-v1",
+      "{}/node_modules/.cache/dprint/incremental-{}-v1{}",
       node_modules_parent_dir.trim_end_matches('/'),
-      crate::utils::get_bytes_hash(relative_path.as_bytes())
+      crate::utils::get_bytes_hash(relative_path.as_bytes()),
+      if should_use_file_stats(environment) { "-stats" } else { "" }
     )
   }
 

@@ -319,14 +319,9 @@ where
       let environment = context.environment.clone();
       let file_path = file_path.clone();
       move || {
-        let file_text = environment.read_file_bytes(file_path.as_ref())?;
-
-        if let Some(incremental_file) = &incremental_file
-          && incremental_file.is_file_known_formatted(&file_text)
-        {
-          log_debug!(environment, "No change: {}", file_path.display());
+        let Some(file_text) = read_file_to_format(&environment, incremental_file.as_deref(), &file_path)? else {
           return Ok::<_, std::io::Error>(None);
-        }
+        };
         Ok(Some((file_text, environment)))
       }
     })
@@ -907,16 +902,13 @@ where
   fn format_file(&self, format: &mut FormatThreadFormatter, file: &BatchFile) -> Result<()> {
     let file_path = file.path.as_path();
     let start_instant = Instant::now();
-    let file_text = self.environment.read_file_bytes(file_path)?;
+    let file_text = read_file_to_format(&self.environment, self.incremental_file.as_deref(), file_path)?;
     if self.queue.max_read_bound_batches.is_some() {
       self.queue.read_nanos.fetch_add(start_instant.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
-    if let Some(incremental_file) = &self.incremental_file
-      && incremental_file.is_file_known_formatted(&file_text)
-    {
-      log_debug!(self.environment, "No change: {}", file_path.display());
+    let Some(file_text) = file_text else {
       return Ok(());
-    }
+    };
 
     let start_instant = Instant::now();
     let mut format_pass = |text: Arc<Vec<u8>>| -> Result<Arc<Vec<u8>>> {
@@ -948,6 +940,22 @@ where
     };
     (self.f)(file_path, &file_text, &formatted_text, start_instant, self.environment.clone()).map_err(run_for_file_path_error_to_anyhow)
   }
+}
+
+/// Reads the file or returns `None` when it's known to be formatted.
+fn read_file_to_format<TEnvironment: Environment>(
+  environment: &TEnvironment,
+  incremental_file: Option<&IncrementalFile<TEnvironment>>,
+  file_path: &Path,
+) -> std::io::Result<Option<Vec<u8>>> {
+  let Some(incremental_file) = incremental_file else {
+    return environment.read_file_bytes(file_path).map(Some);
+  };
+  let file_text = incremental_file.read_file(file_path)?;
+  if file_text.is_none() {
+    log_debug!(environment, "No change: {}", file_path.display());
+  }
+  Ok(file_text)
 }
 
 fn handle_file_error<TEnvironment: Environment>(
