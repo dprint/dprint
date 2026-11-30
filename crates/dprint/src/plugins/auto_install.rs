@@ -40,7 +40,8 @@ impl AutoInstall {
   /// A Wasm plugin that's a file is always allowed because it only needs to be
   /// compiled. That's not the case for a process plugin, because setting one up
   /// runs it and may download its executable, unless it's resolved from
-  /// node_modules, where the user installed it and nothing is downloaded.
+  /// node_modules, where the user installed it. What it runs might not be in
+  /// node_modules, so `allows_download` is checked before downloading that.
   pub fn allows(&self, plugin_reference: &PluginSourceReference) -> bool {
     if plugin_reference.is_from_node_modules() {
       return true;
@@ -453,6 +454,58 @@ mod test {
         assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
         environment.clear_logs();
       }
+    }
+  }
+
+  #[test]
+  fn should_only_download_executable_missing_from_node_modules_explicitly() {
+    let binary: &[u8] = &crate::test_helpers::PROCESS_PLUGIN_BINARY_BYTES;
+    let binary_name = crate::test_helpers::process_plugin_binary_filename();
+    let tarball = create_test_npm_tarball(&[(&format!("package/{}", binary_name), binary)]);
+    let checksum = crate::utils::get_sha256_checksum(&tarball);
+    let packument_url = "https://registry.npmjs.org/foo-bin";
+    let tarball_url = "https://registry.npmjs.org/foo-bin/-/foo-bin-1.0.0.tgz";
+    let packument = serde_json::json!({ "versions": { "1.0.0": { "dist": { "tarball": tarball_url } } } });
+    let get_plugin_text = |version: &str| {
+      crate::test_helpers::TestProcessPluginFileBuilder::default()
+        .zip_checksum(&checksum)
+        .build()
+        .text()
+        .replace(PROCESS_ZIP_URL, &format!("npm:foo-bin@{}/{}", version, binary_name))
+    };
+    for value in [Some("0"), Some("wasm"), None] {
+      let environment = TestEnvironmentBuilder::new()
+        .write_file("/node_modules/foo/plugin.json", get_plugin_text("1.0.0"))
+        .add_remote_file(packument_url, &packument.to_string())
+        .add_remote_file_bytes(tarball_url, tarball.clone())
+        .write_file("/file.txt_ps", "text")
+        .with_default_config(|config| {
+          config.add_plugin("npm:foo/plugin.json");
+        })
+        .build();
+      environment.set_env_var(ENV_VAR, value);
+      if value.is_some() {
+        let err = run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).err().unwrap();
+        err.assert_exit_code(12);
+        assert!(err.to_string().contains("Could not find foo-bin in node_modules"), "{}", err.to_string());
+        assert!(err.to_string().ends_with("Run `dprint install` to install it."), "{}", err.to_string());
+        assert_eq!(environment.remote_file_request_count(packument_url), 0);
+        run_test_cli(vec!["install"], &environment).unwrap();
+        environment.clear_logs();
+      }
+      run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).unwrap();
+      assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
+
+      // what was installed is kept when it fails
+      if value.is_some() {
+        environment.write_file("/node_modules/foo/plugin.json", &get_plugin_text("2.0.0")).unwrap();
+        let err = run_test_cli(vec!["check", "/file.txt_ps"], &environment).err().unwrap();
+        err.assert_exit_code(12);
+        environment.write_file("/node_modules/foo/plugin.json", &get_plugin_text("1.0.0")).unwrap();
+        run_test_cli(vec!["check", "/file.txt_ps"], &environment).unwrap();
+      }
+      assert_eq!(environment.remote_file_request_count(tarball_url), 1, "{:?}", value);
+      environment.clear_logs();
     }
   }
 

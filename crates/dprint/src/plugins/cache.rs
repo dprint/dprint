@@ -184,8 +184,11 @@ where
     };
     let hash = entry_hash(&cache_key, &self.environment);
     // also remove the per-platform npm package a process plugin's executable is
-    // run from, so that setting the plugin up again gets a fresh copy of it
-    if let Some(package_dir) = read_meta(&hash, &self.environment).and_then(|meta| self.npm_executable_package_dir(&meta)) {
+    // run from, so that setting the plugin up again gets a fresh copy of it,
+    // which it can't when it may not be downloaded
+    if self.auto_install.allows_download(PluginKind::Process)
+      && let Some(package_dir) = read_meta(&hash, &self.environment).and_then(|meta| self.npm_executable_package_dir(&meta))
+    {
       npm_resolution::remove_npm_package_dir(&package_dir, &self.environment);
     }
     remove_entry(&hash, &self.environment);

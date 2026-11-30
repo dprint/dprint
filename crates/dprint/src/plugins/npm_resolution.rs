@@ -20,6 +20,7 @@ use crate::environment::DownloadOptions;
 use crate::environment::DownloadProxy;
 use crate::environment::Environment;
 use crate::plugins::AutoInstall;
+use crate::plugins::not_installed_error;
 use crate::utils::DependencyAgeCutoff;
 use crate::utils::MinimumDependencyAge;
 use crate::utils::MinimumDependencyAgeArg;
@@ -627,8 +628,9 @@ pub async fn resolve_npm_from_registry(options: ResolveNpmRegistryOptions<'_>, e
 
 /// Resolves an npm plugin from node_modules (unversioned specifier). For
 /// process plugins, the per-platform package referenced by plugin.json is
-/// resolved from node_modules too. Nothing is downloaded or verified because how
-/// the package manager set up node_modules is trusted.
+/// resolved from node_modules too and only otherwise from the npm registry. What's
+/// in node_modules isn't verified because how the package manager set it up is
+/// trusted.
 pub async fn resolve_npm_from_node_modules(
   specifier: &NpmSpecifier,
   config_dir: &Path,
@@ -665,7 +667,7 @@ pub async fn resolve_npm_from_node_modules(
     let plugin_dir = canonical
       .parent()
       .context("Internal error: expected the plugin file to have a parent directory")?;
-    resolve_process_plugin_executable_from_node_modules(&plugin_bytes, plugin_dir.as_ref(), environment)?
+    resolve_process_plugin_executable_from_node_modules(&plugin_bytes, plugin_dir.as_ref(), config_dir, auto_install, environment).await?
   } else {
     None
   };
@@ -837,9 +839,19 @@ async fn resolve_process_plugin_executable_from_registry(
   config_dir: Option<&Path>,
   environment: &impl Environment,
 ) -> Result<Option<PreResolvedProcessPluginExecutable>> {
-  let Some(reference) = NpmExecutableReference::parse(plugin_json_bytes, environment)? else {
-    return Ok(None);
-  };
+  match NpmExecutableReference::parse(plugin_json_bytes, environment)? {
+    Some(reference) => Ok(Some(get_npm_cache_executable(reference, config_dir, environment).await?)),
+    None => Ok(None),
+  }
+}
+
+/// Gets the executable of a process plugin from the npm cache, downloading its
+/// package from the registry when it's not there.
+async fn get_npm_cache_executable(
+  reference: NpmExecutableReference,
+  config_dir: Option<&Path>,
+  environment: &impl Environment,
+) -> Result<PreResolvedProcessPluginExecutable> {
   let name = &reference.specifier.name;
   let version = reference.specifier.version.as_deref().ok_or_else(|| {
     anyhow::anyhow!(
@@ -881,14 +893,14 @@ async fn resolve_process_plugin_executable_from_registry(
     );
   }
 
-  Ok(Some(PreResolvedProcessPluginExecutable {
+  Ok(PreResolvedProcessPluginExecutable {
     name: reference.plugin_name,
     version: reference.plugin_version,
     executable_path,
     location: NpmExecutableLocation::NpmCache {
       tarball_checksum: reference.checksum,
     },
-  }))
+  })
 }
 
 /// Finds the executable of a process plugin in node_modules when its manifest
@@ -896,10 +908,16 @@ async fn resolve_process_plugin_executable_from_registry(
 /// node does from the directory of the plugin.json. How node_modules is set up
 /// is trusted, so the version and checksum in the plugin.json aren't used.
 ///
+/// The package might not be there (ex. the package manager was told to omit
+/// optional dependencies or it's for another architecture that can be emulated),
+/// in which case it's from the npm registry and verified with the checksum.
+///
 /// Returns `None` for an in-package reference (see [`NpmExecutableReference::parse`]).
-fn resolve_process_plugin_executable_from_node_modules(
+async fn resolve_process_plugin_executable_from_node_modules(
   plugin_json_bytes: &[u8],
   plugin_dir: &Path,
+  config_dir: &Path,
+  auto_install: AutoInstall,
   environment: &impl Environment,
 ) -> Result<Option<PreResolvedProcessPluginExecutable>> {
   let Some(reference) = NpmExecutableReference::parse(plugin_json_bytes, environment)? else {
@@ -907,14 +925,17 @@ fn resolve_process_plugin_executable_from_node_modules(
   };
   let name = &reference.specifier.name;
   let Some(package_dir) = find_package_in_node_modules(name, plugin_dir, environment)? else {
-    bail!(
+    let message = format!(
       concat!(
         "Could not find {} in node_modules, which has the executable of process plugin '{}' for this platform. ",
-        "Make sure the optional dependencies of the plugin's package are installed."
+        "Make sure the optional dependencies of the plugin's package are installed. Failed getting it from the npm registry"
       ),
-      name,
-      reference.plugin_name,
+      name, reference.plugin_name,
     );
+    if !auto_install.allows_download(PluginKind::Process) && !reference.is_in_npm_cache(config_dir, environment)? {
+      return Err(not_installed_error().context(message));
+    }
+    return Ok(Some(get_npm_cache_executable(reference, Some(config_dir), environment).await.context(message)?));
   };
   let executable_path = package_dir.join(&reference.specifier.path);
   // IMPORTANT: Check this before looking it up because a file in the package may
@@ -979,6 +1000,14 @@ impl NpmExecutableReference {
       plugin_name: plugin_file.name,
       plugin_version: plugin_file.version,
     }))
+  }
+
+  fn is_in_npm_cache(&self, config_dir: &Path, environment: &impl Environment) -> Result<bool> {
+    let Some(version) = &self.specifier.version else {
+      return Ok(false);
+    };
+    let registry = resolve_registry_for_package(&self.specifier.name, Some(config_dir), environment)?;
+    Ok(is_npm_package_extracted(&self.specifier.name, version, &registry, environment))
   }
 }
 
@@ -3724,31 +3753,70 @@ mod tests {
     }
   }
 
-  #[test]
-  fn process_plugin_executable_from_node_modules_errors() {
+  #[tokio::test]
+  async fn process_plugin_executable_from_node_modules_falls_back_to_registry() {
+    const PACKUMENT_URL: &str = "https://registry.npmjs.org/foo-linux";
     let environment = linux_environment("x86_64");
-    // not downloaded even though it could be
-    let checksum = stage_per_platform_npm_package(&environment, "foo-linux", "1.0.0", &[("package/foo", b"contents")]);
-    let manifest = process_plugin_manifest("npm:foo-linux@1.0.0/foo", &checksum);
     environment.mk_dir_all("/node_modules/foo").unwrap();
-    let get_err = |manifest: &[u8]| {
-      resolve_process_plugin_executable_from_node_modules(manifest, Path::new("/node_modules/foo"), &environment)
-        .err()
-        .unwrap()
-        .to_string()
-    };
-    assert_eq!(
-      get_err(&manifest),
-      concat!(
-        "Could not find foo-linux in node_modules, which has the executable of process plugin 'foo' for this platform. ",
-        "Make sure the optional dependencies of the plugin's package are installed."
+    let checksum = stage_per_platform_npm_package(&environment, "foo-linux", "1.0.0", &[("package/foo", b"contents")]);
+    let resolve = async |reference: &str, checksum: &str, auto_install: AutoInstall| {
+      resolve_process_plugin_executable_from_node_modules(
+        &process_plugin_manifest(reference, checksum),
+        Path::new("/node_modules/foo"),
+        Path::new("/"),
+        auto_install,
+        &environment,
       )
+      .await
+      .map(|executable| executable.unwrap())
+    };
+    let message = concat!(
+      "Could not find foo-linux in node_modules, which has the executable of process plugin 'foo' for this platform. ",
+      "Make sure the optional dependencies of the plugin's package are installed. Failed getting it from the npm registry: "
     );
-    assert_eq!(environment.remote_file_request_count("https://registry.npmjs.org/foo-linux"), 0);
+    const REFERENCE: &str = "npm:foo-linux@1.0.0/foo";
 
+    // only downloaded when that's allowed
+    for auto_install in [AutoInstall::Never, AutoInstall::Wasm] {
+      let err = resolve(REFERENCE, &checksum, auto_install).await.err().unwrap();
+      assert_eq!(format!("{:#}", err), format!("{}{}", message, not_installed_error()));
+    }
+    assert_eq!(environment.remote_file_request_count(PACKUMENT_URL), 0);
+
+    // it's verified because it's not from node_modules
+    let err = resolve(REFERENCE, "wrong", AutoInstall::Always).await.err().unwrap();
+    assert!(format!("{:#}", err).starts_with(message), "{:#}", err);
+    assert!(format!("{:#}", err).contains("Invalid checksum for npm package foo-linux@1.0.0"), "{:#}", err);
+    let err = resolve("npm:foo-linux/foo", &checksum, AutoInstall::Always).await.err().unwrap();
+    assert!(format!("{:#}", err).contains("must include a version"), "{:#}", err);
+    // the version isn't known, so it can't be in the cache
+    let err = resolve("npm:foo-linux/foo", &checksum, AutoInstall::Never).await.err().unwrap();
+    assert_eq!(format!("{:#}", err), format!("{}{}", message, not_installed_error()));
+
+    // then the cached one is used without downloading it
+    for auto_install in [AutoInstall::Always, AutoInstall::Wasm, AutoInstall::Never] {
+      let executable = resolve(REFERENCE, &checksum, auto_install).await.unwrap();
+      assert_eq!(
+        executable.executable_path,
+        environment.get_cache_dir().join("npm/registry.npmjs.org/foo-linux@1.0.0/foo")
+      );
+      assert!(matches!(executable.location, NpmExecutableLocation::NpmCache { tarball_checksum } if tarball_checksum == checksum));
+    }
+    // once for the wrong checksum, which isn't kept, and once after
+    assert_eq!(environment.remote_file_request_count(PACKUMENT_URL), 2);
+
+    // until it's in node_modules
     environment.mk_dir_all("/node_modules/foo-linux").unwrap();
+    environment.write_file("/node_modules/foo-linux/foo", "contents").unwrap();
+    let executable = resolve(REFERENCE, &checksum, AutoInstall::Always).await.unwrap();
+    assert_eq!(executable.executable_path, PathBuf::from("/node_modules/foo-linux/foo"));
+    assert!(matches!(executable.location, NpmExecutableLocation::NodeModules));
+
+    // which is trusted to have the executable
+    environment.remove_file("/node_modules/foo-linux/foo").unwrap();
+    let err = resolve(REFERENCE, &checksum, AutoInstall::Always).await.err().unwrap();
     assert_eq!(
-      get_err(&manifest),
+      err.to_string(),
       format!(
         "{} for foo did not contain the executable at the path given by the plugin.json reference (foo).",
         Path::new("/node_modules").join("foo-linux").display()
@@ -3762,13 +3830,13 @@ mod tests {
       "npm:../foo-linux@1.0.0/foo",
       "npm:foo-linux@1.0.0//node_modules/other",
     ] {
-      get_err(&process_plugin_manifest(reference, &checksum));
+      assert!(resolve(reference, &checksum, AutoInstall::Always).await.is_err(), "{}", reference);
     }
   }
 
   #[cfg(windows)]
-  #[test]
-  fn process_plugin_executable_on_another_machine_needs_to_be_allowed_in_the_editors() {
+  #[tokio::test]
+  async fn process_plugin_executable_on_another_machine_needs_to_be_allowed_in_the_editors() {
     let plugin_dir = Path::new("/repo/node_modules/foo");
     let manifest = process_plugin_manifest("npm:foo-linux@1.0.0/foo", "");
     // the package or only the executable
@@ -3781,7 +3849,8 @@ mod tests {
       environment.mk_dir_all(plugin_dir).unwrap();
       environment.mk_dir_all(Path::new(link).parent().unwrap()).unwrap();
       environment.symlink(original, link).unwrap();
-      let err = resolve_process_plugin_executable_from_node_modules(&manifest, plugin_dir, &environment)
+      let err = resolve_process_plugin_executable_from_node_modules(&manifest, plugin_dir, Path::new("/repo"), AutoInstall::Always, &environment)
+        .await
         .err()
         .unwrap();
       assert!(UntrustedDownloadError::find(&err).is_some(), "{:#}", err);
