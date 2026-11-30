@@ -209,6 +209,8 @@ Alternatively, specify the following in your dprint configuration file:
 }
 ```
 
+See [Incremental mode](/config#incremental-mode) for how to choose the way dprint finds the files that changed.
+
 ## Using a Custom Config File Path or URL
 
 Instead of the default dprint configuration paths you may specify a path to a configuration file via the `--config` or `-c` flag.

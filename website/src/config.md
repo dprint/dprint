@@ -560,6 +560,31 @@ Alternatively, specify `--incremental=false` on the CLI:
 dprint fmt --incremental=false
 ```
 
+### Incremental mode
+
+To choose how dprint finds the files that changed, specify one of these values instead of `true` or `false`:
+
+- `"content"` - Opens every file and compares its content.
+- `"metadata"` - Does not open the files whose metadata (ex. size, modified time, and change time) has not changed and compares the content of the rest. Windows always uses `"content"` because the metadata is not reliable there.
+
+By default, `"metadata"` is used on macOS except on a CI and `"content"` is used everywhere else. Specify `"content"` if your files are on a file system where the metadata isn't reliable (ex. some network drives).
+
+```json
+{
+  // etc...
+  "incremental": "content"
+  // etc...
+}
+```
+
+Or on the CLI:
+
+```sh
+dprint fmt --incremental=content
+```
+
+Specifying only `--incremental` (or `--incremental=true`) uses the value in the configuration file when it's `"content"` or `"metadata"`.
+
 ## Global Configuration
 
 There are certain non-language specific configuration that can be specified. These are specified on the main configuration object, but can be overridden on a per-plugin basis.

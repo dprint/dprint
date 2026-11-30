@@ -11,7 +11,16 @@
     },
     "incremental": {
       "description": "Whether to format files only when they change.",
-      "type": "boolean",
+      "anyOf": [{
+        "description": "Whether this is enabled. When `true`, the best way for the system to find the files that changed is used.",
+        "type": "boolean"
+      }, {
+        "description": "Opens every file and compares its content.",
+        "const": "content"
+      }, {
+        "description": "Does not open the files whose metadata (ex. size, modified time and change time) has not changed. Windows always compares the content because the metadata is not reliable there.",
+        "const": "metadata"
+      }],
       "default": true
     },
     "inherit": {

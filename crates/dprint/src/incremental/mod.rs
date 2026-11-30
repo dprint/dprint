@@ -1,10 +1,12 @@
 mod file_stats;
 mod incremental_file;
+mod mode;
 
 pub use file_stats::should_use_file_stats;
 use incremental_file::INCREMENTAL_FILE_VERSION;
 pub use incremental_file::IncrementalFile;
 use incremental_file::IncrementalFilePath;
+pub use mode::IncrementalMode;
 
 use crate::configuration::ResolvedConfig;
 use crate::environment::CanonicalizedPathBuf;
@@ -13,7 +15,7 @@ use crate::resolution::PluginsScope;
 use crate::utils::get_bytes_hash;
 
 pub struct GetIncrementalFileOptions {
-  pub incremental_cli_arg: Option<bool>,
+  pub incremental_cli_arg: Option<IncrementalMode>,
   /// Whether the cli arguments limit the run to some of the files the
   /// configuration would otherwise cover (ex. file paths were specified).
   pub is_partial_run: bool,
@@ -25,15 +27,13 @@ pub fn get_incremental_file<TEnvironment: Environment>(
   scope: &PluginsScope<TEnvironment>,
   environment: &TEnvironment,
 ) -> Option<IncrementalFile<TEnvironment>> {
-  let incremental_cli_arg = options.incremental_cli_arg;
-  if let Some(incremental_arg) = incremental_cli_arg.or(config.incremental)
-    && !incremental_arg
-  {
+  let mode = IncrementalMode::resolve(options.incremental_cli_arg, config.incremental);
+  if mode == IncrementalMode::Disabled {
     return None;
   }
 
   let base_path = config.base_path.clone();
-  let use_file_stats = should_use_file_stats(environment);
+  let use_file_stats = should_use_file_stats(mode, environment);
   let path = get_incremental_file_path(&base_path, use_file_stats, environment)?;
   // running from a sub directory of the config only traverses that directory
   // (see paths.rs), so that's also a partial run

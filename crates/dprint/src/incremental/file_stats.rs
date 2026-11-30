@@ -13,12 +13,14 @@ use crate::environment::Environment;
 use crate::utils::FastInsecureHasher;
 use crate::utils::get_bytes_hash;
 
+use super::IncrementalMode;
+
 /// A file that was changed this recently could be changed again without its
 /// times changing, because of how precise they are on some file systems and
 /// because the time of the last change is only provided in seconds.
 const MIN_AGE: Duration = Duration::from_secs(2);
 
-/// Whether to use the stats of files, which is only done on macOS.
+/// Whether to use the stats of files by default, which is only done on macOS.
 ///
 /// Opening a file there takes many times longer than a stat and doesn't scale to
 /// many threads. A change to a file's contents always changes its stats as well,
@@ -28,7 +30,7 @@ const MIN_AGE: Duration = Duration::from_secs(2);
 /// opening a file is fast enough that this saves little when nothing changed and
 /// makes it slower when nothing is cached.
 ///
-/// IMPORTANT: Don't enable this on Windows, even though it would be faster there
+/// IMPORTANT: Don't use the stats on Windows, even though it would be faster there
 /// as well. A changed file could then be considered formatted, because (tried on
 /// Windows 11 with both NTFS and ReFS):
 ///
@@ -42,11 +44,27 @@ const MIN_AGE: Duration = Duration::from_secs(2);
 ///   still open.
 const USE_FILE_STATS: bool = cfg!(target_os = "macos");
 
+/// Whether the stats of files can be trusted (see `USE_FILE_STATS`).
+const CAN_USE_FILE_STATS: bool = cfg!(unix);
+
 /// Whether the stats of files should be used for this run.
-pub fn should_use_file_stats(environment: &impl Environment) -> bool {
-  // the files are usually newly created on the CI, and the incremental file's bytes
-  // should stay the same there when no file's contents changed in case it's cached
-  USE_FILE_STATS && !environment.is_ci()
+pub fn should_use_file_stats(mode: IncrementalMode, environment: &impl Environment) -> bool {
+  match mode {
+    IncrementalMode::Disabled | IncrementalMode::Content => false,
+    // the files are usually newly created on the CI, and the incremental file's bytes
+    // should stay the same there when no file's contents changed in case it's cached
+    IncrementalMode::Auto => USE_FILE_STATS && !environment.is_ci(),
+    IncrementalMode::Metadata => {
+      if !CAN_USE_FILE_STATS {
+        // not an error because the configuration file could be shared between systems
+        log_debug!(
+          environment,
+          "Using the content of files for incremental because their metadata is not reliable on this system."
+        );
+      }
+      CAN_USE_FILE_STATS
+    }
+  }
 }
 
 /// The stats of files and the hash of the contents they had, which is for
