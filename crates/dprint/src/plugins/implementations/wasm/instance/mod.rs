@@ -21,6 +21,7 @@ use wasmtime::Memory;
 use crate::environment::Environment;
 use crate::plugins::FormatConfig;
 use crate::plugins::ReceivedPluginInfo;
+use crate::plugins::ThreadHostFormat;
 
 use super::WasmInstance;
 
@@ -77,6 +78,8 @@ pub enum PluginSchemaVersion {
 }
 
 pub trait InitializedWasmPluginInstance {
+  /// Sets how the instance does host formats on its own thread.
+  fn set_thread_host_format(&mut self, _thread_host_format: Option<Arc<dyn ThreadHostFormat>>) {}
   fn plugin_info(&mut self) -> Result<ReceivedPluginInfo>;
   fn license_text(&mut self) -> Result<String>;
   fn resolved_config(&mut self, config: &FormatConfig) -> Result<String>;

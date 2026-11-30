@@ -17,9 +17,11 @@ use dprint_core::plugins::FormatConfigId;
 use dprint_core::plugins::FormatError;
 use dprint_core::plugins::FormatRange;
 use dprint_core::plugins::FormatResult;
+use dprint_core::plugins::HostFormatRequest;
 use dprint_core::plugins::process::HostFormatCallback;
 
 use crate::plugins::ReceivedPluginInfo;
+use crate::plugins::ThreadWasmPlugin;
 
 /// Looks for a [`CriticalFormatError`] in an `anyhow::Error`, whether it was
 /// stored directly or wrapped in a [`FormatError`].
@@ -52,6 +54,12 @@ pub trait Plugin: Send + Sync {
 
   /// Gets if this is a process plugin.
   fn is_process_plugin(&self) -> bool;
+
+  /// Gets what's necessary to create instances of the plugin on any thread, if
+  /// the plugin supports that.
+  fn thread_plugin(&self) -> Option<Arc<ThreadWasmPlugin>> {
+    None
+  }
 }
 
 pub struct FormatConfig {
@@ -70,6 +78,22 @@ pub struct InitializedPluginFormatRequest {
   pub token: Arc<dyn CancellationToken>,
 }
 
+/// Says how to do a host format on the thread of the plugin that requested it,
+/// which saves going to the runtime's thread and another plugin thread and back.
+pub trait ThreadHostFormat: Send + Sync {
+  /// Gets what to format the text with in order, or `None` when the request
+  /// needs to be done by calling `on_host_format` instead.
+  fn resolve(&self, request: &HostFormatRequest) -> Option<Vec<ThreadFormat>>;
+}
+
+/// A format to do on the current thread.
+pub struct ThreadFormat {
+  pub plugin: Arc<ThreadWasmPlugin>,
+  pub file_path: PathBuf,
+  pub config: Arc<FormatConfig>,
+  pub override_config: ConfigKeyMap,
+}
+
 /// Formats text on the thread the plugin formats on (see
 /// `InitializedPlugin::run_on_format_thread`), taking the path of the file, its
 /// text and the config to override for it.
@@ -83,6 +107,8 @@ pub type FormatThreadJob = Arc<dyn Fn(&mut FormatThreadFormatter) -> Result<()> 
 pub struct FormatThreadRequest {
   pub config: Arc<FormatConfig>,
   pub on_host_format: HostFormatCallback,
+  /// Does the same as `on_host_format` when it's able to.
+  pub thread_host_format: Option<Arc<dyn ThreadHostFormat>>,
   pub token: Arc<dyn CancellationToken>,
   pub job: FormatThreadJob,
 }

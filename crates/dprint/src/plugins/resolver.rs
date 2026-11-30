@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::InitializedPlugin;
 use super::implementations::WasmModuleCreator;
@@ -18,6 +19,7 @@ use crate::plugins::Plugin;
 use crate::plugins::PluginCache;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::ReceivedPluginInfo;
+use crate::plugins::ThreadWasmPlugin;
 use crate::utils::AsyncCell;
 use crate::utils::DownloadPolicy;
 use crate::utils::PathSource;
@@ -49,6 +51,10 @@ impl PluginWrapper {
 
   pub fn is_process_plugin(&self) -> bool {
     self.plugin.is_process_plugin()
+  }
+
+  pub fn thread_plugin(&self) -> Option<Arc<ThreadWasmPlugin>> {
+    self.plugin.thread_plugin()
   }
 
   pub async fn initialize(&self) -> Result<Rc<dyn InitializedPlugin>> {

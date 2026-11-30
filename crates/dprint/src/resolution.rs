@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::hash::Hasher;
 use std::path::Path;
@@ -12,6 +13,7 @@ use anyhow::bail;
 use deno_terminal::colors;
 use dprint_core::async_runtime::FutureExt;
 use dprint_core::async_runtime::LocalBoxFuture;
+use dprint_core::communication::AtomicFlag;
 use dprint_core::configuration::ConfigKeyMap;
 use dprint_core::plugins::CancellationToken;
 use dprint_core::plugins::CheckConfigUpdatesMessage;
@@ -73,6 +75,9 @@ use crate::plugins::PluginResolver;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::PluginWrapper;
 use crate::plugins::ReceivedPluginInfo;
+use crate::plugins::ThreadFormat;
+use crate::plugins::ThreadHostFormat;
+use crate::plugins::ThreadWasmPlugin;
 use crate::plugins::find_npm_plugin_local_path;
 use crate::plugins::output_plugin_config_diagnostics;
 use crate::utils::FastInsecureHasher;
@@ -112,7 +117,7 @@ pub struct PluginConfigOverride {
 pub struct PluginWithConfig {
   pub plugin: Rc<PluginWrapper>,
   pub associations: Option<Vec<String>>,
-  pub overrides: Vec<PluginConfigOverride>,
+  pub overrides: Arc<Vec<PluginConfigOverride>>,
   pub format_config: Arc<FormatConfig>,
   pub file_matching: FileMatchingInfo,
   /// The plugin's resolved configuration serialized as JSON. This is used by
@@ -121,6 +126,8 @@ pub struct PluginWithConfig {
   serialized_resolved_config: String,
   /// The configuration diagnostics once checked, which is empty for none.
   config_diagnostics: tokio::sync::Mutex<Option<Vec<PluginConfigDiagnostic>>>,
+  /// Raised once the configuration was checked and didn't have any diagnostics.
+  config_checked: Arc<AtomicFlag>,
 }
 
 pub struct PluginWithConfigOptions {
@@ -137,9 +144,10 @@ impl PluginWithConfig {
     Self {
       plugin,
       associations: options.associations,
-      overrides: options.overrides,
+      overrides: Arc::new(options.overrides),
       format_config: options.format_config,
       config_diagnostics: Default::default(),
+      config_checked: Default::default(),
       file_matching: options.file_matching,
       serialized_resolved_config: options.serialized_resolved_config,
     }
@@ -176,7 +184,7 @@ impl PluginWithConfig {
       }
     }
     self.overrides.len().hash(hasher);
-    for override_config in &self.overrides {
+    for override_config in self.overrides.iter() {
       override_config.files.len().hash(hasher);
       for file in &override_config.files {
         file.hash(hasher);
@@ -192,15 +200,7 @@ impl PluginWithConfig {
   }
 
   pub fn get_config_file_overrides_for_path(&self, file_path: &Path) -> ConfigKeyMap {
-    let mut result = ConfigKeyMap::new();
-    for override_config in &self.overrides {
-      if override_config.matcher.matches(file_path) {
-        for (key, value) in override_config.properties.iter() {
-          result.insert(key.clone(), value.clone());
-        }
-      }
-    }
-    result
+    get_overrides_for_path(&self.overrides, file_path)
   }
 
   pub fn get_merged_overrides_for_path(&self, file_path: &Path, request_override_config: &ConfigKeyMap, is_plugin_request: bool) -> ConfigKeyMap {
@@ -262,6 +262,7 @@ impl PluginWithConfig {
             Ok(GetPluginResult::HadDiagnostics(err.diagnostics))
           } else {
             *config_diagnostics = Some(Vec::new());
+            self.config_checked.raise();
             Ok(GetPluginResult::Success(instance))
           }
         }
@@ -281,6 +282,7 @@ pub struct InitializedPluginWithConfigFormatRequest {
 
 pub struct InitializedPluginWithConfigFormatThreadRequest {
   pub on_host_format: HostFormatCallback,
+  pub thread_host_format: Option<Arc<dyn ThreadHostFormat>>,
   pub token: Arc<dyn CancellationToken>,
   pub job: FormatThreadJob,
 }
@@ -320,7 +322,7 @@ impl InitializedPluginWithConfig {
     environment: &TEnvironment,
   ) -> Result<Result<(), OutputPluginConfigDiagnosticsError>> {
     let mut diagnostics = Vec::new();
-    for override_config in &self.plugin.overrides {
+    for override_config in self.plugin.overrides.iter() {
       let mut plugin_config = self.plugin.format_config.plugin.clone();
       for (key, value) in override_config.properties.iter() {
         plugin_config.insert(key.clone(), value.clone());
@@ -384,6 +386,7 @@ impl InitializedPluginWithConfig {
       .run_on_format_thread(FormatThreadRequest {
         config: self.plugin.format_config.clone(),
         on_host_format: request.on_host_format,
+        thread_host_format: request.thread_host_format,
         token: request.token,
         job: request.job,
       })
@@ -420,7 +423,7 @@ pub struct PluginsScope<TEnvironment: Environment> {
   environment: TEnvironment,
   pub config: Option<Rc<ResolvedConfig>>,
   pub plugins: IndexMap<String, Rc<PluginWithConfig>>,
-  pub plugin_name_maps: PluginNameResolutionMaps,
+  pub plugin_name_maps: Arc<PluginNameResolutionMaps>,
   /// The urls the plugins need to be downloaded from where the download policy
   /// doesn't allow without asking the user (ex. a domain that isn't trusted),
   /// which has the scope not have any plugins.
@@ -445,7 +448,7 @@ impl<TEnvironment: Environment> PluginsScope<TEnvironment> {
     Ok(PluginsScope {
       environment,
       config: Some(config),
-      plugin_name_maps,
+      plugin_name_maps: Arc::new(plugin_name_maps),
       plugins: plugins.into_iter().map(|p| (p.name().to_string(), p)).collect(),
       untrusted_downloads: Vec::new(),
       unapproved_process_plugins: None,
@@ -592,6 +595,31 @@ impl<TEnvironment: Environment> PluginsScope<TEnvironment> {
           .await
       }
       .boxed_local()
+    })
+  }
+
+  /// Creates what plugins use to format text with other plugins on their own
+  /// thread, which does the same as the host format callback that doesn't
+  /// ensure a stable format.
+  pub fn create_thread_host_format(&self) -> Arc<dyn ThreadHostFormat> {
+    Arc::new(ScopeThreadHostFormat {
+      environment: self.environment.clone(),
+      plugin_name_maps: self.plugin_name_maps.clone(),
+      plugins: self
+        .plugins
+        .iter()
+        .filter_map(|(name, plugin)| {
+          Some((
+            name.clone(),
+            ScopeThreadPlugin {
+              plugin: plugin.plugin.thread_plugin()?,
+              overrides: plugin.overrides.clone(),
+              format_config: plugin.format_config.clone(),
+              config_checked: plugin.config_checked.clone(),
+            },
+          ))
+        })
+        .collect(),
     })
   }
 
@@ -788,6 +816,67 @@ impl<TEnvironment: Environment> PluginsScope<TEnvironment> {
 
     Ok(if had_change { Some(file_text) } else { None })
   }
+}
+
+/// The parts of a scope that can be used on any thread.
+struct ScopeThreadHostFormat<TEnvironment: Environment> {
+  environment: TEnvironment,
+  plugin_name_maps: Arc<PluginNameResolutionMaps>,
+  /// Only has the plugins that may be used on any thread.
+  plugins: HashMap<String, ScopeThreadPlugin>,
+}
+
+struct ScopeThreadPlugin {
+  plugin: Arc<ThreadWasmPlugin>,
+  overrides: Arc<Vec<PluginConfigOverride>>,
+  format_config: Arc<FormatConfig>,
+  config_checked: Arc<AtomicFlag>,
+}
+
+impl<TEnvironment: Environment> ThreadHostFormat for ScopeThreadHostFormat<TEnvironment> {
+  fn resolve(&self, request: &HostFormatRequest) -> Option<Vec<ThreadFormat>> {
+    let plugin_names = self
+      .plugin_name_maps
+      .get_plugin_names_from_file_path_and_bytes(&request.file_path, &request.file_bytes);
+    let mut formats = Vec::new();
+    for plugin_name in plugin_names.iter() {
+      let plugin = self.plugins.get(plugin_name)?;
+      // the runtime checks the config and outputs any diagnostics
+      if !plugin.config_checked.is_raised() {
+        return None;
+      }
+      let real_file_path = self.plugin_name_maps.get_real_file_path(&request.file_path);
+      let mut override_config = get_overrides_for_path(&plugin.overrides, real_file_path);
+      override_config.extend(request.override_config.iter().map(|(key, value)| (key.clone(), value.clone())));
+      formats.push(ThreadFormat {
+        plugin: plugin.plugin.clone(),
+        file_path: self.plugin_name_maps.get_plugin_file_path(&request.file_path, &request.file_bytes).into_owned(),
+        config: plugin.format_config.clone(),
+        override_config,
+      });
+    }
+    log_debug!(
+      self.environment,
+      "Host formatting {} - File length: {} - Plugins: [{}] - Range: {:?}",
+      request.file_path.display(),
+      request.file_bytes.len(),
+      plugin_names.iter().collect::<Vec<_>>().join(", "),
+      request.range,
+    );
+    Some(formats)
+  }
+}
+
+fn get_overrides_for_path(overrides: &[PluginConfigOverride], file_path: &Path) -> ConfigKeyMap {
+  let mut result = ConfigKeyMap::new();
+  for override_config in overrides {
+    if override_config.matcher.matches(file_path) {
+      for (key, value) in override_config.properties.iter() {
+        result.insert(key.clone(), value.clone());
+      }
+    }
+  }
+  result
 }
 
 /// A `HostFormatRequest` whose text is shared, so formatting it with several

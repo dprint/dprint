@@ -219,6 +219,8 @@ pub const MAX_WASM_STACK_SIZE: usize = 8 * 1024 * 1024;
 /// instance. wasmtime executes wasm on this native stack, so it must exceed
 /// `MAX_WASM_STACK_SIZE` (the hard cap on wasm stack usage) with headroom for the
 /// host frames around the wasm call — which is a shallow path, so 3 MiB is ample.
+/// What's left over is how much an instance may use while still being able to
+/// call another one on its thread (see `has_stack_for_instance`).
 /// Applied via the tokio runtime's `thread_stack_size` since the instance loop
 /// runs on `spawn_blocking` (tokio's default blocking-thread stack is too small
 /// on some platforms, e.g. Windows). The stack is reserved address space that the
