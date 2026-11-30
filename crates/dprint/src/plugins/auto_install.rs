@@ -445,6 +445,12 @@ mod test {
         assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
         // nothing was looked up
         assert_eq!(environment.remote_file_request_count("https://registry.npmjs.org/foo-bin"), 0);
+
+        // it's also set up again when what was extracted from the plugin's package is missing
+        environment.remove_dir_all(cached_file(&environment, "json").with_extension("")).unwrap();
+        environment.write_file("/file.txt_ps", "text").unwrap();
+        run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).unwrap();
+        assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
         environment.clear_logs();
       }
     }
