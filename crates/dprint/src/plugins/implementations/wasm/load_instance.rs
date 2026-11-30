@@ -195,15 +195,38 @@ impl WasmModuleCreator {
     // SAFETY: same as `create_from_serialized`. Additionally, the file's
     // contents must not change while the module is alive. The cache only ever
     // replaces an artifact by renaming a new file over it or deletes it, both
-    // of which leave an existing mapping of the old file intact on unix (the
-    // only place this is used).
+    // of which leave an existing mapping of the old file intact (and Windows
+    // doesn't allow writing to a mapped file).
     unsafe {
-      match Module::deserialize_file(&self.engine, file_path) {
+      match Module::deserialize_open_file(&self.engine, open_file_to_map(file_path)?) {
         Ok(module) => WasmModule::new(module, self.engine.clone()),
         Err(err) => bail!("Error deserializing compiled wasm module: {:#}", err),
       }
     }
   }
+}
+
+/// Opens a file for wasmtime to map, which it keeps open along with the module.
+#[allow(clippy::disallowed_methods)]
+fn open_file_to_map(file_path: &Path) -> std::io::Result<std::fs::File> {
+  let mut options = std::fs::OpenOptions::new();
+  options.read(true);
+  #[cfg(windows)]
+  {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_GENERIC_READ: u32 = 0x120089;
+    const FILE_GENERIC_EXECUTE: u32 = 0x1200a0;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_DELETE: u32 = 0x4;
+    // IMPORTANT: wasmtime's own way of opening the file doesn't share deleting,
+    // which would prevent replacing the file (ex. to recompile the plugin) and
+    // clearing the cache while another dprint process has the plugin loaded
+    // (ex. in an editor).
+    options
+      .access_mode(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)
+      .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+  }
+  options.open(file_path)
 }
 
 /// The amount of wasm stack the plugin may use. wasmtime's default is 512KB,
@@ -376,6 +399,59 @@ mod tests {
     let rethrows = instance.get_function(&mut store, "rethrows").unwrap();
     rethrows.call(&mut store, &[Val::I32(7)], &mut results).unwrap();
     assert_eq!(results[0].unwrap_i32(), 7);
+  }
+
+  #[test]
+  fn mapped_file_can_be_replaced_and_deleted() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir.path().join("plugins");
+    std::fs::create_dir(&dir).unwrap();
+    let wasm = wat::parse_str(
+      r#"(module
+        (func (export "dprint_plugin_version_4") (result i32) (i32.const 4))
+        (data (memory 0) (i32.const 0) "\2a")
+        (memory (export "memory") 1)
+        (func (export "run") (result i32) (i32.load8_u (i32.const 0))))"#,
+    )
+    .unwrap();
+    let creator = WasmModuleCreator::default();
+    let bytes = creator.create_from_wasm_bytes(&wasm).unwrap().inner().serialize().unwrap();
+    let file_path = dir.join("plugin.cwasm");
+    let load = || {
+      std::fs::write(&file_path, &bytes).unwrap();
+      creator.create_from_serialized_file(&file_path).unwrap()
+    };
+    let assert_works = |module: &WasmModule| {
+      let linker = create_identity_import_object(module.version(), module.engine()).unwrap();
+      let mut store = module.new_store(WasmHostState::Empty);
+      let instance = load_instance(&mut store, module, linker).unwrap();
+      let mut results = [Val::I32(0)];
+      instance.get_function(&mut store, "run").unwrap().call(&mut store, &[], &mut results).unwrap();
+      assert_eq!(results[0].unwrap_i32(), 42);
+    };
+
+    // replaced, like when the plugin is compiled again
+    let module = load();
+    let new_file_path = dir.join("new.tmp");
+    std::fs::write(&new_file_path, "new").unwrap();
+    std::fs::rename(&new_file_path, &file_path).unwrap();
+    assert_eq!(std::fs::read(&file_path).unwrap(), b"new");
+    assert_works(&module);
+    drop(module);
+
+    // deleted, then created again while it's still mapped
+    let module = load();
+    std::fs::remove_file(&file_path).unwrap();
+    assert!(!file_path.exists());
+    let other_module = load();
+    assert_works(&module);
+    assert_works(&other_module);
+
+    // cleared cache
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(!dir.exists());
+    assert_works(&module);
+    assert_works(&other_module);
   }
 
   #[test]
