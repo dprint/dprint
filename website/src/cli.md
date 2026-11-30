@@ -209,7 +209,29 @@ Alternatively, specify the following in your dprint configuration file:
 }
 ```
 
-See [Incremental mode](/config#incremental-mode) for how to choose the way dprint finds the files that changed.
+### Incremental mode
+
+To choose how dprint finds the files that changed, specify one of these values:
+
+- `--incremental=content` - Opens every file and compares its content.
+- `--incremental=metadata` - Does not open the files whose metadata (ex. size, modified time, and change time) has not changed and compares the content of the rest. Windows always uses `content` because the metadata is not reliable there.
+
+By default, `metadata` is used on macOS except on a CI and `content` is used everywhere else. Specify `content` if your files are on a file system where the metadata isn't reliable (ex. some network drives).
+
+```sh
+dprint fmt --incremental=content
+```
+
+Or in your dprint configuration file:
+
+```json
+{
+  "incremental": "content"
+  // etc...
+}
+```
+
+Specifying only `--incremental` (or `--incremental=true`) uses the value in the configuration file when it's `"content"` or `"metadata"`.
 
 ## Using a Custom Config File Path or URL
 
