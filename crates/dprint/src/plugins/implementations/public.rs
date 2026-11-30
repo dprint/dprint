@@ -1,4 +1,5 @@
 use anyhow::Result;
+use anyhow::anyhow;
 use std::path::PathBuf;
 
 use super::WasmModuleCreator;
@@ -10,6 +11,7 @@ use crate::plugins::PluginCache;
 use crate::plugins::PluginCacheItem;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::ReceivedPluginInfo;
+use crate::plugins::unusable_plugin_error;
 use crate::utils::PathSource;
 use crate::utils::PluginKind;
 
@@ -73,6 +75,7 @@ pub async fn create_plugin<TEnvironment: Environment>(
 ) -> Result<CreatedPlugin> {
   let cache_item = match plugin_cache.get_plugin_cache_item(plugin_reference).await {
     Ok(cache_item) => cache_item,
+    Err(err) if !plugin_cache.can_set_up(plugin_reference) => return Err(err),
     Err(err) => {
       log_debug!(
         environment,
@@ -93,6 +96,7 @@ pub async fn create_plugin<TEnvironment: Environment>(
       // forget the cache, recompile from source, and try once more.
       let (plugin, was_set_up) = match create_wasm_plugin(&environment, &cache_item, wasm_module_creator).await {
         Ok(plugin) => (plugin, cache_item.was_set_up),
+        Err(err) if !plugin_cache.can_set_up(plugin_reference) => return Err(unusable_plugin_error(err)),
         Err(err) => {
           log_debug!(
             environment,
@@ -112,6 +116,9 @@ pub async fn create_plugin<TEnvironment: Environment>(
     }
     PluginKind::Process => {
       let cache_item = if !environment.path_exists(&cache_item.file_path) {
+        if !plugin_cache.can_set_up(plugin_reference) {
+          return Err(unusable_plugin_error(anyhow!("Could not find {}", cache_item.file_path.display())));
+        }
         log_debug!(
           environment,
           "Could not find process plugin at {}. Forgetting from cache and retrying.",

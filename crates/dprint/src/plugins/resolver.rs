@@ -15,6 +15,8 @@ use super::InitializedPlugin;
 use super::implementations::WasmModuleCreator;
 use super::implementations::create_plugin;
 use crate::environment::Environment;
+use crate::plugins::AUTO_INSTALL_ENV_VAR_NAME;
+use crate::plugins::AutoInstall;
 use crate::plugins::Plugin;
 use crate::plugins::PluginCache;
 use crate::plugins::PluginSourceReference;
@@ -73,6 +75,9 @@ pub struct PluginResolverOptions {
   /// Whether to download remote plugins again instead of using the cached
   /// ones (`--reload`).
   pub reload_plugins: bool,
+  /// The plugins that may be set up when they're not in the cache, erroring
+  /// for the others (`DPRINT_AUTO_INSTALL`).
+  pub auto_install: AutoInstall,
 }
 
 pub struct PluginResolver<TEnvironment: Environment> {
@@ -93,7 +98,7 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
   pub fn new(environment: TEnvironment, plugin_cache: PluginCache<TEnvironment>, options: PluginResolverOptions) -> Self {
     PluginResolver {
       environment,
-      plugin_cache,
+      plugin_cache: plugin_cache.with_auto_install(options.auto_install),
       memory_cache: Default::default(),
       wasm_module_creator: Default::default(),
       next_config_id: Default::default(),
@@ -224,6 +229,8 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
     let mut downloads = Vec::new();
     let is_npm = matches!(plugin_reference.path_source, PathSource::Npm(_));
     match self.plugin_cache.get_download_url(plugin_reference) {
+      // resolving it errors instead of downloading it, so there's nothing to ask about
+      Ok(_) if !self.options.auto_install.allows(plugin_reference) => return downloads,
       // a registry allows each package from it, unlike a url
       Ok(Some(url)) if is_npm => {
         if let Err(err) = download_policy.ensure_allows_npm_registry(&url) {
@@ -254,6 +261,13 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
     };
     cell
       .get_or_try_init(|| async {
+        if self.is_reloadable(&plugin_reference) && !self.options.auto_install.allows(&plugin_reference) {
+          bail!(
+            "Cannot reload plugin {} because {} prevents installing it automatically. Run `dprint install --reload` to reload it.",
+            plugin_reference.display(),
+            AUTO_INSTALL_ENV_VAR_NAME,
+          );
+        }
         if self.should_reload(&plugin_reference) {
           self
             .plugin_cache
@@ -267,6 +281,10 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
             ..PluginWrapper::new(created.plugin)
           })),
           Err(err) => {
+            // keep what's in the cache when it couldn't be set up again
+            if !self.options.auto_install.allows(&plugin_reference) {
+              return Err(err).with_context(|| format!("Error resolving plugin {}", plugin_reference.display()));
+            }
             match self.plugin_cache.forget(&plugin_reference).await {
               Ok(()) => {}
               Err(inner_err) => {
@@ -291,7 +309,11 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
   /// language server after a config change). Local plugins are already
   /// checked for changes.
   fn should_reload(&self, plugin_reference: &PluginSourceReference) -> bool {
-    self.options.reload_plugins && matches!(plugin_reference.path_source, PathSource::Remote(_)) && self.reloaded.borrow_mut().insert(plugin_reference.clone())
+    self.is_reloadable(plugin_reference) && self.reloaded.borrow_mut().insert(plugin_reference.clone())
+  }
+
+  fn is_reloadable(&self, plugin_reference: &PluginSourceReference) -> bool {
+    self.options.reload_plugins && matches!(plugin_reference.path_source, PathSource::Remote(_))
   }
 }
 
@@ -361,7 +383,10 @@ mod test {
         let resolver = Rc::new(PluginResolver::new(
           environment.clone(),
           PluginCache::new(environment.clone()),
-          PluginResolverOptions { reload_plugins: true },
+          PluginResolverOptions {
+            reload_plugins: true,
+            ..Default::default()
+          },
         ));
         resolver.resolve_plugins(vec![reference.clone()]).await.unwrap();
         assert_eq!(environment.remote_file_request_count(url), 2);
@@ -389,5 +414,84 @@ mod test {
         "Compiling https://plugins.dprint.dev/test-plugin.wasm"
       ]
     );
+  }
+
+  #[test]
+  fn should_not_install_plugin_when_auto_install_never() {
+    let environment = TestEnvironmentBuilder::with_remote_wasm_plugin().build();
+    let url = "https://plugins.dprint.dev/test-plugin.wasm";
+    let reference = PluginSourceReference {
+      path_source: PathSource::new_remote(url.parse().unwrap()),
+      checksum: None,
+    };
+    environment.run_in_runtime({
+      let environment = environment.clone();
+      async move {
+        let resolver = Rc::new(PluginResolver::new(
+          environment.clone(),
+          PluginCache::new(environment.clone()),
+          PluginResolverOptions {
+            auto_install: AutoInstall::Never,
+            ..Default::default()
+          },
+        ));
+        let err = resolver.resolve_plugins(vec![reference]).await.err().unwrap();
+        assert_eq!(
+          format!("{:#}", err),
+          format!("Error resolving plugin {url}: The plugin is not installed and DPRINT_AUTO_INSTALL prevents installing it automatically. Run `dprint install` to install it.")
+        );
+        assert_eq!(environment.remote_file_request_count(url), 0);
+      }
+    });
+  }
+
+  #[test]
+  fn should_use_cached_plugin_when_auto_install_never() {
+    let environment = TestEnvironmentBuilder::with_remote_wasm_plugin().build();
+    let url = "https://plugins.dprint.dev/test-plugin.wasm";
+    let reference = PluginSourceReference {
+      path_source: PathSource::new_remote(url.parse().unwrap()),
+      checksum: None,
+    };
+    environment.run_in_runtime({
+      let environment = environment.clone();
+      let reference = reference.clone();
+      async move {
+        let resolver = Rc::new(PluginResolver::new(
+          environment.clone(),
+          PluginCache::new(environment.clone()),
+          PluginResolverOptions::default(),
+        ));
+        resolver.resolve_plugins(vec![reference.clone()]).await.unwrap();
+        resolver.clear_and_shutdown_initialized().await;
+        assert_eq!(environment.remote_file_request_count(url), 1);
+
+        // a cached plugin is used without downloading it again
+        let resolver = Rc::new(PluginResolver::new(
+          environment.clone(),
+          PluginCache::new(environment.clone()),
+          PluginResolverOptions {
+            auto_install: AutoInstall::Never,
+            ..Default::default()
+          },
+        ));
+        resolver.resolve_plugins(vec![reference.clone()]).await.unwrap();
+        resolver.clear_and_shutdown_initialized().await;
+        assert_eq!(environment.remote_file_request_count(url), 1);
+
+        // and `--reload` cannot be used to download it again
+        let resolver = Rc::new(PluginResolver::new(
+          environment.clone(),
+          PluginCache::new(environment.clone()),
+          PluginResolverOptions {
+            reload_plugins: true,
+            auto_install: AutoInstall::Never,
+          },
+        ));
+        assert!(resolver.resolve_plugins(vec![reference]).await.is_err());
+        assert_eq!(environment.remote_file_request_count(url), 1);
+        let _ = environment.take_stderr_messages();
+      }
+    });
   }
 }
