@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -84,22 +85,23 @@ pub struct DirEntriesHint {
 }
 
 impl DirEntriesHint {
+  /// Adds what an entry with the name says.
+  pub fn add_entry_name(&mut self, name: &OsStr) {
+    // `.gitignore` is a file and `.git` is usually a directory (a file in worktrees)
+    if name == ".gitignore" {
+      self.has_gitignore = true;
+    } else if name == ".git" {
+      self.has_git = true;
+    }
+  }
+
   /// Derives a hint from an already-read directory listing.
   pub fn from_dir_entries(entries: &[DirEntry]) -> Self {
-    let mut hint = DirEntriesHint {
-      has_git: false,
-      has_gitignore: false,
-    };
+    let mut hint = DirEntriesHint::default();
     for entry in entries {
-      // `.gitignore` is a file and `.git` is usually a directory (a file in worktrees)
       let (DirEntry::Directory(path) | DirEntry::File { path }) = entry;
-      match path.file_name().and_then(|f| f.to_str()) {
-        Some(".gitignore") => hint.has_gitignore = true,
-        Some(".git") => hint.has_git = true,
-        _ => continue,
-      }
-      if hint.has_gitignore && hint.has_git {
-        break; // nothing left to learn
+      if let Some(name) = path.file_name() {
+        hint.add_entry_name(name);
       }
     }
     hint
