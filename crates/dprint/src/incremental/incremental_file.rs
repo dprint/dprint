@@ -1,7 +1,6 @@
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::path::Path;
-use std::path::PathBuf;
 
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
@@ -138,50 +137,20 @@ impl<TEnvironment: Environment> IncrementalFile<TEnvironment> {
     }
   }
 
-  /// Whether `are_files_known_formatted` might know that a file is formatted or
-  /// has something to remember about it.
-  pub fn has_file_stats(&self) -> bool {
-    self.file_stats.is_some()
-  }
-
-  /// If the files are known to be formatted without reading them. The files this
-  /// isn't known for need to be read after calling this.
-  pub fn are_files_known_formatted(&self, file_paths: &[PathBuf]) -> Vec<bool> {
-    let Some(file_stats) = &self.file_stats else {
-      return vec![false; file_paths.len()];
-    };
-    let mut found_files = Vec::with_capacity(file_paths.len());
-    let mut known_hashes = Vec::new();
-    let result = file_paths
-      .iter()
-      .map(|file_path| {
-        let mut found_file = file_stats.find(file_path);
-        // the incremental file says whether what has the hash is formatted
-        found_file.content_hash = found_file
-          .content_hash
-          .filter(|hash| self.read_data.as_ref().is_some_and(|data| data.file_hashes.contains(hash)));
-        known_hashes.extend(found_file.content_hash);
-        let is_known = found_file.content_hash.is_some();
-        found_files.push(found_file);
-        is_known
-      })
-      .collect();
-    file_stats.add_found(found_files);
-    self.write_data.lock().file_hashes.extend(known_hashes);
-    result
-  }
-
-  /// If the file text is known to be formatted.
-  pub fn is_file_known_formatted(&self, file_path: &Path, file_text: &[u8]) -> bool {
-    let hash = get_bytes_hash(file_text);
-    if self.read_data.as_ref().is_some_and(|data| data.file_hashes.contains(&hash)) {
-      // the file is the same, so save it in the write data
-      self.add_to_write_data(hash);
-      self.set_file_stats_hash(file_path, hash);
-      true
-    } else {
-      false
+  /// Reads the file or returns `None` when it's known to be formatted.
+  pub fn read_file(&self, file_path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    if self.is_known_formatted_by_stats(file_path) {
+      return Ok(None);
     }
+    let file_text = self.environment.read_file_bytes(file_path)?;
+    let hash = get_bytes_hash(&file_text);
+    if !self.was_formatted(hash) {
+      return Ok(Some(file_text));
+    }
+    // the file is the same, so save it in the write data
+    self.add_to_write_data(hash);
+    self.set_file_stats_hash(file_path, hash);
+    Ok(None)
   }
 
   /// Stores that a file that was read is formatted.
@@ -195,6 +164,27 @@ impl<TEnvironment: Environment> IncrementalFile<TEnvironment> {
   pub fn update_file(&self, file_text: &[u8]) {
     let hash = get_bytes_hash(file_text);
     self.add_to_write_data(hash)
+  }
+
+  /// This needs to be done before opening the file, because opening it is what's
+  /// slow on macOS. Opening it and then using the file's stats saves almost nothing.
+  fn is_known_formatted_by_stats(&self, file_path: &Path) -> bool {
+    let Some(file_stats) = &self.file_stats else {
+      return false;
+    };
+    let mut found_file = file_stats.find(file_path);
+    // the stats only say what the hash is and not whether what has it is formatted
+    found_file.content_hash = found_file.content_hash.filter(|hash| self.was_formatted(*hash));
+    let content_hash = found_file.content_hash;
+    file_stats.add_found(found_file);
+    if let Some(hash) = content_hash {
+      self.add_to_write_data(hash);
+    }
+    content_hash.is_some()
+  }
+
+  fn was_formatted(&self, hash: u64) -> bool {
+    self.read_data.as_ref().is_some_and(|data| data.file_hashes.contains(&hash))
   }
 
   fn set_file_stats_hash(&self, file_path: &Path, hash: u64) {

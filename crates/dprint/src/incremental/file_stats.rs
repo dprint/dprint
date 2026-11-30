@@ -104,21 +104,18 @@ impl<TEnvironment: Environment> FileStats<TEnvironment> {
     }
   }
 
-  /// Remembers what was found for the files. The ones with a content hash are kept as-is.
-  pub fn add_found(&self, files: Vec<FoundFile>) {
-    let mut found_stats = self.found_stats.lock();
-    let mut write_entries = self.write_entries.lock();
-    for file in files {
-      let Some(stat_hash) = file.stat_hash else {
-        continue;
-      };
-      match file.content_hash {
-        Some(content_hash) => {
-          write_entries.insert(file.path_hash, FileStatEntry { stat_hash, content_hash });
-        }
-        None => {
-          found_stats.insert(file.path_hash, stat_hash);
-        }
+  /// Remembers what was found for a file, which is kept as-is when it has a content hash.
+  pub fn add_found(&self, file: FoundFile) {
+    let Some(stat_hash) = file.stat_hash else {
+      return;
+    };
+    match file.content_hash {
+      Some(content_hash) => {
+        let entry = FileStatEntry { stat_hash, content_hash };
+        self.write_entries.lock().insert(file.path_hash, entry);
+      }
+      None => {
+        self.found_stats.lock().insert(file.path_hash, stat_hash);
       }
     }
   }
@@ -298,7 +295,7 @@ mod test {
       let stats = new_stats(entries.clone());
       paths.iter().map(|path| stats.find(path).content_hash).collect::<Vec<_>>()
     };
-    let add_all = |stats: &FileStats<RealEnvironment>, paths: &[PathBuf]| stats.add_found(paths.iter().map(|path| stats.find(path)).collect());
+    let add_all = |stats: &FileStats<RealEnvironment>, paths: &[PathBuf]| paths.iter().for_each(|path| stats.add_found(stats.find(path)));
 
     let stats = new_stats(Default::default());
     stats.set_content_hash(&paths[0], 5); // the stats from before reading it aren't known
