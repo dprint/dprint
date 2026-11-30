@@ -35,6 +35,7 @@ use super::implementations::get_process_plugin_os_path;
 use super::implementations::parse_process_plugin_file;
 use super::implementations::setup_plugin;
 use super::npm_resolution;
+use super::npm_resolution::NpmExecutableLocation;
 use url::Url;
 
 use crate::environment::CanonicalizedPathBuf;
@@ -183,8 +184,11 @@ where
     };
     let hash = entry_hash(&cache_key, &self.environment);
     // also remove the per-platform npm package a process plugin's executable is
-    // run from, so that setting the plugin up again gets a fresh copy of it
-    if let Some(package_dir) = read_meta(&hash, &self.environment).and_then(|meta| self.npm_executable_package_dir(&meta)) {
+    // run from, so that setting the plugin up again gets a fresh copy of it,
+    // which it can't when it may not be downloaded
+    if self.auto_install.allows_download(PluginKind::Process)
+      && let Some(package_dir) = read_meta(&hash, &self.environment).and_then(|meta| self.npm_executable_package_dir(&meta))
+    {
       npm_resolution::remove_npm_package_dir(&package_dir, &self.environment);
     }
     remove_entry(&hash, &self.environment);
@@ -564,12 +568,11 @@ where
       .ok_or_else(|| anyhow::anyhow!("Expected local path for npm node_modules plugin"))?
       .clone();
 
-    let (cache_key, hash, _setup_guard) = match self.lookup_or_lock(&source_reference.path_source).await? {
+    let executable_path = pre_resolved_executable.as_ref().map(|executable| executable.executable_path.as_path());
+    let (cache_key, hash, _setup_guard) = match self.lookup_or_lock_with_executable(&source_reference.path_source, executable_path).await? {
       CacheLookup::Hit(item) => return Ok(item),
       CacheLookup::Miss { cache_key, hash, guard } => (cache_key, hash, guard),
     };
-
-    self.ensure_can_set_up(source_reference)?;
 
     // stamp the source file *before* reading it, so an edit during our read is
     // caught next run (the stored stamp predates the bytes we compile).
@@ -579,12 +582,9 @@ where
       .plugin_kind()
       .ok_or_else(|| anyhow::anyhow!("Could not determine plugin kind for {}", source_reference.display()))?;
 
-    // for npm-resolved process plugins the per-platform binary comes from the
-    // npm registry (verified against plugin.json's checksum), so the plugin
-    // file's bytes alone fully determine the cached output. For process plugins
-    // whose per-platform reference points to a *local* archive (relative path /
-    // file://), `build_local_stamps` also stamps that archive so editing it
-    // invalidates the cache.
+    // for a process plugin, `build_local_stamps` also stamps its per-platform
+    // executable (or the archive it's in), so that a change to it (ex. the
+    // package manager updating it) invalidates the cache.
     let local_stamps = self.build_local_stamps(
       primary_stamp,
       &source_reference.path_source,
@@ -712,14 +712,21 @@ where
   /// the invariant that the lock key matches the key the entry is stored under.
   /// On `Miss` the returned guard must be held for the duration of the setup.
   async fn lookup_or_lock(&self, source: &PathSource) -> Result<CacheLookup<TEnvironment>> {
+    self.lookup_or_lock_with_executable(source, None).await
+  }
+
+  /// Like `lookup_or_lock`, but with the executable that a process plugin in
+  /// node_modules resolves to there, which is a miss when the entry was set up
+  /// with another one.
+  async fn lookup_or_lock_with_executable(&self, source: &PathSource, node_modules_executable: Option<&Path>) -> Result<CacheLookup<TEnvironment>> {
     let cache_key = self.compute_cache_key(source)?;
     let hash = entry_hash(&cache_key, &self.environment);
-    if let Some(item) = self.cached_item(source, &hash, &cache_key) {
+    if let Some(item) = self.cached_item(source, &hash, &cache_key, node_modules_executable) {
       return Ok(CacheLookup::Hit(item));
     }
     let guard = self.fs_locks.lock(source).await;
     // re-check after acquiring the lock in case another process just set it up
-    if let Some(item) = self.cached_item(source, &hash, &cache_key) {
+    if let Some(item) = self.cached_item(source, &hash, &cache_key, node_modules_executable) {
       return Ok(CacheLookup::Hit(item));
     }
     Ok(CacheLookup::Miss { cache_key, hash, guard })
@@ -739,20 +746,24 @@ where
       local_stamps,
     } = options;
     self.environment.mk_dir_all(plugins_dir(&self.environment))?;
-    let (npm_executable_sub_path, npm_executable_checksum) = match &pre_resolved_executable {
-      Some(executable) => (
-        Some(
-          executable
+    let mut npm_executable_sub_path = None;
+    let mut npm_executable_checksum = None;
+    let mut node_modules_executable_path = None;
+    if let Some(executable) = &pre_resolved_executable {
+      match &executable.location {
+        NpmExecutableLocation::NpmCache { tarball_checksum } => {
+          let sub_path = executable
             .executable_path
             .strip_prefix(npm_cache_dir(&self.environment))
-            .context("Internal error: expected the process plugin's executable to be in the npm cache")?
-            .to_string_lossy()
-            .into_owned(),
-        ),
-        Some(executable.tarball_checksum.clone()),
-      ),
-      None => (None, None),
-    };
+            .context("Internal error: expected the process plugin's executable to be in the npm cache")?;
+          npm_executable_sub_path = Some(sub_path.to_string_lossy().into_owned());
+          npm_executable_checksum = Some(tarball_checksum.clone());
+        }
+        NpmExecutableLocation::NodeModules => {
+          node_modules_executable_path = Some(executable.executable_path.to_string_lossy().into_owned());
+        }
+      }
+    }
     let dest = SetupPluginDest {
       wasm_file_path: wasm_artifact_path(hash, &self.environment),
       process_dir_path: process_dir_path(hash, &self.environment),
@@ -778,6 +789,7 @@ where
       executable_sub_path: setup_result.executable_sub_path,
       npm_executable_sub_path,
       npm_executable_checksum,
+      node_modules_executable_path,
       local_stamps,
       config_file_matching: Vec::new(),
     };
@@ -795,8 +807,11 @@ where
   /// Reads the cached entry for `hash`, validating it belongs to `cache_key`
   /// (collision guard) and, for local sources, that the stamped source files
   /// are unchanged. Returns `None` on any miss.
-  fn cached_item(&self, source: &PathSource, hash: &str, cache_key: &str) -> Option<PluginCacheItem> {
+  fn cached_item(&self, source: &PathSource, hash: &str, cache_key: &str, node_modules_executable: Option<&Path>) -> Option<PluginCacheItem> {
     let meta = self.cached_meta(source, hash, cache_key)?;
+    if meta.node_modules_executable_path.as_deref().map(Path::new) != node_modules_executable {
+      return None;
+    }
     let file_path = meta.artifact_file_path(hash, &self.environment);
     Some(PluginCacheItem {
       file_path,
@@ -856,9 +871,9 @@ where
 
   /// Builds the change-detection stamps for a local source from a `primary`
   /// stamp captured *before* its bytes were read (see the call sites). For a
-  /// process plugin whose per-platform archive is a *local* file, the archive is
-  /// stamped too. Returns `None` if `primary` is absent (the file couldn't be
-  /// stat'd), which forces a re-setup next time.
+  /// process plugin whose per-platform archive is a *local* file or whose
+  /// executable is in node_modules, that's stamped too. Returns `None` if a file
+  /// that needs a stamp couldn't be stat'd, which forces a re-setup next time.
   fn build_local_stamps(
     &self,
     primary: Option<LocalStamp>,
@@ -868,12 +883,21 @@ where
     pre_resolved_executable: Option<&npm_resolution::PreResolvedProcessPluginExecutable>,
   ) -> Option<Vec<LocalStamp>> {
     let mut stamps = vec![primary?];
-    if plugin_kind == PluginKind::Process
-      && pre_resolved_executable.is_none()
-      && let Some(archive_path) = self.resolve_local_per_platform_archive_path(source, plugin_bytes)
-      && let Some(stamp) = self.stamp_in_dir_for(&archive_path, source.maybe_local_path().and_then(|path| path.as_ref().parent()))
-    {
-      stamps.push(stamp);
+    let plugin_dir = source.maybe_local_path().and_then(|path| path.as_ref().parent());
+    match pre_resolved_executable {
+      Some(executable) => match executable.location {
+        NpmExecutableLocation::NodeModules => stamps.push(self.stamp_in_dir_for(&executable.executable_path, plugin_dir)?),
+        // what's in the npm cache is checked by its checksum instead
+        NpmExecutableLocation::NpmCache { .. } => {}
+      },
+      None => {
+        if plugin_kind == PluginKind::Process
+          && let Some(archive_path) = self.resolve_local_per_platform_archive_path(source, plugin_bytes)
+          && let Some(stamp) = self.stamp_in_dir_for(&archive_path, plugin_dir)
+        {
+          stamps.push(stamp);
+        }
+      }
     }
     Some(stamps)
   }
@@ -1087,6 +1111,7 @@ mod test {
       executable_sub_path: None,
       npm_executable_sub_path: None,
       npm_executable_checksum: None,
+      node_modules_executable_path: None,
       local_stamps: None,
       config_file_matching: Vec::new(),
     }
@@ -1522,13 +1547,15 @@ mod test {
     let stamps_v2 = stamps(PluginKind::Process, None);
     assert_ne!(stamps_v1, stamps_v2);
 
-    // with a pre_resolved_executable the per-platform archive comes from npm, so
+    // with an executable in the npm cache the per-platform archive comes from npm, so
     // the local file on disk is irrelevant and is not stamped
     let dummy_executable = npm_resolution::PreResolvedProcessPluginExecutable {
       name: "p".to_string(),
       version: "0.1.0".to_string(),
       executable_path: PathBuf::new(),
-      tarball_checksum: String::new(),
+      location: NpmExecutableLocation::NpmCache {
+        tarball_checksum: String::new(),
+      },
     };
     assert_eq!(stamps(PluginKind::Process, Some(&dummy_executable)).len(), 1);
 

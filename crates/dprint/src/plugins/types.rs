@@ -43,6 +43,12 @@ impl PluginSourceReference {
     }
   }
 
+  /// Whether the plugin is an npm package that's resolved from node_modules,
+  /// which is one without a version.
+  pub fn is_from_node_modules(&self) -> bool {
+    matches!(&self.path_source, PathSource::Npm(npm_source) if npm_source.specifier.version.is_none())
+  }
+
   pub fn without_checksum(&self) -> PluginSourceReference {
     PluginSourceReference {
       path_source: self.path_source.clone(),

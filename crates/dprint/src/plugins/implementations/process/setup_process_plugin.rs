@@ -29,7 +29,7 @@ fn get_plugin_executable_file_name(plugin_name: &str) -> String {
 /// Takes a url or file path and extracts the plugin into `dest_dir_path`.
 /// Returns the executable file path once complete.
 /// If `pre_resolved_executable` is provided (npm-installed process plugins), the
-/// executable is run in place from its per-platform package in the npm cache
+/// executable is run in place from its per-platform npm package
 /// and nothing is extracted. Otherwise the reference inside `plugin_file_bytes`
 /// is fetched as a zip and extracted, which is staged in a sibling temp dir and
 /// renamed into place so a crash mid-extract can't leave a half-populated cache.

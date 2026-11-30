@@ -231,7 +231,7 @@ noproxy=npm.mycorp.com,localhost
 A process plugin's `plugin.json` lists per-platform binaries; for npm-installed process plugins the `reference` field must be one of:
 
 - a relative path (`"./bin.zip"`) or `file:///…` URL — resolved against the plugin.json's directory inside the npm package. This is the simplest layout: ship `plugin.json` and `bin.zip` together in one npm package.
-- an `npm:` specifier — used when the per-platform binary lives in a separate npm package (e.g., the manifest references `npm:@scope/foo-linux-x86_64@1.0.0/plugin.zip` and the dep is installed alongside via npm `optionalDependencies`).
+- an `npm:` specifier — used when the per-platform binary lives in a separate npm package (e.g., the manifest references `npm:@scope/foo-linux-x86_64@1.0.0/plugin`, where `plugin` is the executable in that package). List these packages in the plugin package's `optionalDependencies` so that package managers install the one for the current platform.
 
 `http://` and `https://` references are rejected for npm-installed process plugins. The whole point of installing via npm is to avoid surprise network fetches at format time, so the binary must come from the npm package(s) you already installed.
 

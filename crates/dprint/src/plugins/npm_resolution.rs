@@ -117,7 +117,7 @@ pub struct NpmResolvedPlugin {
   /// can resolve relative URLs against the package directory.
   pub local_path: PathSource,
   /// For npm-resolved process plugins, the executable in the per-platform
-  /// package that `setup_process_plugin` runs in place from the npm cache.
+  /// package that `setup_process_plugin` runs in place.
   pub pre_resolved_executable: Option<PreResolvedProcessPluginExecutable>,
   /// The plugin file path within the package — the same as `specifier.path`,
   /// except when the path was detected (pathless `dprint add`), in which case
@@ -128,16 +128,22 @@ pub struct NpmResolvedPlugin {
   pub tarball_checksum: Option<String>,
 }
 
-/// The executable of a process plugin in a per-platform npm package that's
-/// been extracted in the npm cache and had its tarball's checksum verified
-/// against the plugin.json's. The executable is run in place, so it sits
-/// alongside anything else the package ships.
+/// The executable of a process plugin in a per-platform npm package, which is
+/// run in place so it sits alongside anything else the package ships.
 pub struct PreResolvedProcessPluginExecutable {
   pub name: String,
   pub version: String,
   pub executable_path: PathBuf,
-  /// Checksum of the per-platform package's tarball from the plugin.json.
-  pub tarball_checksum: String,
+  /// Where the per-platform package is.
+  pub location: NpmExecutableLocation,
+}
+
+pub enum NpmExecutableLocation {
+  /// Extracted in the npm cache from the tarball with this checksum, which was
+  /// verified against the plugin.json's.
+  NpmCache { tarball_checksum: String },
+  /// Installed by a package manager, which is trusted as-is.
+  NodeModules,
 }
 
 /// Information about the latest published version of an npm-distributed plugin.
@@ -605,7 +611,7 @@ pub async fn resolve_npm_from_registry(options: ResolveNpmRegistryOptions<'_>, e
   // verify its checksum (same flow as the node_modules path). File/relative
   // references resolve against the extract dir via the standard setup flow.
   let pre_resolved_executable = if plugin_kind == PluginKind::Process {
-    try_resolve_process_plugin_per_platform_executable(&plugin_bytes, config_dir, AutoInstall::Always, environment).await?
+    resolve_process_plugin_executable_from_registry(&plugin_bytes, config_dir, environment).await?
   } else {
     None
   };
@@ -621,10 +627,10 @@ pub async fn resolve_npm_from_registry(options: ResolveNpmRegistryOptions<'_>, e
 }
 
 /// Resolves an npm plugin from node_modules (unversioned specifier). For
-/// process plugins, the per-platform binary referenced by plugin.json is
-/// fetched from the npm registry (not node_modules), since the checksum
-/// inside plugin.json covers the per-platform tarball — see
-/// `try_resolve_process_plugin_per_platform_executable`.
+/// process plugins, the per-platform package referenced by plugin.json is
+/// resolved from node_modules too and only otherwise from the npm registry. What's
+/// in node_modules isn't verified because how the package manager set it up is
+/// trusted.
 pub async fn resolve_npm_from_node_modules(
   specifier: &NpmSpecifier,
   config_dir: &Path,
@@ -656,7 +662,12 @@ pub async fn resolve_npm_from_node_modules(
     .with_context(|| format!("Failed to read {}", canonical.display()))?;
 
   let pre_resolved_executable = if specifier.plugin_kind() == PluginKind::Process {
-    try_resolve_process_plugin_per_platform_executable(&plugin_bytes, Some(config_dir), auto_install, environment).await?
+    // from the plugin file's real path like node does, which is where a package
+    // manager that symlinks packages (ex. pnpm) has the package's dependencies
+    let plugin_dir = canonical
+      .parent()
+      .context("Internal error: expected the plugin file to have a parent directory")?;
+    resolve_process_plugin_executable_from_node_modules(&plugin_bytes, plugin_dir.as_ref(), config_dir, auto_install, environment).await?
   } else {
     None
   };
@@ -816,53 +827,45 @@ fn npm_specifier_with_path(specifier: &NpmSpecifier, path: &str) -> String {
   .display()
 }
 
-/// Reads a process plugin manifest (plugin.json) and, if the platform-specific
-/// reference is an `npm:` specifier, ensures the per-platform package is
-/// extracted in the npm cache and verifies its tarball's SHA-256 against the
-/// plugin.json checksum. The path of the executable in that directory is
-/// handed back to `setup_process_plugin`, which runs it in place — the whole
-/// package is extracted (not just the named binary) so the executable can
-/// sit alongside any DLLs / data files it ships.
+/// Gets the executable of a process plugin from the npm registry when its
+/// manifest (plugin.json) references a per-platform npm package. The package is
+/// extracted in the npm cache and its tarball's SHA-256 is verified against the
+/// plugin.json checksum. The whole package is extracted (not just the named
+/// binary) so the executable can sit alongside any DLLs / data files it ships.
 ///
-/// Returns `None` for in-package relative references so the caller falls back
-/// to the standard flow (resolved against plugin.json's directory). Network
-/// (`http(s)://`), `file://`, absolute, home (`~/`), and parent-escaping
-/// (`..`) references are rejected so an npm-installed plugin can't silently
-/// fetch from the network or reach a file outside its own package — see
-/// [`bail_if_disallowed_reference`].
-async fn try_resolve_process_plugin_per_platform_executable(
+/// Returns `None` for an in-package reference (see [`NpmExecutableReference::parse`]).
+async fn resolve_process_plugin_executable_from_registry(
   plugin_json_bytes: &[u8],
   config_dir: Option<&Path>,
-  auto_install: AutoInstall,
   environment: &impl Environment,
 ) -> Result<Option<PreResolvedProcessPluginExecutable>> {
-  use crate::plugins::implementations::get_process_plugin_os_path;
-  use crate::plugins::implementations::parse_process_plugin_file;
-
-  let plugin_file = parse_process_plugin_file(plugin_json_bytes).context("Failed to parse process plugin manifest (plugin.json)")?;
-  let os_path = get_process_plugin_os_path(&plugin_file, environment)?;
-
-  if !os_path.reference.starts_with("npm:") {
-    bail_if_disallowed_reference(&plugin_file.name, &os_path.reference)?;
-    return Ok(None);
+  match NpmExecutableReference::parse(plugin_json_bytes, environment)? {
+    Some(reference) => Ok(Some(get_npm_cache_executable(reference, config_dir, environment).await?)),
+    None => Ok(None),
   }
+}
 
-  let parsed = crate::utils::parse_npm_specifier(&os_path.reference)?;
-  let name = &parsed.specifier.name;
-  let version = parsed
-    .specifier
-    .version
-    .as_deref()
-    .ok_or_else(|| anyhow::anyhow!("npm reference in plugin '{}' must include a version: {}", plugin_file.name, os_path.reference,))?;
+/// Gets the executable of a process plugin from the npm cache, downloading its
+/// package from the registry when it's not there.
+async fn get_npm_cache_executable(
+  reference: NpmExecutableReference,
+  config_dir: Option<&Path>,
+  environment: &impl Environment,
+) -> Result<PreResolvedProcessPluginExecutable> {
+  let name = &reference.specifier.name;
+  let version = reference.specifier.version.as_deref().ok_or_else(|| {
+    anyhow::anyhow!(
+      "npm reference in plugin '{}' must include a version: {}",
+      reference.plugin_name,
+      reference.specifier.display(),
+    )
+  })?;
 
   let registry = resolve_registry_for_package(name, config_dir, environment)?;
-  if !auto_install.allows_download(PluginKind::Process) && !is_npm_package_extracted(name, version, &registry, environment) {
-    return Err(not_installed_error());
-  }
   let package = ensure_npm_package_extracted(name, version, &registry, environment)
     .await
-    .with_context(|| format!("Resolving npm dependency for process plugin '{}'", plugin_file.name))?;
-  if package.tarball_checksum != os_path.checksum {
+    .with_context(|| format!("Resolving npm dependency for process plugin '{}'", reference.plugin_name))?;
+  if package.tarball_checksum != reference.checksum {
     // don't keep what couldn't be verified so that it's downloaded again next time
     remove_npm_package_dir(&package.dir, environment);
     bail!(
@@ -871,31 +874,141 @@ async fn try_resolve_process_plugin_per_platform_executable(
         "The tarball's contents don't match the expected SHA-256.\n\n",
         "The checksum did not match the expected checksum.\n\nActual: {}\nExpected: {}"
       ),
-      plugin_file.name,
+      reference.plugin_name,
       name,
       version,
       package.tarball_checksum,
-      os_path.checksum,
+      reference.checksum,
     );
   }
 
-  let executable_path = package.dir.join(&parsed.specifier.path);
+  let executable_path = package.dir.join(&reference.specifier.path);
   if !environment.path_is_file(&executable_path) {
     bail!(
       "npm package {}@{} for {} did not contain the executable at the path given by the plugin.json reference ({}).",
       name,
       version,
-      plugin_file.name,
-      parsed.specifier.path,
+      reference.plugin_name,
+      reference.specifier.path,
     );
   }
 
-  Ok(Some(PreResolvedProcessPluginExecutable {
-    tarball_checksum: os_path.checksum.clone(),
-    name: plugin_file.name,
-    version: plugin_file.version,
+  Ok(PreResolvedProcessPluginExecutable {
+    name: reference.plugin_name,
+    version: reference.plugin_version,
     executable_path,
+    location: NpmExecutableLocation::NpmCache {
+      tarball_checksum: reference.checksum,
+    },
+  })
+}
+
+/// Finds the executable of a process plugin in node_modules when its manifest
+/// (plugin.json) references a per-platform npm package, which is resolved like
+/// node does from the directory of the plugin.json. How node_modules is set up
+/// is trusted, so the version and checksum in the plugin.json aren't used.
+///
+/// The package might not be there (ex. the package manager was told to omit
+/// optional dependencies or it's for another architecture that can be emulated),
+/// in which case it's from the npm registry and verified with the checksum.
+///
+/// Returns `None` for an in-package reference (see [`NpmExecutableReference::parse`]).
+async fn resolve_process_plugin_executable_from_node_modules(
+  plugin_json_bytes: &[u8],
+  plugin_dir: &Path,
+  config_dir: &Path,
+  auto_install: AutoInstall,
+  environment: &impl Environment,
+) -> Result<Option<PreResolvedProcessPluginExecutable>> {
+  let Some(reference) = NpmExecutableReference::parse(plugin_json_bytes, environment)? else {
+    return Ok(None);
+  };
+  let name = &reference.specifier.name;
+  let Some(package_dir) = find_package_in_node_modules(name, plugin_dir, environment)? else {
+    let message = format!(
+      concat!(
+        "Could not find {} in node_modules, which has the executable of process plugin '{}' for this platform. ",
+        "Make sure the optional dependencies of the plugin's package are installed. Failed getting it from the npm registry"
+      ),
+      name, reference.plugin_name,
+    );
+    if !auto_install.allows_download(PluginKind::Process) && !reference.is_in_npm_cache(config_dir, environment)? {
+      return Err(not_installed_error().context(message));
+    }
+    return Ok(Some(get_npm_cache_executable(reference, Some(config_dir), environment).await.context(message)?));
+  };
+  let executable_path = package_dir.join(&reference.specifier.path);
+  // IMPORTANT: Check this before looking it up because a file in the package may
+  // be on another machine (see `find_package_in_node_modules`).
+  environment
+    .download_policy()
+    .ensure_allows_path(environment, &executable_path, Some(plugin_dir))?;
+  let Some(executable_path) = environment
+    .canonicalize(&executable_path)
+    .ok()
+    .map(|path| path.into_path_buf())
+    .filter(|path| environment.path_is_file(path))
+  else {
+    bail!(
+      "{} for {} did not contain the executable at the path given by the plugin.json reference ({}).",
+      package_dir.display(),
+      reference.plugin_name,
+      reference.specifier.path,
+    );
+  };
+
+  Ok(Some(PreResolvedProcessPluginExecutable {
+    name: reference.plugin_name,
+    version: reference.plugin_version,
+    executable_path,
+    location: NpmExecutableLocation::NodeModules,
   }))
+}
+
+/// A process plugin manifest's (plugin.json) reference to the npm package that
+/// has the executable for the current platform.
+struct NpmExecutableReference {
+  plugin_name: String,
+  plugin_version: String,
+  specifier: NpmSpecifier,
+  /// Checksum of the npm package's tarball.
+  checksum: String,
+}
+
+impl NpmExecutableReference {
+  /// Returns `None` for in-package relative references so the caller falls back
+  /// to the standard flow (resolved against plugin.json's directory). Network
+  /// (`http(s)://`), `file://`, absolute, home (`~/`), and parent-escaping
+  /// (`..`) references are rejected so an npm-installed plugin can't silently
+  /// fetch from the network or reach a file outside its own package — see
+  /// [`bail_if_disallowed_reference`].
+  fn parse(plugin_json_bytes: &[u8], environment: &impl Environment) -> Result<Option<Self>> {
+    use crate::plugins::implementations::get_process_plugin_os_path;
+    use crate::plugins::implementations::parse_process_plugin_file;
+
+    let plugin_file = parse_process_plugin_file(plugin_json_bytes).context("Failed to parse process plugin manifest (plugin.json)")?;
+    let os_path = get_process_plugin_os_path(&plugin_file, environment)?;
+
+    if !os_path.reference.starts_with("npm:") {
+      bail_if_disallowed_reference(&plugin_file.name, &os_path.reference)?;
+      return Ok(None);
+    }
+
+    Ok(Some(NpmExecutableReference {
+      specifier: crate::utils::parse_npm_specifier(&os_path.reference)?.specifier,
+      checksum: os_path.checksum.clone(),
+      plugin_name: plugin_file.name,
+      plugin_version: plugin_file.version,
+    }))
+  }
+
+  fn is_in_npm_cache(&self, config_dir: &Path, environment: &impl Environment) -> Result<bool> {
+    let Some(version) = &self.specifier.version else {
+      return Ok(false);
+    };
+    let registry = resolve_registry_for_package(&self.specifier.name, Some(config_dir), environment)?;
+    Ok(is_npm_package_extracted(&self.specifier.name, version, &registry, environment))
+  }
 }
 
 /// Fetches the tarball of `name@version` from `registry`.
@@ -3454,7 +3567,7 @@ mod tests {
   }
 
   /// Stages an npm registry tarball at the default registry so
-  /// `try_resolve_process_plugin_per_platform_executable` can fetch it. Returns
+  /// `resolve_process_plugin_executable_from_registry` can fetch it. Returns
   /// the tarball's SHA-256 so callers can plug it into plugin.json.
   fn stage_per_platform_npm_package(environment: &crate::environment::TestEnvironment, name: &str, version: &str, files: &[(&str, &[u8])]) -> String {
     let tarball = create_test_tarball(files);
@@ -3469,41 +3582,38 @@ mod tests {
     checksum
   }
 
-  #[tokio::test]
-  async fn resolve_npm_from_node_modules_process_plugin_aarch64_falls_back_to_x86_64() {
-    // a process plugin manifest that only ships linux-x86_64 should still
-    // resolve on linux/aarch64 — matches the HTTPS path's behavior.
-    use crate::environment::TestEnvironment;
-    let environment = TestEnvironment::new();
-    environment.set_os("linux");
-    environment.set_cpu_arch("aarch64");
-
-    // the per-platform package ships the executable inside its tarball.
-    // The checksum in plugin.json is the tarball's SHA-256, not the binary's.
-    let tarball_checksum = stage_per_platform_npm_package(&environment, "foo-linux-x86_64", "1.0.0", &[("package/foo", b"fake-binary-contents")]);
-
-    // the manifest only lists linux-x86_64; the aarch64 host should still resolve it
-    let manifest = serde_json::json!({
+  fn process_plugin_manifest(reference: &str, checksum: &str) -> Vec<u8> {
+    serde_json::json!({
       "schemaVersion": 2,
       "name": "foo",
       "version": "1.0.0",
-      "linux-x86_64": {
-        "reference": "npm:foo-linux-x86_64@1.0.0/foo",
-        "checksum": tarball_checksum,
-      },
-    });
-    environment.mk_dir_all("/node_modules/foo").unwrap();
-    environment.write_file("/node_modules/foo/plugin.json", &manifest.to_string()).unwrap();
+      "linux-x86_64": { "reference": reference, "checksum": checksum },
+    })
+    .to_string()
+    .into_bytes()
+  }
 
-    let specifier = NpmSpecifier {
-      name: "foo".to_string(),
-      version: None,
-      path: "plugin.json".to_string(),
-    };
-    let resolved = resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment)
+  fn linux_environment(cpu_arch: &str) -> crate::environment::TestEnvironment {
+    let environment = crate::environment::TestEnvironment::new();
+    environment.set_os("linux");
+    environment.set_cpu_arch(cpu_arch);
+    environment
+  }
+
+  #[tokio::test]
+  async fn process_plugin_executable_from_registry_aarch64_falls_back_to_x86_64() {
+    // a process plugin manifest that only ships linux-x86_64 should still
+    // resolve on linux/aarch64 — matches the HTTPS path's behavior.
+    let environment = linux_environment("aarch64");
+    // the per-platform package ships the executable inside its tarball.
+    // The checksum in plugin.json is the tarball's SHA-256, not the binary's.
+    let tarball_checksum = stage_per_platform_npm_package(&environment, "foo-linux-x86_64", "1.0.0", &[("package/foo", b"fake-binary-contents")]);
+    let manifest = process_plugin_manifest("npm:foo-linux-x86_64@1.0.0/foo", &tarball_checksum);
+
+    let executable = resolve_process_plugin_executable_from_registry(&manifest, None, &environment)
       .await
+      .unwrap()
       .unwrap();
-    let executable = resolved.pre_resolved_executable.expect("process plugin should have a pre-resolved executable");
     assert_eq!(executable.name, "foo");
     assert_eq!(executable.version, "1.0.0");
     // the executable is in the per-platform package extracted in the npm cache
@@ -3515,32 +3625,14 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn resolve_npm_from_node_modules_process_plugin_verifies_per_platform_checksum() {
-    use crate::environment::TestEnvironment;
-    let environment = TestEnvironment::new();
-    environment.set_os("linux");
-    environment.set_cpu_arch("x86_64");
+  async fn process_plugin_executable_from_registry_verifies_checksum() {
+    let environment = linux_environment("x86_64");
     let tarball_checksum = stage_per_platform_npm_package(&environment, "foo-linux-x86_64", "1.0.0", &[("package/foo", b"fake-binary-contents")]);
-    let manifest = serde_json::json!({
-      "schemaVersion": 2,
-      "name": "foo",
-      "version": "1.0.0",
-      "linux-x86_64": {
-        "reference": "npm:foo-linux-x86_64@1.0.0/foo",
-        "checksum": "wrong",
-      },
-    });
-    environment.mk_dir_all("/node_modules/foo").unwrap();
-    environment.write_file("/node_modules/foo/plugin.json", &manifest.to_string()).unwrap();
-    let specifier = NpmSpecifier {
-      name: "foo".to_string(),
-      version: None,
-      path: "plugin.json".to_string(),
-    };
+    let manifest = process_plugin_manifest("npm:foo-linux-x86_64@1.0.0/foo", "wrong");
 
     // errors on the download and also when the package is already in the npm cache
     for _ in 0..2 {
-      let err = resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment)
+      let err = resolve_process_plugin_executable_from_registry(&manifest, None, &environment)
         .await
         .err()
         .unwrap();
@@ -3555,6 +3647,213 @@ mod tests {
           tarball_checksum
         ),
       );
+    }
+  }
+
+  #[tokio::test]
+  async fn process_plugin_executable_from_registry_rejects_unversioned_reference() {
+    // plugin.json must pin a version for its per-platform npm reference —
+    // we need a specific tarball to verify against the checksum.
+    let environment = linux_environment("x86_64");
+    let manifest = process_plugin_manifest("npm:foo-linux-x86_64/foo", &"0".repeat(64));
+    let err = resolve_process_plugin_executable_from_registry(&manifest, None, &environment)
+      .await
+      .err()
+      .unwrap();
+    assert_eq!(
+      err.to_string(),
+      "npm reference in plugin 'foo' must include a version: npm:foo-linux-x86_64/foo"
+    );
+  }
+
+  #[tokio::test]
+  async fn process_plugin_executable_from_node_modules_resolves_like_node() {
+    struct Case {
+      description: &'static str,
+      /// Each one's original path and the symlink to it.
+      symlinks: &'static [(&'static str, &'static str)],
+      plugin_dir: &'static str,
+      executables: &'static [&'static str],
+      config_dir: &'static str,
+      expected: &'static str,
+    }
+
+    let cases = [
+      Case {
+        description: "hoisted",
+        symlinks: &[],
+        plugin_dir: "/repo/node_modules/foo",
+        executables: &["/repo/node_modules/@foo/linux/bin/foo"],
+        config_dir: "/repo",
+        expected: "/repo/node_modules/@foo/linux/bin/foo",
+      },
+      Case {
+        description: "nested is preferred over hoisted",
+        symlinks: &[],
+        plugin_dir: "/repo/node_modules/foo",
+        executables: &[
+          "/repo/node_modules/@foo/linux/bin/foo",
+          "/repo/node_modules/foo/node_modules/@foo/linux/bin/foo",
+        ],
+        config_dir: "/repo",
+        expected: "/repo/node_modules/foo/node_modules/@foo/linux/bin/foo",
+      },
+      Case {
+        description: "from where the plugin is and not the config file",
+        symlinks: &[],
+        plugin_dir: "/repo/node_modules/foo",
+        executables: &["/repo/node_modules/@foo/linux/bin/foo", "/repo/packages/a/node_modules/@foo/linux/bin/foo"],
+        config_dir: "/repo/packages/a",
+        expected: "/repo/node_modules/@foo/linux/bin/foo",
+      },
+      Case {
+        description: "pnpm",
+        symlinks: &[
+          ("/repo/node_modules/.pnpm/foo@1.0.0/node_modules/foo", "/repo/node_modules/foo"),
+          (
+            "/repo/node_modules/.pnpm/@foo+linux@1.0.0/node_modules/@foo/linux",
+            "/repo/node_modules/.pnpm/foo@1.0.0/node_modules/@foo/linux",
+          ),
+        ],
+        plugin_dir: "/repo/node_modules/.pnpm/foo@1.0.0/node_modules/foo",
+        executables: &["/repo/node_modules/.pnpm/@foo+linux@1.0.0/node_modules/@foo/linux/bin/foo"],
+        config_dir: "/repo",
+        expected: "/repo/node_modules/.pnpm/@foo+linux@1.0.0/node_modules/@foo/linux/bin/foo",
+      },
+    ];
+
+    for case in cases {
+      let environment = linux_environment("x86_64");
+      // neither the version nor the checksum need to match
+      let manifest = process_plugin_manifest("npm:@foo/linux@9.9.9/bin/foo", "wrong");
+      environment.mk_dir_all(case.plugin_dir).unwrap();
+      environment.write_file_bytes(Path::new(case.plugin_dir).join("plugin.json"), &manifest).unwrap();
+      for executable in case.executables {
+        environment.mk_dir_all(Path::new(executable).parent().unwrap()).unwrap();
+        environment.write_file(executable, "executable").unwrap();
+      }
+      environment.mk_dir_all(case.config_dir).unwrap();
+      for (original, link) in case.symlinks {
+        environment.add_canonical_symlink(link, original);
+      }
+
+      let specifier = NpmSpecifier {
+        name: "foo".to_string(),
+        version: None,
+        path: "plugin.json".to_string(),
+      };
+      let resolved = resolve_npm_from_node_modules(&specifier, Path::new(case.config_dir), AutoInstall::Never, &environment)
+        .await
+        .unwrap();
+      let executable = resolved.pre_resolved_executable.unwrap();
+      assert_eq!(executable.executable_path, PathBuf::from(case.expected), "{}", case.description);
+      assert_eq!(executable.name, "foo");
+      assert_eq!(executable.version, "1.0.0");
+      assert!(matches!(executable.location, NpmExecutableLocation::NodeModules));
+    }
+  }
+
+  #[tokio::test]
+  async fn process_plugin_executable_from_node_modules_falls_back_to_registry() {
+    const PACKUMENT_URL: &str = "https://registry.npmjs.org/foo-linux";
+    let environment = linux_environment("x86_64");
+    environment.mk_dir_all("/node_modules/foo").unwrap();
+    let checksum = stage_per_platform_npm_package(&environment, "foo-linux", "1.0.0", &[("package/foo", b"contents")]);
+    let resolve = async |reference: &str, checksum: &str, auto_install: AutoInstall| {
+      resolve_process_plugin_executable_from_node_modules(
+        &process_plugin_manifest(reference, checksum),
+        Path::new("/node_modules/foo"),
+        Path::new("/"),
+        auto_install,
+        &environment,
+      )
+      .await
+      .map(|executable| executable.unwrap())
+    };
+    let message = concat!(
+      "Could not find foo-linux in node_modules, which has the executable of process plugin 'foo' for this platform. ",
+      "Make sure the optional dependencies of the plugin's package are installed. Failed getting it from the npm registry: "
+    );
+    const REFERENCE: &str = "npm:foo-linux@1.0.0/foo";
+
+    // only downloaded when that's allowed
+    for auto_install in [AutoInstall::Never, AutoInstall::Wasm] {
+      let err = resolve(REFERENCE, &checksum, auto_install).await.err().unwrap();
+      assert_eq!(format!("{:#}", err), format!("{}{}", message, not_installed_error()));
+    }
+    assert_eq!(environment.remote_file_request_count(PACKUMENT_URL), 0);
+
+    // it's verified because it's not from node_modules
+    let err = resolve(REFERENCE, "wrong", AutoInstall::Always).await.err().unwrap();
+    assert!(format!("{:#}", err).starts_with(message), "{:#}", err);
+    assert!(format!("{:#}", err).contains("Invalid checksum for npm package foo-linux@1.0.0"), "{:#}", err);
+    let err = resolve("npm:foo-linux/foo", &checksum, AutoInstall::Always).await.err().unwrap();
+    assert!(format!("{:#}", err).contains("must include a version"), "{:#}", err);
+    // the version isn't known, so it can't be in the cache
+    let err = resolve("npm:foo-linux/foo", &checksum, AutoInstall::Never).await.err().unwrap();
+    assert_eq!(format!("{:#}", err), format!("{}{}", message, not_installed_error()));
+
+    // then the cached one is used without downloading it
+    for auto_install in [AutoInstall::Always, AutoInstall::Wasm, AutoInstall::Never] {
+      let executable = resolve(REFERENCE, &checksum, auto_install).await.unwrap();
+      assert_eq!(
+        executable.executable_path,
+        environment.get_cache_dir().join("npm/registry.npmjs.org/foo-linux@1.0.0/foo")
+      );
+      assert!(matches!(executable.location, NpmExecutableLocation::NpmCache { tarball_checksum } if tarball_checksum == checksum));
+    }
+    // once for the wrong checksum, which isn't kept, and once after
+    assert_eq!(environment.remote_file_request_count(PACKUMENT_URL), 2);
+
+    // until it's in node_modules
+    environment.mk_dir_all("/node_modules/foo-linux").unwrap();
+    environment.write_file("/node_modules/foo-linux/foo", "contents").unwrap();
+    let executable = resolve(REFERENCE, &checksum, AutoInstall::Always).await.unwrap();
+    assert_eq!(executable.executable_path, PathBuf::from("/node_modules/foo-linux/foo"));
+    assert!(matches!(executable.location, NpmExecutableLocation::NodeModules));
+
+    // which is trusted to have the executable
+    environment.remove_file("/node_modules/foo-linux/foo").unwrap();
+    let err = resolve(REFERENCE, &checksum, AutoInstall::Always).await.err().unwrap();
+    assert_eq!(
+      err.to_string(),
+      format!(
+        "{} for foo did not contain the executable at the path given by the plugin.json reference (foo).",
+        Path::new("/node_modules").join("foo-linux").display()
+      )
+    );
+
+    // doesn't escape the package
+    environment.write_file("/node_modules/other", "").unwrap();
+    for reference in [
+      "npm:foo-linux@1.0.0/../other",
+      "npm:../foo-linux@1.0.0/foo",
+      "npm:foo-linux@1.0.0//node_modules/other",
+    ] {
+      assert!(resolve(reference, &checksum, AutoInstall::Always).await.is_err(), "{}", reference);
+    }
+  }
+
+  #[cfg(windows)]
+  #[tokio::test]
+  async fn process_plugin_executable_on_another_machine_needs_to_be_allowed_in_the_editors() {
+    let plugin_dir = Path::new("/repo/node_modules/foo");
+    let manifest = process_plugin_manifest("npm:foo-linux@1.0.0/foo", "");
+    // the package or only the executable
+    for (link, original) in [
+      ("/repo/node_modules/foo-linux", r"\\server\share\foo-linux"),
+      ("/repo/node_modules/foo-linux/foo", r"\\server\share\foo"),
+    ] {
+      let environment = linux_environment("x86_64");
+      environment.set_download_policy(crate::utils::DownloadPolicy::for_editor(&environment));
+      environment.mk_dir_all(plugin_dir).unwrap();
+      environment.mk_dir_all(Path::new(link).parent().unwrap()).unwrap();
+      environment.symlink(original, link).unwrap();
+      let err = resolve_process_plugin_executable_from_node_modules(&manifest, plugin_dir, Path::new("/repo"), AutoInstall::Always, &environment)
+        .await
+        .err()
+        .unwrap();
+      assert!(UntrustedDownloadError::find(&err).is_some(), "{:#}", err);
     }
   }
 
@@ -3583,80 +3882,6 @@ mod tests {
     assert!(!package.is_first_download);
     assert_eq!(environment.read_file(extract_dir.join("file.txt")).unwrap(), "kept");
     assert_eq!(environment.remote_file_request_count("https://registry.npmjs.org/foo/-/foo-1.0.0.tgz"), 1);
-  }
-
-  #[tokio::test]
-  async fn resolve_npm_from_node_modules_process_plugin_rejects_unversioned_reference() {
-    // plugin.json must pin a version for its per-platform npm reference —
-    // we need a specific tarball to verify against the checksum.
-    use crate::environment::TestEnvironment;
-    let environment = TestEnvironment::new();
-    environment.set_os("linux");
-    environment.set_cpu_arch("x86_64");
-
-    let manifest = serde_json::json!({
-      "schemaVersion": 2,
-      "name": "foo",
-      "version": "1.0.0",
-      "linux-x86_64": {
-        "reference": "npm:foo-linux-x86_64/foo",
-        "checksum": "0".repeat(64),
-      },
-    });
-    environment.mk_dir_all("/node_modules/foo").unwrap();
-    environment.write_file("/node_modules/foo/plugin.json", &manifest.to_string()).unwrap();
-
-    let specifier = NpmSpecifier {
-      name: "foo".to_string(),
-      version: None,
-      path: "plugin.json".to_string(),
-    };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
-      Ok(_) => panic!("expected an error"),
-      Err(e) => e,
-    };
-    let msg = format!("{err:#}");
-    assert!(msg.contains("must include a version"), "got: {msg}");
-    assert!(msg.contains("npm:foo-linux-x86_64/foo"), "got: {msg}");
-  }
-
-  #[tokio::test]
-  async fn resolve_npm_from_node_modules_process_plugin_rejects_tarball_checksum_mismatch() {
-    // plugin.json's checksum doesn't match the fetched tarball — surface a
-    // clear "invalid checksum" error so the plugin author / user can tell
-    // what broke.
-    use crate::environment::TestEnvironment;
-    let environment = TestEnvironment::new();
-    environment.set_os("linux");
-    environment.set_cpu_arch("x86_64");
-
-    let _real_checksum = stage_per_platform_npm_package(&environment, "foo-linux-x86_64", "1.0.0", &[("package/foo", b"binary")]);
-    let bogus_checksum = "0".repeat(64);
-
-    let manifest = serde_json::json!({
-      "schemaVersion": 2,
-      "name": "foo",
-      "version": "1.0.0",
-      "linux-x86_64": {
-        "reference": "npm:foo-linux-x86_64@1.0.0/foo",
-        "checksum": bogus_checksum,
-      },
-    });
-    environment.mk_dir_all("/node_modules/foo").unwrap();
-    environment.write_file("/node_modules/foo/plugin.json", &manifest.to_string()).unwrap();
-
-    let specifier = NpmSpecifier {
-      name: "foo".to_string(),
-      version: None,
-      path: "plugin.json".to_string(),
-    };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
-      Ok(_) => panic!("expected an error"),
-      Err(e) => e,
-    };
-    let msg = format!("{err:#}");
-    assert!(msg.contains("Invalid checksum"), "got: {msg}");
-    assert!(msg.contains("foo-linux-x86_64"), "got: {msg}");
   }
 
   #[tokio::test]

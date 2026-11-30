@@ -106,8 +106,6 @@ dprint fmt
 
 This also applies to editors when the environment variable is set for them. It doesn't apply to the commands for changing the plugins to use (`dprint init`, `dprint add`, and `dprint config update`).
 
-A Wasm plugin that's a local file doesn't need to be installed, but a local process plugin does because setting it up runs it. To download remote plugins that can't be installed automatically again, run `dprint install --reload` because specifying `--reload` on other commands errors.
-
 Note: This only prevents installing plugins. Remote configuration files (ex. in `extends`) are still downloaded and a process plugin that's already installed (ex. for another project) is still used, so this doesn't make it safe to run dprint with a configuration file you don't trust.
 
 ## Trusted Domains
