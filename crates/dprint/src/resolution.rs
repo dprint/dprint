@@ -425,7 +425,7 @@ pub struct PluginsScope<TEnvironment: Environment> {
   pub plugins: IndexMap<String, Rc<PluginWithConfig>>,
   pub plugin_name_maps: Arc<PluginNameResolutionMaps>,
   /// The urls the plugins need to be downloaded from where the download policy
-  /// doesn't allow without asking the user (ex. a domain that isn't trusted),
+  /// doesn't allow without asking the user (ex. a domain that isn't an auto download domain),
   /// which has the scope not have any plugins.
   pub untrusted_downloads: Vec<String>,
   /// The process plugins the user didn't approve running, which has the scope
@@ -1494,7 +1494,7 @@ pub async fn resolve_plugins_scope_with_approval<TEnvironment: Environment>(
   permissions: &Permissions,
 ) -> Result<PluginsScope<TEnvironment>, ResolvePluginsError> {
   // When a plugin that isn't installed may not be downloaded without asking the
-  // user (ex. an editor and a domain that isn't trusted), none of the plugins are
+  // user (ex. an editor and a domain that isn't an auto download domain), none of the plugins are
   // resolved because formatting with only some of them would format differently
   // than the CLI.
   let mut untrusted_downloads = Vec::new();

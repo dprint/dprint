@@ -154,7 +154,7 @@ pub struct ServerExperimentalCapability {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DprintFiles {
-  /// The settings file (ex. with `editor.trustedDomains`).
+  /// The settings file (ex. with `editor.autoDownloadDomains`).
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub settings_uri: Option<Uri>,
   /// Where the "Always" approval decisions are stored, which are forgotten
@@ -655,7 +655,7 @@ pub enum ApprovalItemKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ApprovalKind {
-  /// Downloading from domains that aren't trusted.
+  /// Downloading from domains that need approval.
   Downloads,
   /// Running process plugins, which aren't sandboxed.
   ProcessPlugins,

@@ -968,7 +968,7 @@ fn should_download_a_remote_config_file_once_with_reload() {
 
 #[test]
 fn should_only_use_a_cached_remote_config_file_when_not_downloading_automatically() {
-  // it errors instead of asking to download from a domain that isn't trusted
+  // it errors instead of asking to download from a domain that isn't an auto download domain
   for url in ["https://plugins.dprint.dev/shared/dprint.json", "https://example.com/dprint.json"] {
     let environment = TestEnvironmentBuilder::new()
       .add_remote_wasm_plugin()
@@ -1043,7 +1043,7 @@ fn should_not_ask_to_download_a_remote_config_file_from_a_host_that_is_not_allow
             backend: backend.clone(),
             test_client,
           };
-          // neither is a trusted domain, so it's only asked about when it's allowed
+          // neither is an auto download domain, so it's only asked about when it's allowed
           environment.set_env_var("DPRINT_ALLOWED_HOSTS", Some("registry.npmjs.org"));
           let status = format!("{:?}", client.config_info("/a/dprint.json").await.status);
           assert!(status.contains(&format!("{} is not in DPRINT_ALLOWED_HOSTS.", host)), "{}", status);
@@ -1250,7 +1250,7 @@ fn should_resolve_the_config_files_again_when_dprints_own_files_change() {
         let settings_file_path = crate::configuration::get_settings_file_path(&environment).unwrap();
         environment.mk_dir_all(settings_file_path.parent().unwrap()).unwrap();
         environment
-          .write_file(&settings_file_path, r#"{ "editor": { "trustedDomains": ["example.com"] } }"#)
+          .write_file(&settings_file_path, r#"{ "editor": { "autoDownloadDomains": ["example.com"] } }"#)
           .unwrap();
         // the config file resolves to something else now
         assert_eq!(client.wait_for_dprint_files_change().await, vec![uri("/dprint.json")]);
@@ -1287,7 +1287,10 @@ fn should_not_resolve_a_deleted_config_file_again_when_dprints_own_files_change(
         // the settings change, which doesn't have the global config file be used for the directory
         let settings_file_path = crate::configuration::get_settings_file_path(&environment).unwrap();
         environment
-          .write_file(&settings_file_path, r#"{ "editor": { "allowProcessPlugins": false, "trustedDomains": [] } }"#)
+          .write_file(
+            &settings_file_path,
+            r#"{ "editor": { "allowProcessPlugins": false, "autoDownloadDomains": [] } }"#,
+          )
           .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert_eq!(client.pending_approvals().await, Vec::new());
@@ -3903,7 +3906,7 @@ fn should_approve_downloading_from_domains_that_are_not_trusted() {
         assert!(
           approval
             .message
-            .contains("dprint.json` needs to download from domains that aren't trusted (`https://example.com/test-plugin.wasm`)."),
+            .contains("dprint.json` needs to download from domains that need approval (`https://example.com/test-plugin.wasm`)."),
           "{}",
           approval.message
         );
@@ -3974,7 +3977,7 @@ fn should_say_why_the_settings_file_is_not_used_when_asking() {
   let settings_file_path = crate::configuration::get_settings_file_path(&environment).unwrap();
   // ex. a value of a newer version of dprint that trusts less
   environment
-    .write_file(&settings_file_path, r#"{ "editor": { "trustedDomains": "example.com" } }"#)
+    .write_file(&settings_file_path, r#"{ "editor": { "autoDownloadDomains": "example.com" } }"#)
     .unwrap();
   run_session(&environment, move |client| {
     async move {
@@ -4009,7 +4012,7 @@ fn should_approve_downloads_from_the_default_domains_when_the_settings_file_is_n
   let settings_file_path = crate::configuration::get_settings_file_path(&environment).unwrap();
   // ex. a setting of a newer version of dprint that doesn't trust a default domain
   environment
-    .write_file(&settings_file_path, r#"{ "editor": { "trustedDomains": "plugins.dprint.dev" } }"#)
+    .write_file(&settings_file_path, r#"{ "editor": { "autoDownloadDomains": "plugins.dprint.dev" } }"#)
     .unwrap();
   run_session(&environment, move |client| {
     async move {
@@ -4161,7 +4164,7 @@ fn should_approve_the_proxy_of_a_project_npmrc_on_its_own() {
         assert!(!proxy_approval.message.contains("npm.example.com"), "{}", proxy_approval.message);
         let url_approval = approvals[1].clone();
         assert_eq!(url_approval.kind, ApprovalKind::Downloads);
-        assert_eq!(url_approval.title, "Download from domains that aren't trusted");
+        assert_eq!(url_approval.title, "Download from domains that need approval");
         assert_eq!(url_approval.items.len(), 1);
         assert_eq!(url_approval.items[0].kind, ApprovalItemKind::Plugin);
         let registry_url = url_approval.items[0].specifier.clone();
@@ -4248,7 +4251,7 @@ fn should_approve_reading_a_config_file_on_another_machine() {
         "{}",
         approval.message
       );
-      assert!(!approval.message.contains("trustedDomains"), "{}", approval.message);
+      assert!(!approval.message.contains("autoDownloadDomains"), "{}", approval.message);
       // the config file in the directory of another file is used
       assert_eq!(client.format("/file.txt", "text").await, formatted("text", "text_formatted"));
     }
@@ -4425,7 +4428,7 @@ fn should_approve_what_an_allowed_config_file_extends() {
       assert_eq!(specifiers(&approval), vec![UNTRUSTED_CONFIG_URL]);
       assert_eq!(approval.items[0].kind, ApprovalItemKind::Config);
       // the title fits a configuration file as well as a plugin
-      assert_eq!(approval.title, "Download from domains that aren't trusted");
+      assert_eq!(approval.title, "Download from domains that need approval");
       // allowing it only allows what was shown, so what it extends needs to be approved too
       let approval = client.approve(&approval.id, ApprovalDecision::Allow).await[0].clone();
       assert_eq!(approval.kind, ApprovalKind::Downloads);
@@ -4676,7 +4679,7 @@ fn should_show_the_registry_of_an_npm_process_plugin_that_is_not_the_default_one
     approval.take().unwrap()
   }
 
-  // a trusted domain doesn't need a download approval, so this is what the user sees of where it's from
+  // an auto download domain doesn't need a download approval, so this is what the user sees of where it's from
   let approval = get_approval(Some("@dprint:registry=https://raw.githubusercontent.com/other/registry/main/"));
   assert_eq!(approval.kind, ApprovalKind::ProcessPlugins);
   assert_eq!(approval.items[0].specifier, "npm:@dprint/exec@0.5.0/plugin.json");

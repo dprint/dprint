@@ -3231,7 +3231,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
   }
 
   /// Watches dprint's own files, which are outside the workspace and change
-  /// what the config files resolve to (ex. adding a trusted domain in the
+  /// what the config files resolve to (ex. adding an auto download domain in the
   /// settings file, allowing a process plugin by running `dprint fmt`, or
   /// editing the global config file). The editor isn't asked to watch them
   /// because their location depends on the system. They're checked
@@ -3338,7 +3338,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
   /// changed (ex. a domain that was trusted lets a plugin be downloaded).
   async fn handle_dprint_files_change(self: &Rc<Self>) {
     self.check_editor_dirs_again();
-    self.environment.download_policy().reload_trusted_domains(&self.environment);
+    self.environment.download_policy().reload_auto_download_domains(&self.environment);
     self.load_stored_denied_downloads();
     self.resolve_used_configs_again().await;
     // the documents without a config file may use the global config file now
@@ -4742,7 +4742,7 @@ fn get_download_group_title(downloads: &[String]) -> &'static str {
   } else if downloads.iter().all(|download| is_path_download(download)) {
     "Read from another machine"
   } else {
-    "Download from domains that aren't trusted"
+    "Download from domains that need approval"
   }
 }
 
@@ -5447,7 +5447,7 @@ mod test {
       vec![
         "Download through a proxy that isn't trusted",
         "Read from another machine",
-        "Download from domains that aren't trusted"
+        "Download from domains that need approval"
       ]
     );
 

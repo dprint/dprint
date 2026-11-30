@@ -107,7 +107,7 @@ pub struct EditorState {
 ///   allow covers is made to each allow instead (ex. with a new version of its
 ///   `configHash`, which an older reader doesn't use, see `is_used`), so older
 ///   versions still use the file. It can't narrow what an older version does
-///   without asking (ex. downloading from a trusted domain), because a reader
+///   without asking (ex. downloading from an auto download domain), because a reader
 ///   that refuses the file still trusts the domains of the settings file, so
 ///   a decision like that is an `editor` setting of the settings file
 ///   instead, which an older version that doesn't know it fails closed for
@@ -640,7 +640,7 @@ impl SessionPermissions {
         // IMPORTANT: Don't allow what the user may have tried to disallow, and a property or
         // value this version doesn't know may be a setting of a newer version that narrows
         // what's allowed, so fail closed to the narrowest state (see `Settings`), which the
-        // trusted domains do too.
+        // auto download domains do too.
         self.log_settings_problem(
           environment,
           format!(
@@ -1079,7 +1079,7 @@ pub fn read_download_denials(environment: &impl Environment) -> Vec<serde_json::
 }
 
 /// Remembers that the user always denies the downloads of a config file (ex.
-/// from a domain that isn't trusted, through a proxy, or reading from another
+/// from a domain that isn't an auto download domain, through a proxy, or reading from another
 /// machine), which is the denial as the editors keep it for a session. It's
 /// one of the decisions of the approvals file, so it has the `configFile` that
 /// forgetting the decisions of a config file removes it by.
@@ -1132,7 +1132,7 @@ pub fn read_download_allows(environment: &impl Environment) -> Vec<String> {
 }
 
 /// Remembers the downloads of a config file that the user allowed in an
-/// editor (ex. from a domain that isn't trusted, through a proxy, or reading
+/// editor (ex. from a domain that isn't an auto download domain, through a proxy, or reading
 /// from another machine), which are each only the exact one they were shown
 /// (see `UntrustedDownloadError`). They're decisions of the approvals file, so
 /// each has the `configFile` that forgetting its decisions removes it by.
@@ -2542,7 +2542,7 @@ mod test {
   }
 
   #[test]
-  fn should_use_the_settings_with_a_trusted_domain_this_version_does_not_know() {
+  fn should_use_the_settings_with_a_auto_download_domain_this_version_does_not_know() {
     let environment = TestEnvironment::new();
     let file_path = get_settings_file_path(&environment).unwrap();
     environment.mk_dir_all(file_path.parent().unwrap()).unwrap();
@@ -2550,7 +2550,7 @@ mod test {
     environment
       .write_file(
         &file_path,
-        r#"{ "editor": { "allowProcessPlugins": true, "trustedDomains": ["!github.com"] } }"#,
+        r#"{ "editor": { "allowProcessPlugins": true, "autoDownloadDomains": ["!github.com"] } }"#,
       )
       .unwrap();
     let permissions = read_permissions(&environment, &[]);
@@ -2559,7 +2559,7 @@ mod test {
     assert_eq!(
       environment.take_stderr_messages(),
       vec![format!(
-        "{} has a value in \"editor.trustedDomains\" that isn't a domain (\"!github.com\"), which is ignored. Update dprint or change the file to use it.",
+        "{} has a value in \"editor.autoDownloadDomains\" that isn't a domain (\"!github.com\"), which is ignored. Update dprint or change the file to use it.",
         file_path.display()
       )]
     );

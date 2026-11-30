@@ -317,7 +317,7 @@ fn start_message_handler<TEnvironment: Environment>(
   session_permissions: Arc<SessionPermissions>,
   mut rx: mpsc::UnboundedReceiver<ChannelMessage<TEnvironment>>,
 ) -> JoinHandle<bool> {
-  // IMPORTANT: Only what's on the trusted domains is downloaded without the
+  // IMPORTANT: Only what's on the auto download domains is downloaded without the
   // user allowing it because opening a project isn't the same as choosing to
   // download what its config file says (see `DownloadPolicy`).
   environment.set_download_policy(DownloadPolicy::for_editor(environment));
@@ -1983,7 +1983,7 @@ mod test {
             assert_eq!(shown.len(), 1, "{shown:?}");
             assert!(
               shown[0].1.starts_with(concat!(
-                "Formatting `/dprint.json` (outside the workspace) needs to download from domains that aren't trusted ",
+                "Formatting `/dprint.json` (outside the workspace) needs to download from domains that need approval ",
                 "(`https://example.com/test-plugin.wasm`)."
               )),
               "{shown:?}"
@@ -2054,7 +2054,7 @@ mod test {
             assert!(
               shown[0]
                 .1
-                .contains("needs to download from domains that aren't trusted (`https://example.com/test-plugin.wasm`)."),
+                .contains("needs to download from domains that need approval (`https://example.com/test-plugin.wasm`)."),
               "{shown:?}"
             );
             let says_how = shown[0]
