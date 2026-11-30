@@ -27,7 +27,7 @@ pub enum DirEntry {
     /// The size in bytes when reading the directory provided it.
     ///
     /// This might be out of date on Windows, so it shouldn't be used for knowing
-    /// whether a file changed (see `ARE_STATS_RELIABLE` in `incremental`).
+    /// whether a file changed (see `USE_FILE_STATS` in `incremental`).
     size: Option<u64>,
   },
 }

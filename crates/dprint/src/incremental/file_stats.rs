@@ -24,7 +24,15 @@ const ENTRY_SIZE: usize = 3 * std::mem::size_of::<u64>();
 /// because the time of the last change is only provided in seconds.
 const MIN_AGE: Duration = Duration::from_secs(2);
 
-/// Whether a change to a file's contents always changes what's in its stats.
+/// Whether to use the stats of files, which is only done on macOS.
+///
+/// Opening a file there takes many times longer than a stat and doesn't scale to
+/// many threads. A change to a file's contents always changes its stats as well,
+/// because the change time gets updated.
+///
+/// On Linux, a change to a file's contents also always changes its stats, but
+/// opening a file is fast enough that this saves little when nothing changed and
+/// makes it slower when nothing is cached.
 ///
 /// IMPORTANT: Don't enable this on Windows, even though it would be faster there
 /// as well. A changed file could then be considered formatted, because (tried on
@@ -38,10 +46,7 @@ const MIN_AGE: Duration = Duration::from_secs(2);
 ///   doing a stat, aren't updated when a file is changed through another hard
 ///   link, not even once it's closed, or while a file that was written to is
 ///   still open.
-///
-/// On macOS and Linux, the change time is updated in all of those cases. It's
-/// also updated when setting the modified time to a previous one.
-const ARE_STATS_RELIABLE: bool = cfg!(unix);
+const USE_FILE_STATS: bool = cfg!(target_os = "macos");
 
 /// The stats of files and the hash of the contents they had, which is for
 /// knowing a file's hash without having to open it.
@@ -82,7 +87,7 @@ impl<TEnvironment: Environment> FileStats<TEnvironment> {
   pub fn maybe_read(incremental_file_path: &CanonicalizedPathBuf, environment: &TEnvironment) -> Option<Self> {
     // the files are usually newly created on the CI, and the cache directory might
     // be stored, which shouldn't be done again because of this when no file changed
-    if !ARE_STATS_RELIABLE || environment.is_ci() {
+    if !USE_FILE_STATS || environment.is_ci() {
       return None;
     }
     let file_path = environment.get_cache_dir().join("incremental-stats").join(format!(
