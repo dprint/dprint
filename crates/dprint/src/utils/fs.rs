@@ -33,11 +33,16 @@ impl DirEntry {
   pub fn from_file_entry(entry: &impl FsDirEntry) -> Self {
     DirEntry::File {
       path: entry.path().into_owned(),
-      // getting the metadata only doesn't do a stat on Windows, where it's what
-      // was read along with the name
-      size: if cfg!(windows) { entry.metadata().ok().map(|m| m.len()) } else { None },
+      size: listed_file_size(entry),
     }
   }
+}
+
+/// Gets the size of a file in bytes when reading the directory provided it.
+pub fn listed_file_size(entry: &impl FsDirEntry) -> Option<u64> {
+  // getting the metadata only doesn't do a stat on Windows, where it's what
+  // was read along with the name
+  if cfg!(windows) { entry.metadata().ok().map(|m| m.len()) } else { None }
 }
 
 /// Collects the directories and files in the directory, which is for when all

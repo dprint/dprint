@@ -30,7 +30,7 @@ use crate::utils::gitignore::GitIgnoreTree;
 use crate::utils::gitignore::GitIgnoreTreeOptions;
 use crate::utils::gitignore::resolve_global_gitignore_lines;
 use crate::utils::read_matching_shebang_line;
-use indexmap::IndexSet;
+use indexmap::IndexMap;
 
 use super::ExcludeMatchDetail;
 use super::GlobMatcher;
@@ -41,6 +41,7 @@ use super::GlobPatterns;
 use super::escape_glob_text;
 use super::is_pattern;
 use super::literal_path_resolver::LiteralPathResolver;
+use super::literal_path_resolver::ResolvedLiteralPath;
 use super::non_negated_glob;
 use super::unescape_glob_text;
 
@@ -178,7 +179,8 @@ pub fn glob(environment: &impl Environment, mut opts: GlobOptions) -> Result<Glo
   // match the literal file paths (a gitignored file is still matched when
   // explicitly specified, but not when one of its ancestor directories is
   // gitignored because a traversal wouldn't descend into the directory)
-  for file_path in literal_arg_paths.file_paths {
+  let mut large_files = Vec::new();
+  for (file_path, size) in literal_arg_paths.file_paths {
     if run_traversal && file_path.starts_with(&opts.start_dir) {
       continue; // the traversal will find this file
     }
@@ -205,9 +207,15 @@ pub fn glob(environment: &impl Environment, mut opts: GlobOptions) -> Result<Glo
       }
     }
     if glob_matcher.matches(&file_path) {
+      if let Some(size) = size
+        && size >= LARGE_FILE_SIZE
+      {
+        large_files.push((size, output.file_paths.len()));
+      }
       output.file_paths.push(file_path);
     }
   }
+  move_large_files_first(&mut output.file_paths, large_files);
 
   if run_traversal {
     let shared_state = Arc::new(SharedState::new(opts.start_dir.clone()));
@@ -263,8 +271,9 @@ pub fn glob(environment: &impl Environment, mut opts: GlobOptions) -> Result<Glo
 }
 
 struct LiteralArgPaths {
-  /// Files to match in the current scope, without duplicates.
-  file_paths: IndexSet<PathBuf>,
+  /// Files to match in the current scope, without duplicates, along with their
+  /// sizes in bytes when they're known.
+  file_paths: IndexMap<PathBuf, Option<u64>>,
   /// Existing paths outside the pattern base directory.
   outside_base_paths: Vec<OutsideBasePath>,
 }
@@ -282,7 +291,7 @@ fn extract_literal_arg_paths(environment: &impl Environment, file_patterns: &mut
   // the outside paths that were already added
   let mut seen = HashSet::new();
   let mut result = LiteralArgPaths {
-    file_paths: IndexSet::new(),
+    file_paths: IndexMap::new(),
     outside_base_paths: Vec::new(),
   };
   let arg_includes = file_patterns.arg_includes.as_deref_mut().unwrap_or_default();
@@ -299,9 +308,13 @@ fn extract_literal_arg_paths(environment: &impl Environment, file_patterns: &mut
       continue;
     }
     let relative_path = literal_relative_path(pattern).into_owned();
-    let (path, is_file) = if relative_path.is_empty() {
+    let ResolvedLiteralPath { path, is_file, size } = if relative_path.is_empty() {
       // the pattern resolved to its base directory itself (ex. `dprint fmt ..`)
-      (pattern.base_dir.as_ref().to_path_buf(), false)
+      ResolvedLiteralPath {
+        path: pattern.base_dir.as_ref().to_path_buf(),
+        is_file: false,
+        size: None,
+      }
     } else {
       match path.as_ref().and_then(|path| resolver.resolve(path)) {
         Some(resolved) => resolved,
@@ -345,7 +358,7 @@ fn extract_literal_arg_paths(environment: &impl Environment, file_patterns: &mut
       pattern.base_dir = pattern_base.clone();
       if is_file {
         pattern.relative_pattern = format!("./{}", escape_glob_text(&relative));
-        result.file_paths.insert(path);
+        result.file_paths.insert(path, size);
       } else {
         // an existing directory, so match everything within it
         pattern.relative_pattern = format!("./{}/**", escape_glob_text(&relative));
@@ -1210,6 +1223,42 @@ mod test {
   use super::*;
   use crate::environment::TestEnvironmentBuilder;
   use crate::utils::GlobPattern;
+
+  #[tokio::test]
+  async fn should_match_large_literal_file_paths_first() {
+    let large = "a".repeat(LARGE_FILE_SIZE as usize);
+    let environment = TestEnvironmentBuilder::new()
+      .write_file("/a.txt", "")
+      .write_file("/large.txt", &large)
+      .write_file("/almost_large.txt", &large[1..])
+      .write_file("/larger.txt", &format!("{}a", large))
+      .build();
+    let root_dir = environment.canonicalize("/").unwrap();
+    let result = glob(
+      &environment,
+      GlobOptions {
+        current_config_path: None,
+        start_dir: PathBuf::from("/"),
+        config_discovery: ConfigDiscovery::Default,
+        file_patterns: GlobPatterns {
+          config_includes_from_plugins: false,
+          shebangs: Vec::new(),
+          arg_includes: Some(GlobPattern::new_vec(
+            ["./a.txt", "./large.txt", "./almost_large.txt", "./larger.txt"].map(|p| p.to_string()).to_vec(),
+            root_dir.clone(),
+          )),
+          config_includes: Some(vec![GlobPattern::new("**/*.txt".to_string(), root_dir.clone())]),
+          arg_excludes: None,
+          config_excludes: Vec::new(),
+        },
+        pattern_base: root_dir,
+        no_gitignore: false,
+      },
+    )
+    .unwrap();
+    let file_paths = result.file_paths.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>();
+    assert_eq!(file_paths, vec!["/larger.txt", "/large.txt", "/a.txt", "/almost_large.txt"]);
+  }
 
   #[cfg(windows)]
   #[tokio::test]
