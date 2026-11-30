@@ -1021,6 +1021,45 @@ fn should_only_use_a_cached_remote_config_file_when_not_downloading_automaticall
 }
 
 #[test]
+fn should_not_ask_to_download_a_remote_config_file_from_a_host_that_is_not_allowed() {
+  for (extends, host) in [("https://example.com/dprint.json", "example.com"), ("npm:config@1.0.0", "npm.example.com")] {
+    let environment = TestEnvironmentBuilder::new()
+      .add_remote_wasm_plugin()
+      .with_local_config("/a/dprint.json", |c| {
+        c.add_remote_wasm_plugin().add_config_section("extends", &format!("\"{}\"", extends));
+      })
+      .write_file("/a/.npmrc", "registry=https://npm.example.com/")
+      .initialize()
+      .build();
+    environment.clone().run_in_runtime(async move {
+      let (backend, recv_task, test_client) = setup_backend_with_options(environment.clone(), None, RemoteCacheMode::Use);
+      let backend = Rc::new(backend);
+      let run_test_task = dprint_core::async_runtime::spawn({
+        let environment = environment.clone();
+        let test_client = test_client.clone();
+        async move {
+          initialize_backend(&backend, editor_extension_params()).await;
+          let client = Client {
+            backend: backend.clone(),
+            test_client,
+          };
+          // neither is a trusted domain, so it's only asked about when it's allowed
+          environment.set_env_var("DPRINT_ALLOWED_HOSTS", Some("registry.npmjs.org"));
+          let status = format!("{:?}", client.config_info("/a/dprint.json").await.status);
+          assert!(status.contains(&format!("{} is not in DPRINT_ALLOWED_HOSTS.", host)), "{}", status);
+          environment.set_env_var("DPRINT_ALLOWED_HOSTS", Some(host));
+          assert_eq!(client.config_info("/a/dprint.json").await.status.approvals().len(), 1);
+          backend.shutdown().await.unwrap();
+        }
+      });
+      try_join!(recv_task, run_test_task).unwrap();
+      test_client.take_messages();
+      environment.clear_logs();
+    });
+  }
+}
+
+#[test]
 fn should_use_a_remote_config_file_that_another_dprint_downloaded_since() {
   const URL: &str = "https://plugins.dprint.dev/shared/dprint.json";
   let environment = TestEnvironmentBuilder::new()
