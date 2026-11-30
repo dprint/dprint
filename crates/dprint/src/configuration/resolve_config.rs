@@ -201,7 +201,7 @@ pub async fn resolve_config_from_args(args: &CliArgs, environment: &impl Environ
           return Err(ResolveConfigError::Other(anyhow::anyhow!("Confirmation cancelled.")));
         }
       }
-      resolve_config_from_path_with_ancestors(&resolved_config_path, args.remote_cache_mode(), environment).await?
+      resolve_config_from_path_with_ancestors(&resolved_config_path, args.extends_remote_cache_mode(environment), environment).await?
     }
     None => {
       if !args.plugins.is_empty() {
@@ -652,7 +652,11 @@ async fn resolve_extends_file_with_checksum(specifier: &str, context: &ExtendsCo
         file = resolve_extends_file(specifier_without_checksum, context, reloading, environment).await?;
       }
       if let Err(err) = verify_sha256_checksum(&file.content, &checksum) {
-        bail!("Invalid checksum for extended configuration '{}'.\n\n{:#}", specifier, err);
+        let hint = match context.remote_cache_mode {
+          RemoteCacheMode::CacheOnly { .. } if !file.source.is_local() => "\n\nIt may be out of date. Run `dprint install` to check for a newer one.",
+          _ => "",
+        };
+        bail!("Invalid checksum for extended configuration '{}'.\n\n{:#}{}", specifier, err, hint);
       }
       Ok(ExtendedConfigFile {
         file,
@@ -723,16 +727,19 @@ async fn resolve_extends_file(
   remote_cache_mode: RemoteCacheMode,
   environment: &impl Environment,
 ) -> Result<ResolvedFilePathWithBytes> {
-  ensure_download_allowed(specifier, context, environment)?;
+  // what needs to be downloaded errors instead, so there's nothing to ask about
+  if !matches!(remote_cache_mode, RemoteCacheMode::CacheOnly { .. }) {
+    ensure_download_allowed(specifier, context, environment)?;
+  }
   let base_path = &context.base_path;
   if specifier.starts_with("npm:") {
-    context.npm_resolver.resolve(specifier, base_path, environment).await
+    context.npm_resolver.resolve(specifier, base_path, remote_cache_mode, environment).await
   } else if let PathSource::Npm(npm_base) = base_path {
     if is_http_url(specifier) {
       resolve_url_or_file_path_to_file_with_cache(specifier, base_path, remote_cache_mode, environment).await
     } else if is_relative_path(specifier) {
       // a config file in an npm package extending another file in the package
-      context.npm_resolver.resolve_relative(specifier, npm_base, environment).await
+      context.npm_resolver.resolve_relative(specifier, npm_base, remote_cache_mode, environment).await
     } else {
       // IMPORTANT: Never allow configuration from the npm registry to extend a
       // file on the local machine because that file would be considered local

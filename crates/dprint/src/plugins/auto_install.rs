@@ -7,10 +7,60 @@ use crate::utils::PluginKind;
 
 pub const AUTO_INSTALL_ENV_VAR_NAME: &str = "DPRINT_AUTO_INSTALL";
 
-/// The plugins that may be installed without the user explicitly choosing to
-/// (ex. running `dprint install`).
+/// What may be installed without the user explicitly choosing to (ex. running
+/// `dprint install`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoInstall {
+  pub plugins: AutoInstallPlugins,
+  /// Whether remote configuration files may be downloaded (ex. in `extends`).
+  pub config_files: bool,
+}
+
+impl AutoInstall {
+  pub const ALL: AutoInstall = AutoInstall {
+    plugins: AutoInstallPlugins::Always,
+    config_files: true,
+  };
+  pub const NONE: AutoInstall = AutoInstall {
+    plugins: AutoInstallPlugins::Never,
+    config_files: false,
+  };
+
+  /// Gets the value of the `DPRINT_AUTO_INSTALL` environment variable.
+  ///
+  /// IMPORTANT: A value with anything that's not known installs nothing (ex. a
+  /// typo, or a value of a newer version of dprint) so that it doesn't install
+  /// what the user was trying to prevent.
+  pub fn from_env(environment: &impl Environment) -> Self {
+    match environment.env_var(AUTO_INSTALL_ENV_VAR_NAME).filter(|value| !value.is_empty()) {
+      None => AutoInstall::ALL,
+      Some(value) => match value.to_str() {
+        Some("1" | "true") => AutoInstall::ALL,
+        Some(value) => AutoInstall::parse_list(value).unwrap_or(AutoInstall::NONE),
+        None => AutoInstall::NONE,
+      },
+    }
+  }
+
+  /// Parses a comma-separated list, which is `None` when it has something unknown.
+  fn parse_list(text: &str) -> Option<Self> {
+    let mut result = AutoInstall::NONE;
+    for value in text.split(',') {
+      if value.eq_ignore_ascii_case("wasm") {
+        result.plugins = AutoInstallPlugins::Wasm;
+      } else if value.eq_ignore_ascii_case("config") {
+        result.config_files = true;
+      } else {
+        return None;
+      }
+    }
+    Some(result)
+  }
+}
+
+/// The plugins that may be installed automatically (see `AutoInstall`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum AutoInstall {
+pub enum AutoInstallPlugins {
   #[default]
   Always,
   /// Only Wasm plugins, which run sandboxed.
@@ -18,23 +68,7 @@ pub enum AutoInstall {
   Never,
 }
 
-impl AutoInstall {
-  /// Gets the value of the `DPRINT_AUTO_INSTALL` environment variable.
-  ///
-  /// IMPORTANT: Anything that's not known is `Never` (ex. a typo, or a value of
-  /// a newer version of dprint) so that it doesn't install what the user was
-  /// trying to prevent.
-  pub fn from_env(environment: &impl Environment) -> Self {
-    match environment.env_var(AUTO_INSTALL_ENV_VAR_NAME).filter(|value| !value.is_empty()) {
-      None => AutoInstall::Always,
-      Some(value) => match value.to_str() {
-        Some("1" | "true") => AutoInstall::Always,
-        Some(value) if value.eq_ignore_ascii_case("wasm") => AutoInstall::Wasm,
-        _ => AutoInstall::Never,
-      },
-    }
-  }
-
+impl AutoInstallPlugins {
   /// Whether the plugin may be set up when it's not in the cache.
   ///
   /// A Wasm plugin that's a file is always allowed because it only needs to be
@@ -47,22 +81,34 @@ impl AutoInstall {
     }
     match plugin_reference.plugin_kind() {
       Some(kind) => self.allows_download(kind) || (kind == PluginKind::Wasm && !plugin_reference.is_downloaded()),
-      None => *self == AutoInstall::Always,
+      None => *self == AutoInstallPlugins::Always,
     }
   }
 
   /// Whether a plugin of this kind may be downloaded.
   pub fn allows_download(&self, kind: PluginKind) -> bool {
     match self {
-      AutoInstall::Always => true,
-      AutoInstall::Wasm => kind == PluginKind::Wasm,
-      AutoInstall::Never => false,
+      AutoInstallPlugins::Always => true,
+      AutoInstallPlugins::Wasm => kind == PluginKind::Wasm,
+      AutoInstallPlugins::Never => false,
     }
   }
 }
 
 pub fn not_installed_error() -> Error {
   anyhow!("The plugin is not installed and {AUTO_INSTALL_ENV_VAR_NAME} prevents installing it automatically. Run `dprint install` to install it.")
+}
+
+pub fn config_file_not_installed_error(specifier: &str) -> Error {
+  anyhow!(
+    "The configuration file {specifier} is not installed and {AUTO_INSTALL_ENV_VAR_NAME} prevents downloading it automatically. Run `dprint install` to install it."
+  )
+}
+
+pub fn config_file_reload_error(specifier: &str) -> Error {
+  anyhow!(
+    "Cannot reload the configuration file {specifier} because {AUTO_INSTALL_ENV_VAR_NAME} prevents downloading it automatically. Run `dprint install --reload` to reload it."
+  )
 }
 
 /// Error for an installed plugin that can't be used (ex. its files in the
@@ -102,23 +148,38 @@ mod test {
   #[test]
   fn should_parse_env_var() {
     let environment = TestEnvironment::new();
+    let auto_install = |plugins: AutoInstallPlugins, config_files: bool| AutoInstall { plugins, config_files };
+    let only_wasm = auto_install(AutoInstallPlugins::Wasm, false);
+    let only_config = auto_install(AutoInstallPlugins::Never, true);
+    let wasm_and_config = auto_install(AutoInstallPlugins::Wasm, true);
     for (value, expected) in [
-      (None, AutoInstall::Always),
-      (Some(""), AutoInstall::Always),
-      (Some("1"), AutoInstall::Always),
-      (Some("true"), AutoInstall::Always),
-      (Some("wasm"), AutoInstall::Wasm),
-      (Some("WASM"), AutoInstall::Wasm),
-      (Some("Wasm"), AutoInstall::Wasm),
-      (Some("0"), AutoInstall::Never),
-      (Some("false"), AutoInstall::Never),
+      (None, AutoInstall::ALL),
+      (Some(""), AutoInstall::ALL),
+      (Some("1"), AutoInstall::ALL),
+      (Some("true"), AutoInstall::ALL),
+      (Some("wasm"), only_wasm),
+      (Some("WASM"), only_wasm),
+      (Some("Wasm"), only_wasm),
+      (Some("config"), only_config),
+      (Some("Config"), only_config),
+      (Some("config,wasm"), wasm_and_config),
+      (Some("WASM,CONFIG"), wasm_and_config),
+      (Some("wasm,wasm"), only_wasm),
+      (Some("0"), AutoInstall::NONE),
+      (Some("false"), AutoInstall::NONE),
       // strict about what enables it
-      (Some("TRUE"), AutoInstall::Never),
-      (Some(" 1"), AutoInstall::Never),
-      (Some("wasm "), AutoInstall::Never),
-      (Some(" "), AutoInstall::Never),
-      (Some("yes"), AutoInstall::Never),
-      (Some("process"), AutoInstall::Never),
+      (Some("TRUE"), AutoInstall::NONE),
+      (Some(" 1"), AutoInstall::NONE),
+      (Some("wasm "), AutoInstall::NONE),
+      (Some(" "), AutoInstall::NONE),
+      (Some(","), AutoInstall::NONE),
+      (Some("yes"), AutoInstall::NONE),
+      (Some("process"), AutoInstall::NONE),
+      (Some("wasm,"), AutoInstall::NONE),
+      (Some("wasm, config"), AutoInstall::NONE),
+      (Some("wasm,confg"), AutoInstall::NONE),
+      (Some("1,wasm"), AutoInstall::NONE),
+      (Some("true,config"), AutoInstall::NONE),
     ] {
       environment.set_env_var(ENV_VAR, value);
       assert_eq!(AutoInstall::from_env(&environment), expected, "{:?}", value);
@@ -339,9 +400,9 @@ mod test {
     let reference = PluginSourceReference::new_remote_from_str("https://example.com/plugin.wasm");
     let process_reference = PluginSourceReference::new_remote_from_str("https://example.com/plugin.json");
     for (auto_install, asks_wasm, asks_process) in [
-      (AutoInstall::Always, true, true),
-      (AutoInstall::Wasm, true, false),
-      (AutoInstall::Never, false, false),
+      (AutoInstallPlugins::Always, true, true),
+      (AutoInstallPlugins::Wasm, true, false),
+      (AutoInstallPlugins::Never, false, false),
     ] {
       let options = PluginResolverOptions {
         auto_install,
@@ -504,6 +565,207 @@ mod test {
     assert!(err.to_string().contains("`dprint install --reload`"), "{}", err.to_string());
     run_test_cli(vec!["install", "--reload"], &environment).unwrap();
     environment.clear_logs();
+  }
+
+  const CONFIG_URL: &str = "https://example.com/config.json";
+  const OTHER_CONFIG_URL: &str = "https://example.com/other.json";
+
+  #[test]
+  fn should_only_download_config_files_explicitly() {
+    for value in ["0", "wasm", "unknown"] {
+      let environment = with_remote_config_environment(&format!(r#"{{ "extends": "{}" }}"#, CONFIG_URL));
+      environment.set_env_var(ENV_VAR, Some(value));
+      for args in [vec!["fmt"], vec!["check"], vec!["resolved-config"], vec!["file-paths"]] {
+        let err = run_test_cli(args, &environment).err().unwrap();
+        assert_contains_error(&err, &not_installed_message(CONFIG_URL));
+      }
+      run_test_cli(vec!["--help"], &environment).unwrap();
+      assert_eq!(environment.remote_file_request_count(CONFIG_URL), 0);
+      assert_eq!(environment.remote_file_request_count(OTHER_CONFIG_URL), 0);
+
+      // installs what it extends too
+      run_test_cli(vec!["install"], &environment).unwrap();
+      assert_eq!(environment.remote_file_request_count(CONFIG_URL), 1);
+      assert_eq!(environment.remote_file_request_count(OTHER_CONFIG_URL), 1);
+      environment.clear_logs();
+
+      // now it uses what's cached without checking for a newer one even though it's stale
+      run_test_cli(vec!["resolved-config"], &environment).unwrap();
+      let text = environment.take_stdout_messages().join("\n");
+      assert!(text.contains(r#""ending": "custom""#), "{}", text);
+      run_test_cli(vec!["resolved-config", "--reload=plugins"], &environment)
+        .map_err(|err| err.assert_exit_code(12))
+        .ok();
+      assert_eq!(environment.remote_file_request_count(CONFIG_URL), 1);
+      assert_eq!(environment.remote_file_request_count(OTHER_CONFIG_URL), 1);
+
+      // it can only be reloaded explicitly
+      let err = run_test_cli(vec!["check", "--reload=config"], &environment).err().unwrap();
+      assert_contains_error(
+        &err,
+        &format!(
+          "Cannot reload the configuration file {CONFIG_URL} because DPRINT_AUTO_INSTALL prevents downloading it automatically. Run `dprint install --reload` to reload it."
+        ),
+      );
+      assert_eq!(environment.remote_file_request_count(CONFIG_URL), 1);
+      run_test_cli(vec!["install", "--reload"], &environment).unwrap();
+      assert_eq!(environment.remote_file_request_count(CONFIG_URL), 2);
+      environment.clear_logs();
+    }
+  }
+
+  #[test]
+  fn should_download_config_files_automatically_when_allowed() {
+    for value in [None, Some(""), Some("1"), Some("true"), Some("config"), Some("wasm,CONFIG")] {
+      let environment = with_remote_config_environment(&format!(r#"{{ "extends": "{}" }}"#, CONFIG_URL));
+      environment.set_env_var(ENV_VAR, value);
+      run_test_cli(vec!["file-paths"], &environment)
+        .map_err(|err| {
+          // the plugins aren't installed
+          assert_eq!(value, Some("config"));
+          err.assert_exit_code(12);
+        })
+        .ok();
+      assert_eq!(environment.remote_file_request_count(CONFIG_URL), 1, "{:?}", value);
+      assert_eq!(environment.remote_file_request_count(OTHER_CONFIG_URL), 1, "{:?}", value);
+      environment.clear_logs();
+    }
+  }
+
+  #[test]
+  fn should_download_config_file_specified_on_command_line() {
+    let environment = with_remote_config_environment("{}");
+    environment.set_env_var(ENV_VAR, Some("wasm"));
+    // it doesn't extend anything
+    run_test_cli(vec!["fmt", "--config", OTHER_CONFIG_URL], &environment).unwrap();
+    assert_eq!(environment.remote_file_request_count(OTHER_CONFIG_URL), 1);
+    assert_eq!(environment.read_file("/file.txt").unwrap(), "text_custom");
+    // and it may be reloaded
+    run_test_cli(vec!["check", "--reload=config", "--config", OTHER_CONFIG_URL], &environment).unwrap();
+    assert_eq!(environment.remote_file_request_count(OTHER_CONFIG_URL), 2);
+
+    environment.clear_logs();
+
+    // what it extends wasn't specified, though
+    let environment = with_remote_config_environment("{}");
+    environment.set_env_var(ENV_VAR, Some("wasm"));
+    let err = run_test_cli(vec!["fmt", "--config", CONFIG_URL], &environment).err().unwrap();
+    assert_contains_error(&err, &not_installed_message(OTHER_CONFIG_URL));
+    assert_eq!(environment.remote_file_request_count(CONFIG_URL), 1);
+    assert_eq!(environment.remote_file_request_count(OTHER_CONFIG_URL), 0);
+    run_test_cli(vec!["install", "--config", CONFIG_URL], &environment).unwrap();
+    environment.clear_logs();
+    run_test_cli(vec!["fmt", "--config", CONFIG_URL], &environment).unwrap();
+    assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
+  }
+
+  #[test]
+  fn should_only_download_config_files_of_descendant_config_explicitly() {
+    let environment = with_remote_config_environment(&format!(r#"{{ "plugins": ["{}"] }}"#, WASM_URL));
+    environment.mk_dir_all("/sub").unwrap();
+    environment
+      .write_file("/sub/dprint.json", &format!(r#"{{ "extends": "{}" }}"#, OTHER_CONFIG_URL))
+      .unwrap();
+    environment.write_file("/sub/file.txt", "text").unwrap();
+    environment.set_env_var(ENV_VAR, Some("wasm"));
+    let err = run_test_cli(vec!["fmt"], &environment).err().unwrap();
+    assert_contains_error(&err, &not_installed_message(OTHER_CONFIG_URL));
+    assert_eq!(environment.remote_file_request_count(OTHER_CONFIG_URL), 0);
+    run_test_cli(vec!["install", "--recursive"], &environment).unwrap();
+    run_test_cli(vec!["fmt"], &environment).unwrap();
+    assert_eq!(environment.read_file("/sub/file.txt").unwrap(), "text_custom");
+    environment.clear_logs();
+  }
+
+  #[test]
+  fn should_only_download_npm_config_files_explicitly() {
+    let tarball = create_test_npm_tarball(&[
+      ("package/config.json", br#"{ "extends": "./base.json" }"#),
+      ("package/base.json", br#"{ "test-plugin": { "ending": "custom" } }"#),
+    ]);
+    let packument_url = "https://registry.npmjs.org/config";
+    let tarball_url = "https://registry.npmjs.org/config/-/config-1.0.0.tgz";
+    let packument = serde_json::json!({ "versions": { "1.0.0": { "dist": { "tarball": tarball_url } } } });
+    let environment = with_remote_config_environment(&format!(r#"{{ "extends": "npm:config@1.0.0/config.json", "plugins": ["{}"] }}"#, WASM_URL));
+    environment.add_remote_file_bytes(tarball_url, tarball);
+    environment.add_remote_file_bytes(packument_url, packument.to_string().into_bytes());
+    environment.set_env_var(ENV_VAR, Some("wasm"));
+    let err = run_test_cli(vec!["fmt"], &environment).err().unwrap();
+    assert_contains_error(&err, &not_installed_message("npm:config@1.0.0"));
+    assert_eq!(environment.remote_file_request_count(packument_url), 0);
+    assert_eq!(environment.remote_file_request_count(tarball_url), 0);
+
+    run_test_cli(vec!["install"], &environment).unwrap();
+    // it's immutable, so there's nothing to reload
+    run_test_cli(vec!["fmt", "--reload=config"], &environment).unwrap();
+    assert_eq!(environment.read_file("/file.txt").unwrap(), "text_custom");
+    assert_eq!(environment.remote_file_request_count(tarball_url), 1);
+    environment.clear_logs();
+  }
+
+  #[test]
+  fn should_use_config_files_in_node_modules() {
+    let environment = with_remote_config_environment(&format!(r#"{{ "extends": "npm:config", "plugins": ["{}"] }}"#, WASM_URL));
+    environment.mk_dir_all("/node_modules/config").unwrap();
+    environment
+      .write_file("/node_modules/config/dprint.json", r#"{ "test-plugin": { "ending": "custom" } }"#)
+      .unwrap();
+    environment.set_env_var(ENV_VAR, Some("wasm"));
+    run_test_cli(vec!["fmt"], &environment).unwrap();
+    assert_eq!(environment.read_file("/file.txt").unwrap(), "text_custom");
+    environment.clear_logs();
+  }
+
+  #[test]
+  fn should_say_to_install_when_cached_config_file_does_not_match_checksum() {
+    let new_text = r#"{ "test-plugin": { "ending": "new" } }"#;
+    let get_config = |text: &str| {
+      let checksum = crate::utils::get_sha256_checksum(text.as_bytes());
+      format!(r#"{{ "extends": "{}@{}", "plugins": ["{}"] }}"#, OTHER_CONFIG_URL, checksum, WASM_URL)
+    };
+    let environment = with_remote_config_environment(&get_config(OTHER_CONFIG_TEXT));
+    environment.set_env_var(ENV_VAR, Some("wasm"));
+    run_test_cli(vec!["install"], &environment).unwrap();
+
+    // ex. a git pull updated it
+    environment.add_remote_file_bytes(OTHER_CONFIG_URL, new_text.as_bytes().to_vec());
+    environment.write_file("/dprint.json", &get_config(new_text)).unwrap();
+    let err = run_test_cli(vec!["fmt"], &environment).err().unwrap();
+    assert_contains_error(&err, "Invalid checksum for extended configuration");
+    assert_contains_error(&err, "It may be out of date. Run `dprint install` to check for a newer one.");
+    assert_eq!(environment.remote_file_request_count(OTHER_CONFIG_URL), 1);
+
+    run_test_cli(vec!["install"], &environment).unwrap();
+    run_test_cli(vec!["fmt"], &environment).unwrap();
+    assert_eq!(environment.read_file("/file.txt").unwrap(), "text_new");
+    environment.clear_logs();
+  }
+
+  const OTHER_CONFIG_TEXT: &str = r#"{ "plugins": ["https://plugins.dprint.dev/test-plugin.wasm"], "test-plugin": { "ending": "custom" } }"#;
+
+  /// An environment with a remote config file that extends another one, whose
+  /// responses are always stale.
+  fn with_remote_config_environment(config_text: &str) -> TestEnvironment {
+    let environment = TestEnvironmentBuilder::with_remote_wasm_plugin()
+      .write_file("/dprint.json", config_text)
+      .write_file("/file.txt", "text")
+      .build();
+    let headers = [("cache-control", "no-cache")];
+    environment.add_remote_file_with_headers(CONFIG_URL, br#"{ "extends": "./other.json" }"#, &headers);
+    environment.add_remote_file_with_headers(OTHER_CONFIG_URL, OTHER_CONFIG_TEXT.as_bytes(), &headers);
+    environment
+  }
+
+  fn not_installed_message(specifier: &str) -> String {
+    format!(
+      "The configuration file {specifier} is not installed and DPRINT_AUTO_INSTALL prevents downloading it automatically. Run `dprint install` to install it."
+    )
+  }
+
+  #[track_caller]
+  fn assert_contains_error(err: &crate::test_helpers::TestAppError, message: &str) {
+    err.assert_exit_code(11);
+    assert!(err.to_string().contains(message), "{}", err.to_string());
   }
 
   fn with_uninstalled_plugin_environment() -> TestEnvironment {

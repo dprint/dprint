@@ -967,6 +967,60 @@ fn should_download_a_remote_config_file_once_with_reload() {
 }
 
 #[test]
+fn should_only_use_a_cached_remote_config_file_when_not_downloading_automatically() {
+  // it errors instead of asking to download from a domain that isn't trusted
+  for url in ["https://plugins.dprint.dev/shared/dprint.json", "https://example.com/dprint.json"] {
+    let environment = TestEnvironmentBuilder::new()
+      .add_remote_wasm_plugin()
+      .with_local_config("/a/dprint.json", |c| {
+        c.add_remote_wasm_plugin().add_config_section("extends", &format!("\"{}\"", url));
+      })
+      .initialize()
+      .build();
+    environment.add_remote_file_with_headers(url, b"{}", &[("cache-control", "no-cache")]);
+    environment.clone().run_in_runtime(async move {
+      let (backend, recv_task, test_client) = setup_backend_with_options(environment.clone(), None, RemoteCacheMode::CacheOnly { reload: false });
+      let backend = Rc::new(backend);
+      let run_test_task = dprint_core::async_runtime::spawn({
+        let environment = environment.clone();
+        let test_client = test_client.clone();
+        async move {
+          initialize_backend(&backend, editor_extension_params()).await;
+          let client = Client {
+            backend: backend.clone(),
+            test_client,
+          };
+          let status = format!("{:?}", client.config_info("/a/dprint.json").await.status);
+          assert!(
+            status.contains(&format!(
+              "The configuration file {} is not installed and DPRINT_AUTO_INSTALL prevents downloading it automatically. Run `dprint install` to install it.",
+              url
+            )),
+            "{}",
+            status
+          );
+          assert_eq!(environment.remote_file_request_count(url), 0);
+
+          // ex. the user ran `dprint install`
+          let base = crate::utils::PathSource::new_local(environment.cwd());
+          environment.set_download_policy(crate::utils::DownloadPolicy::All);
+          crate::utils::resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+            .await
+            .unwrap();
+          environment.set_download_policy(crate::utils::DownloadPolicy::for_editor(&environment));
+          assert_eq!(client.config_info("/a/dprint.json").await.status, FormatStatus::ready());
+          assert_eq!(environment.remote_file_request_count(url), 1);
+          backend.shutdown().await.unwrap();
+        }
+      });
+      try_join!(recv_task, run_test_task).unwrap();
+      test_client.take_messages();
+      environment.clear_logs();
+    });
+  }
+}
+
+#[test]
 fn should_use_a_remote_config_file_that_another_dprint_downloaded_since() {
   const URL: &str = "https://plugins.dprint.dev/shared/dprint.json";
   let environment = TestEnvironmentBuilder::new()

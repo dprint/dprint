@@ -1243,7 +1243,7 @@ impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
     async move {
       // a config file that opts into inheriting does so from the config
       // files in its own ancestor directories
-      let mut config = resolve_config_from_path_with_ancestors(&config_path, self.args.remote_cache_mode(), self.environment).await?;
+      let mut config = resolve_config_from_path_with_ancestors(&config_path, self.args.extends_remote_cache_mode(self.environment), self.environment).await?;
       if !self.args.plugins.is_empty() {
         config.plugins.clone_from(&parent_config.plugins);
       }

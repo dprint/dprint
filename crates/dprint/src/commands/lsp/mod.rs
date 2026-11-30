@@ -260,7 +260,7 @@ pub async fn run_language_server<TEnvironment: Environment>(
     environment,
     plugin_resolver,
     config_path,
-    args.remote_cache_mode(),
+    args.extends_remote_cache_mode(environment),
     session_permissions.clone(),
     rx,
   );
@@ -332,7 +332,7 @@ fn start_message_handler<TEnvironment: Environment>(
     environment.clone(),
     plugin_resolver.clone(),
     config_override,
-    remote_cache_mode == RemoteCacheMode::Reload,
+    remote_cache_mode,
     session_permissions.clone(),
   ));
   let config_completions = Rc::new(ConfigCompletions::new(environment.clone(), scope_container.clone()));

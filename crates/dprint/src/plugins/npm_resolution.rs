@@ -19,7 +19,7 @@ use deno_semver::Version;
 use crate::environment::DownloadOptions;
 use crate::environment::DownloadProxy;
 use crate::environment::Environment;
-use crate::plugins::AutoInstall;
+use crate::plugins::AutoInstallPlugins;
 use crate::utils::DependencyAgeCutoff;
 use crate::utils::MinimumDependencyAge;
 use crate::utils::MinimumDependencyAgeArg;
@@ -632,7 +632,7 @@ pub async fn resolve_npm_from_registry(options: ResolveNpmRegistryOptions<'_>, e
 pub async fn resolve_npm_from_node_modules(
   specifier: &NpmSpecifier,
   config_dir: &Path,
-  auto_install: AutoInstall,
+  auto_install: AutoInstallPlugins,
   environment: &impl Environment,
 ) -> Result<NpmResolvedPlugin> {
   let package_dir = match find_package_in_node_modules(&specifier.name, config_dir, environment)? {
@@ -3713,7 +3713,7 @@ mod tests {
         version: None,
         path: "plugin.json".to_string(),
       };
-      let resolved = resolve_npm_from_node_modules(&specifier, Path::new(case.config_dir), AutoInstall::Never, &environment)
+      let resolved = resolve_npm_from_node_modules(&specifier, Path::new(case.config_dir), AutoInstallPlugins::Never, &environment)
         .await
         .unwrap();
       let executable = resolved.pre_resolved_executable.unwrap();
@@ -3831,7 +3831,7 @@ mod tests {
       version: None,
       path: "plugin.json".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
+    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstallPlugins::Always, &environment).await {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -3866,7 +3866,7 @@ mod tests {
       version: None,
       path: "plugin.json".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
+    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstallPlugins::Always, &environment).await {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -3984,7 +3984,7 @@ mod tests {
       version: None,
       path: "plugin.wasm".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
+    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstallPlugins::Always, &environment).await {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -4016,7 +4016,7 @@ mod tests {
       version: None,
       path: "plugin.json".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
+    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstallPlugins::Always, &environment).await {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -4040,7 +4040,7 @@ mod tests {
       version: None,
       path: "plugin.wasm".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
+    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstallPlugins::Always, &environment).await {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -4068,7 +4068,7 @@ mod tests {
       version: None,
       path: "plugin.json".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstall::Always, &environment).await {
+    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstallPlugins::Always, &environment).await {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
