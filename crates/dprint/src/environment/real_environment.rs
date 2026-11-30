@@ -515,7 +515,7 @@ impl Environment for RealEnvironment {
     })
   }
 
-  fn file_stat(&self, path: &Path) -> Option<FileStat> {
+  fn file_stat(&self, path: &Path) -> io::Result<FileStat> {
     crate::utils::real_file_stat(path)
   }
 

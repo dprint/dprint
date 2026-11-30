@@ -160,7 +160,12 @@ impl<TEnvironment: Environment> FileStats<TEnvironment> {
   }
 
   fn get_stat_hash(&self, path: &Path) -> Option<StatHash> {
-    let stat = self.environment.file_stat(path)?;
+    // not trusting the stats on an error means the file gets read, which surfaces
+    // the error when it's a problem with the file
+    let stat = self.environment.file_stat(path).ok()?;
+    if !stat.is_file {
+      return None; // what a symlink points at could change
+    }
     if self.start_time.duration_since(stat.modified.max(stat.changed)).ok()? < MIN_AGE {
       return None;
     }

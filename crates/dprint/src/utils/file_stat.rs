@@ -1,3 +1,4 @@
+use std::io;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -6,6 +7,8 @@ use sys_traits::FsMetadataValue;
 
 /// What says that a file might have changed.
 pub struct FileStat {
+  /// `false` for anything else, including a symlink to a file.
+  pub is_file: bool,
   pub size: u64,
   pub modified: SystemTime,
   /// Unlike the modified time, this can't easily be set to a previous time.
@@ -15,18 +18,16 @@ pub struct FileStat {
 }
 
 impl FileStat {
-  /// Gets the stat or `None` when it's not a file or can't be determined.
-  pub fn from_symlink_metadata(sys: &impl FsMetadata, path: &Path) -> Option<Self> {
-    let metadata = sys.fs_symlink_metadata(path).ok()?;
-    if !metadata.file_type().is_file() {
-      return None; // what a symlink points at could change
-    }
-    Some(Self {
+  /// Errors when the file system doesn't have what's necessary.
+  pub fn from_symlink_metadata(sys: &impl FsMetadata, path: &Path) -> io::Result<Self> {
+    let metadata = sys.fs_symlink_metadata(path)?;
+    Ok(Self {
+      is_file: metadata.file_type().is_file(),
       size: metadata.len(),
-      modified: metadata.modified().ok()?,
-      changed: metadata.changed().ok()?,
-      file_id: metadata.ino().unwrap_or(0).into(),
-      device_id: metadata.dev().unwrap_or(0),
+      modified: metadata.modified()?,
+      changed: metadata.changed()?,
+      file_id: metadata.ino()?.into(),
+      device_id: metadata.dev()?,
     })
   }
 }
@@ -39,8 +40,9 @@ pub fn has_fast_file_stat() -> bool {
   true
 }
 
-/// Stats a file on the real file system.
-pub fn real_file_stat(path: &Path) -> Option<FileStat> {
+/// Stats a path on the real file system, which is an `Unsupported` error when
+/// `has_fast_file_stat` is `false`.
+pub fn real_file_stat(path: &Path) -> io::Result<FileStat> {
   #[cfg(windows)]
   return windows::file_stat(path);
   #[cfg(not(windows))]
@@ -50,6 +52,7 @@ pub fn real_file_stat(path: &Path) -> Option<FileStat> {
 #[cfg(windows)]
 mod windows {
   use std::ffi::c_void;
+  use std::io;
   use std::os::windows::ffi::OsStrExt;
   use std::path::Path;
   use std::sync::OnceLock;
@@ -89,11 +92,16 @@ mod windows {
 
   /// Uses `GetFileInformationByName` because getting the metadata any other way opens
   /// the file, which can be slower than reading it (ex. because of filter drivers).
-  pub fn file_stat(path: &Path) -> Option<FileStat> {
-    let get_file_information_by_name = get_file_information_by_name()?;
+  pub fn file_stat(path: &Path) -> io::Result<FileStat> {
+    let Some(get_file_information_by_name) = get_file_information_by_name() else {
+      return Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "This version of Windows does not have GetFileInformationByName.",
+      ));
+    };
     let mut path = path.as_os_str().encode_wide().collect::<Vec<_>>();
     if path.contains(&0) {
-      return None;
+      return Err(io::Error::new(io::ErrorKind::InvalidInput, "The path has a null character."));
     }
     path.push(0);
     let mut info = FileStatBasicInformation::default();
@@ -106,14 +114,15 @@ mod windows {
         std::mem::size_of::<FileStatBasicInformation>() as u32,
       )
     };
-    // what a symlink points at could change
-    if success == 0 || info.file_attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-      return None;
+    if success == 0 {
+      return Err(io::Error::last_os_error());
     }
-    Some(FileStat {
-      size: info.end_of_file.try_into().ok()?,
-      modified: to_system_time(info.last_write_time)?,
-      changed: to_system_time(info.change_time)?,
+    let no_time = || io::Error::new(io::ErrorKind::Unsupported, "The file system does not have the time.");
+    Ok(FileStat {
+      is_file: info.file_attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0,
+      size: info.end_of_file as u64,
+      modified: to_system_time(info.last_write_time).ok_or_else(no_time)?,
+      changed: to_system_time(info.change_time).ok_or_else(no_time)?,
       file_id: u128::from_le_bytes(info.file_id_128),
       device_id: info.volume_serial_number as u64,
     })
@@ -153,5 +162,28 @@ mod windows {
     let file_time = u64::try_from(file_time).ok().filter(|time| *time > 0)?;
     let duration = Duration::new(file_time / 10_000_000, (file_time % 10_000_000) as u32 * 100);
     SystemTime::UNIX_EPOCH.checked_add(duration.checked_sub(Duration::from_secs(UNIX_EPOCH_SECS))?)
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+
+  #[test]
+  fn stats_paths() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let path = temp_dir.path().join("file");
+    std::fs::write(&path, "text").unwrap();
+    if !has_fast_file_stat() {
+      assert_eq!(real_file_stat(&path).err().unwrap().kind(), io::ErrorKind::Unsupported);
+      return;
+    }
+    let stat = real_file_stat(&path).unwrap();
+    assert!(stat.is_file);
+    assert_eq!(stat.size, 4);
+    assert_eq!(stat.modified, std::fs::metadata(&path).unwrap().modified().unwrap());
+    assert!(!real_file_stat(temp_dir.path()).unwrap().is_file);
+    let err = real_file_stat(&temp_dir.path().join("other")).err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
   }
 }

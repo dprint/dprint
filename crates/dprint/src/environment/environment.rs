@@ -395,9 +395,9 @@ pub trait Environment:
   fn path_kind(&self, path: impl AsRef<Path>) -> Option<PathKind>;
   /// Reads what a symlink points at without following it any further, which
   /// may be relative to the symlink's directory.
-  /// Stats a file without opening it, or `None` when that's not possible or
-  /// it's not a file.
-  fn file_stat(&self, path: &Path) -> Option<FileStat> {
+  /// Stats a path without opening it or following symlinks. This is an
+  /// `Unsupported` error when the system is not capable of it.
+  fn file_stat(&self, path: &Path) -> io::Result<FileStat> {
     FileStat::from_symlink_metadata(self, path)
   }
   fn read_link(&self, path: impl AsRef<Path>) -> io::Result<PathBuf>;
