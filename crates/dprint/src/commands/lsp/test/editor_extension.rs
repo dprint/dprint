@@ -5559,7 +5559,11 @@ fn should_ignore_a_session_id_that_is_not_valid() {
     });
     // so the decisions are lost like without one
     let sessions_dir = get_session_file_path(&environment, SESSION_ID).parent().unwrap().to_path_buf();
-    assert!(environment.dir_info(&sessions_dir).map(|entries| entries.is_empty()).unwrap_or(true));
+    assert!(
+      sys_traits::FsReadDir::fs_read_dir(&environment, &sessions_dir)
+        .map(|mut entries| entries.next().is_none())
+        .unwrap_or(true)
+    );
     run_session_until_the_server_exits(&environment, params(), |client| {
       async move {
         assert!(!client.config_info("/dprint.json").await.status.approvals()[0].denied);

@@ -13,7 +13,6 @@ use dprint_core::plugins::wasm::{self};
 use jsonc_parser::cst::CstInputValue;
 use jsonc_parser::cst::CstRootNode;
 
-use crate::environment::DirEntry;
 use crate::environment::Environment;
 use crate::plugins::InfoFile;
 use crate::plugins::InfoFilePluginInfo;
@@ -36,6 +35,8 @@ use crate::utils::SettingsCheckbox;
 use crate::utils::SettingsEditorState;
 use crate::utils::SettingsOption;
 use crate::utils::SettingsOptions;
+use crate::utils::fs::DirEntry;
+use crate::utils::fs::collect_dir_entries;
 use crate::utils::resolve_global_gitignore_lines;
 use crate::utils::show_multi_select;
 use crate::utils::show_settings_editor;
@@ -1329,7 +1330,7 @@ fn scan_project_files(environment: &impl Environment) -> ProjectFiles {
   let mut files_remaining = MAX_SCAN_FILES;
   let mut dirs_remaining = MAX_SCAN_DIRS;
   let mut pending_dirs = VecDeque::from([environment.cwd().into_path_buf()]);
-  let mut gitignores = GitIgnoreTree::new(
+  let gitignores = GitIgnoreTree::new(
     environment.clone(),
     GitIgnoreTreeOptions {
       include_paths: Vec::new(),
@@ -1343,7 +1344,7 @@ fn scan_project_files(environment: &impl Environment) -> ProjectFiles {
       break;
     }
     dirs_remaining -= 1;
-    let Ok(entries) = environment.dir_info(&dir) else {
+    let Ok(entries) = collect_dir_entries(environment, &dir) else {
       continue; // best-effort: skip directories we can't read
     };
     let gitignore = gitignores.get_resolved_git_ignore_for_dir_children(&dir, DirEntriesHint::from_dir_entries(&entries));
@@ -1358,7 +1359,7 @@ fn scan_project_files(environment: &impl Environment) -> ProjectFiles {
             pending_dirs.push_back(path);
           }
         }
-        DirEntry::File { path } => {
+        DirEntry::File { path, .. } => {
           if is_ignored(&path, false) {
             continue;
           }

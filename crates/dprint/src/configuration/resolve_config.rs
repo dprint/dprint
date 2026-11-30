@@ -23,6 +23,7 @@ use crate::configuration::ConfigMapValue;
 use crate::configuration::deserialize_config;
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
+use crate::incremental::IncrementalMode;
 use crate::patterns::ConfigPatternBases;
 use crate::patterns::new_config_glob_pattern;
 use crate::patterns::process_config_pattern;
@@ -73,7 +74,7 @@ pub struct ResolvedConfig {
   pub includes: Option<Vec<String>>,
   pub excludes: Option<Vec<String>>,
   pub plugins: Vec<PluginSourceReference>,
-  pub incremental: Option<bool>,
+  pub incremental: Option<IncrementalMode>,
   /// Maps a shebang line (ex. `#!/usr/bin/env bash`) to a file extension so
   /// extensionless scripts can be routed to a plugin.
   pub shebangs: Option<IndexMap<String, String>>,
@@ -363,7 +364,7 @@ async fn resolve_config_from_path_with_bytes_inner<TEnvironment: Environment>(
   let includes = take_array_from_config_map(&mut config_map, "includes").map_err(with_source)?;
   let excludes = take_array_from_config_map(&mut config_map, "excludes").map_err(with_source)?;
 
-  let incremental = take_bool_from_config_map(&mut config_map, "incremental").map_err(with_source)?;
+  let incremental = take_incremental_from_config_map(&mut config_map).map_err(with_source)?;
   let shebangs = take_shebangs_from_config_map(&mut config_map).map_err(with_source)?;
   let inherit = take_bool_from_config_map(&mut config_map, "inherit").map_err(with_source)?;
   if inherit == Some(true) && config_path_and_text.is_global_config {
@@ -1228,6 +1229,18 @@ fn take_shebangs_from_config_map(config_map: &mut ConfigMap) -> Result<Option<In
     }
     Some(_) => bail!("Expected object in 'shebangs' property."),
     None => Ok(None),
+  }
+}
+
+fn take_incremental_from_config_map(config_map: &mut ConfigMap) -> Result<Option<IncrementalMode>> {
+  let Some(value) = config_map.shift_remove("incremental") else {
+    return Ok(None);
+  };
+  match value {
+    ConfigMapValue::KeyValue(ConfigKeyValue::Bool(value)) => Ok(Some(IncrementalMode::from_bool(value))),
+    // the booleans need to be specified as booleans
+    ConfigMapValue::KeyValue(ConfigKeyValue::String(value)) if value == "content" || value == "metadata" => Ok(IncrementalMode::parse(&value)),
+    _ => bail!("Expected a boolean, \"content\", or \"metadata\" in 'incremental' property."),
   }
 }
 
@@ -3361,7 +3374,7 @@ mod tests {
     environment.clone().run_in_runtime(async move {
       let result = get_result("/test.json", &environment).await.unwrap();
       assert_eq!(environment.take_stdout_messages().len(), 0);
-      assert_eq!(result.incremental, Some(true));
+      assert_eq!(result.incremental, Some(IncrementalMode::Auto));
     });
   }
 
@@ -3381,7 +3394,32 @@ mod tests {
     environment.clone().run_in_runtime(async move {
       let result = get_result("/test.json", &environment).await.unwrap();
       assert_eq!(environment.take_stdout_messages().len(), 0);
-      assert_eq!(result.incremental, Some(false));
+      assert_eq!(result.incremental, Some(IncrementalMode::Disabled));
+    });
+  }
+
+  #[test]
+  fn should_handle_incremental_modes() {
+    let environment = TestEnvironment::new();
+    environment.clone().run_in_runtime(async move {
+      for (value, expected) in [
+        ("content", Some(IncrementalMode::Content)),
+        ("metadata", Some(IncrementalMode::Metadata)),
+        ("true", None),
+        ("other", None),
+      ] {
+        let text = format!(r#"{{ "incremental": "{}", "plugins": ["./testing/asdf.wasm"] }}"#, value);
+        environment.write_file("/test.json", &text).unwrap();
+        let result = get_result("/test.json", &environment).await;
+        match expected {
+          Some(expected) => assert_eq!(result.unwrap().incremental, Some(expected)),
+          None => assert!(
+            format!("{:#}", result.err().unwrap()).contains("Expected a boolean, \"content\", or \"metadata\" in 'incremental' property."),
+            "{}",
+            value
+          ),
+        }
+      }
     });
   }
 
@@ -3614,7 +3652,7 @@ mod tests {
         PluginSourceReference::new_remote_from_str("https://plugins.dprint.dev/test-plugin.wasm"),
         PluginSourceReference::new_remote_from_str("https://plugins.dprint.dev/json.wasm"),
       ],
-      incremental: Some(true),
+      incremental: Some(IncrementalMode::Auto),
       shebangs: None,
       inherit: None,
       config_map: ConfigMap::from([
@@ -3680,7 +3718,7 @@ mod tests {
     // includes are not inherited
     assert_eq!(result.includes, None);
     // incremental is inherited when not specified
-    assert_eq!(result.incremental, Some(true));
+    assert_eq!(result.incremental, Some(IncrementalMode::Auto));
     assert_eq!(
       result.config_map,
       ConfigMap::from([

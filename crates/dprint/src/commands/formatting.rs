@@ -278,7 +278,7 @@ pub async fn check<TEnvironment: Environment>(
             // correctly formatted file because it hasn't undergone a stable
             // formatting check
             if let Some(incremental_file) = &incremental_file {
-              incremental_file.update_file(formatted_bytes);
+              incremental_file.update_unchanged_file(file_path, formatted_bytes);
             }
           }
           Ok(())
@@ -463,7 +463,11 @@ pub async fn format<TEnvironment: Environment>(
         let incremental_file = incremental_file.clone();
         move |file_path, file_bytes, formatted_bytes, _, environment| {
           if let Some(incremental_file) = &incremental_file {
-            incremental_file.update_file(formatted_bytes);
+            if formatted_bytes == file_bytes {
+              incremental_file.update_unchanged_file(file_path, formatted_bytes);
+            } else {
+              incremental_file.update_file(formatted_bytes);
+            }
           }
 
           if formatted_bytes != file_bytes {
@@ -624,6 +628,8 @@ mod test {
   use crate::environment::Environment;
   use crate::environment::TestEnvironment;
   use crate::environment::TestEnvironmentBuilder;
+  use crate::incremental::IncrementalMode;
+  use crate::incremental::should_use_file_stats;
   use crate::test_helpers;
   use crate::test_helpers::PROCESS_PLUGIN_ZIP_CHECKSUM;
   use crate::test_helpers::TestAppError;
@@ -636,6 +642,8 @@ mod test {
   use crate::test_helpers::run_test_cli;
   use crate::test_helpers::run_test_cli_with_stdin;
   use crate::utils::TestStdInReader;
+  use crate::utils::fs::DirEntry;
+  use crate::utils::fs::collect_dir_entries;
   use crate::utils::get_difference;
 
   #[test]
@@ -1099,6 +1107,70 @@ mod test {
     // the instance that ran out of stack isn't used again, and the other files still format
     assert_eq!(environment.read_file("/file2.txt").unwrap(), "test_formatted");
     assert_eq!(environment.read_file("/file3.txt").unwrap(), "test_formatted");
+  }
+
+  #[test]
+  fn should_format_with_wasm_plugin_on_the_thread_of_the_wasm_plugin() {
+    // the plugin formats embedded text as a txt_ps file, which it's configured to match as well
+    let build = || {
+      let mut builder = TestEnvironmentBuilder::new();
+      builder.add_remote_wasm_plugin().with_default_config(|c| {
+        c.add_remote_wasm_plugin().add_includes("**/*.txt").add_config_section(
+          "test-plugin",
+          r#"{
+            "file_extensions": ["txt", "txt_ps"],
+            "overrides": [{ "files": "**/test.txt_ps", "ending": "override" }]
+          }"#,
+        );
+      });
+      builder
+    };
+    let mut builder = build();
+    for i in 0..20 {
+      builder.write_file(format!("/file{i}.txt"), "plugin: text");
+      builder.write_file(format!("/nested{i}.txt"), "plugin: plugin: text");
+      builder.write_file(format!("/config{i}.txt"), "plugin-config: text");
+    }
+    let environment = builder.initialize().build();
+    run_test_cli(vec!["fmt"], &environment).unwrap();
+    for i in 0..20 {
+      assert_eq!(environment.read_file(format!("/file{i}.txt")).unwrap(), "plugin: text_override_formatted");
+      assert_eq!(
+        environment.read_file(format!("/nested{i}.txt")).unwrap(),
+        "plugin: plugin: text_override_override_formatted"
+      );
+      assert_eq!(
+        environment.read_file(format!("/config{i}.txt")).unwrap(),
+        "plugin-config: text_custom_config_formatted"
+      );
+    }
+    environment.clear_logs();
+
+    // the errors are the same, and the other files still get formatted
+    let mut builder = build();
+    for i in 0..20 {
+      builder.write_file(format!("/file{i}.txt"), "plugin: text");
+    }
+    let environment = builder
+      .write_file("/error.txt", "plugin: should_error")
+      .write_file("/overflow.txt", "plugin: should_overflow_stack")
+      .initialize()
+      .build();
+    let error_message = run_test_cli(vec!["fmt"], &environment).err().unwrap();
+    assert_eq!(error_message.to_string(), "Had 2 errors formatting.");
+    let mut messages = environment.take_stderr_messages();
+    messages.sort();
+    assert_eq!(
+      messages,
+      vec![
+        "Error formatting /error.txt. Message: Did error.".to_string(),
+        "Error formatting /overflow.txt. Message: test-plugin ran out of stack, which happens when the code is nested too deeply.".to_string(),
+      ]
+    );
+    for i in 0..20 {
+      assert_eq!(environment.read_file(format!("/file{i}.txt")).unwrap(), "plugin: text_override_formatted");
+    }
+    environment.clear_logs();
   }
 
   #[test]
@@ -5435,31 +5507,35 @@ text2"
       .build();
     let read_incremental_file = || {
       let dir = environment.get_cache_dir().join_panic_relative("incremental");
-      let entries = environment.dir_info(&dir).unwrap();
+      let entries = collect_dir_entries(&environment, dir.as_ref()).unwrap();
       assert_eq!(entries.len(), 1);
       match &entries[0] {
-        crate::environment::DirEntry::File { path, .. } => environment.read_file(path).unwrap(),
+        DirEntry::File { path, .. } => environment.read_file_bytes(path).unwrap(),
         entry => panic!("Expected a file: {:?}", entry),
       }
     };
-    let read_file_hashes = |text: &str| -> Vec<u64> {
-      let data: serde_json::Value = serde_json::from_str(text).unwrap();
-      data["fileHashes"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect()
+    // the plugins hash, the number of file stats when they're used (none because the
+    // files are too new), and then the file hashes, each 8 bytes
+    let read_file_hashes = |bytes: &[u8]| -> Vec<u64> {
+      assert_eq!(bytes.len() % 8, 0);
+      bytes[if should_use_file_stats(IncrementalMode::Auto, &environment) { 16 } else { 8 }..]
+        .chunks_exact(8)
+        .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
+        .collect()
     };
     let skipped_msg = "Incremental file unchanged. Skipping write.";
 
     run_test_cli(vec!["fmt", "--log-level=debug"], &environment).unwrap();
     assert!(!environment.take_stderr_messages().iter().any(|msg| msg.contains(skipped_msg)));
-    let first_text = read_incremental_file();
-    assert_eq!(read_file_hashes(&first_text).len(), 3);
+    let first_bytes = read_incremental_file();
+    assert_eq!(read_file_hashes(&first_bytes).len(), 3);
 
     // nothing changed, so the file is not rewritten and its bytes stay the same
-    // (the hashes are serialized from a HashSet, so a rewrite would reorder them)
     for _ in 0..3 {
       environment.clear_logs();
       run_test_cli(vec!["fmt", "--log-level=debug"], &environment).unwrap();
       assert!(environment.take_stderr_messages().iter().any(|msg| msg.contains(skipped_msg)));
-      assert_eq!(read_incremental_file(), first_text);
+      assert_eq!(read_incremental_file(), first_bytes);
     }
 
     // formatting a subset of already formatted files learns nothing new, so
@@ -5467,7 +5543,7 @@ text2"
     environment.clear_logs();
     run_test_cli(vec!["fmt", "--log-level=debug", "/file1.txt"], &environment).unwrap();
     assert!(environment.take_stderr_messages().iter().any(|msg| msg.contains(skipped_msg)));
-    assert_eq!(read_incremental_file(), first_text);
+    assert_eq!(read_incremental_file(), first_bytes);
 
     // a file changed in a partial run, so the file is rewritten with the new
     // hash merged into the existing ones (the old hash of the changed file is
@@ -5501,6 +5577,216 @@ text2"
     assert!(!environment.take_stderr_messages().iter().any(|msg| msg.contains(skipped_msg)));
     assert_eq!(read_file_hashes(&read_incremental_file()).len(), 3);
     environment.clear_logs();
+  }
+
+  #[test]
+  fn should_store_incremental_file_in_node_modules_when_exists() {
+    let no_change_msg = "No change: /file1.txt";
+    let environment = TestEnvironmentBuilder::with_remote_wasm_plugin()
+      .with_default_config(|c| {
+        c.add_remote_wasm_plugin();
+      })
+      .write_file("/file1.txt", "text1")
+      .initialize()
+      .build();
+    environment.mk_dir_all("/node_modules").unwrap();
+    let incremental_file_path = &get_node_modules_incremental_file_path(&environment, "/", "");
+    let cache_incremental_dir = environment.get_cache_dir().join_panic_relative("incremental");
+
+    run_test_cli(vec!["fmt"], &environment).unwrap();
+    assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
+    assert!(environment.path_exists(incremental_file_path));
+    assert!(!environment.path_exists(&cache_incremental_dir));
+
+    // the stored incremental file is used on the next run
+    environment.clear_logs();
+    run_test_cli(vec!["fmt", "--log-level=debug"], &environment).unwrap();
+    assert!(environment.take_stderr_messages().iter().any(|msg| msg.contains(no_change_msg)));
+
+    // without a node_modules folder, it's stored in the cache directory again
+    environment.remove_dir_all("/node_modules").unwrap();
+    environment.clear_logs();
+    run_test_cli(vec!["fmt"], &environment).unwrap();
+    assert!(!environment.path_exists(incremental_file_path));
+    assert_eq!(collect_dir_entries(&environment, cache_incremental_dir.as_ref()).unwrap().len(), 1);
+  }
+
+  #[test]
+  fn should_not_use_file_stats_on_ci() {
+    let environment = TestEnvironmentBuilder::with_remote_wasm_plugin()
+      .with_default_config(|c| {
+        c.add_remote_wasm_plugin();
+      })
+      .write_file("/file1.txt", "text1_formatted")
+      .initialize()
+      .build();
+    environment.set_ci(true);
+    let incremental_file_name = || {
+      let dir = environment.get_cache_dir().join_panic_relative("incremental");
+      let file_paths = get_dir_file_paths(&environment, &dir.to_string_lossy());
+      assert_eq!(file_paths.len(), 1);
+      file_paths[0].clone()
+    };
+
+    run_test_cli(vec!["check"], &environment).unwrap();
+    let file_name = incremental_file_name();
+    assert!(file_name.ends_with("-v1"), "{}", file_name);
+
+    // the next run uses the same file
+    environment.clear_logs();
+    run_test_cli(vec!["check", "--log-level=debug"], &environment).unwrap();
+    let messages = environment.take_stderr_messages();
+    assert!(messages.iter().any(|msg| msg.contains("No change: /file1.txt")), "{:?}", messages);
+    assert_eq!(incremental_file_name(), file_name);
+  }
+
+  #[test]
+  fn should_use_specified_incremental_mode() {
+    const CONTENT: &[&str] = &["-v1"];
+    // not every version of Windows has what's necessary
+    let metadata: &[&str] = if crate::utils::has_fast_file_stat() { &["-v1-stats"] } else { &["-v1"] };
+    let config_texts = ["", r#""incremental": "content","#, r#""incremental": "metadata","#, r#""incremental": false,"#];
+    // for each of the config texts
+    let default = if cfg!(target_os = "macos") { metadata } else { CONTENT };
+    let args: [(&str, [&[&str]; 4]); 5] = [
+      ("", [default, CONTENT, metadata, &[]]),
+      ("--incremental", [default, CONTENT, metadata, default]),
+      ("--incremental=content", [CONTENT; 4]),
+      ("--incremental=metadata", [metadata; 4]),
+      ("--incremental=false", [&[]; 4]),
+    ];
+    for (arg, expected) in args {
+      for (config_text, expected) in config_texts.iter().zip(expected) {
+        let environment = TestEnvironmentBuilder::with_remote_wasm_plugin()
+          .write_file("/file1.txt", "text1_formatted")
+          .build();
+        let plugin = "https://plugins.dprint.dev/test-plugin.wasm";
+        let text = format!(r#"{{ {} "plugins": ["{}"] }}"#, config_text, plugin);
+        environment.write_file("/dprint.json", &text).unwrap();
+        let mut cli_args = vec!["check"];
+        cli_args.extend(Some(arg).filter(|arg| !arg.is_empty()));
+        run_test_cli(cli_args, &environment).unwrap();
+        environment.clear_logs();
+        let dir = environment.get_cache_dir().join_panic_relative("incremental");
+        let file_paths = if environment.path_exists(&dir) {
+          get_dir_file_paths(&environment, &dir.to_string_lossy())
+        } else {
+          Vec::new()
+        };
+        let suffixes = file_paths.iter().map(|path| &path[path.rfind("-v").unwrap()..]).collect::<Vec<_>>();
+        assert_eq!(suffixes, expected, "{:?} {}", arg, config_text);
+      }
+    }
+  }
+
+  #[test]
+  fn should_store_incremental_files_of_workspace_in_node_modules() {
+    let environment = TestEnvironmentBuilder::with_remote_wasm_plugin()
+      .with_default_config(|c| {
+        c.add_remote_wasm_plugin();
+      })
+      // has its own node_modules, so uses it
+      .with_local_config("/packages/a/dprint.json", |c| {
+        c.add_remote_wasm_plugin();
+      })
+      // has no node_modules, so uses the root's
+      .with_local_config("/packages/b/dprint.json", |c| {
+        c.add_remote_wasm_plugin();
+      })
+      .write_file("/file.txt", "text")
+      .write_file("/packages/a/file.txt", "text")
+      .write_file("/packages/b/file.txt", "text")
+      .initialize()
+      .build();
+    for dir in ["/.git", "/node_modules", "/packages/a/node_modules"] {
+      environment.mk_dir_all(dir).unwrap();
+    }
+
+    run_test_cli(vec!["fmt"], &environment).unwrap();
+    assert_eq!(environment.take_stdout_messages(), vec![get_plural_formatted_text(3)]);
+    assert_eq!(
+      get_dir_file_paths(&environment, "/node_modules/.cache/dprint"),
+      sorted(vec![
+        get_node_modules_incremental_file_path(&environment, "/", ""),
+        get_node_modules_incremental_file_path(&environment, "/", "packages/b"),
+      ])
+    );
+    assert_eq!(
+      get_dir_file_paths(&environment, "/packages/a/node_modules/.cache/dprint"),
+      vec![get_node_modules_incremental_file_path(&environment, "/packages/a", "")]
+    );
+    assert!(!environment.path_exists(environment.get_cache_dir().join_panic_relative("incremental")));
+
+    // each config file uses its own incremental file on the next run
+    environment.clear_logs();
+    run_test_cli(vec!["fmt", "--log-level=debug"], &environment).unwrap();
+    let stderr_messages = environment.take_stderr_messages();
+    for file_path in ["/file.txt", "/packages/a/file.txt", "/packages/b/file.txt"] {
+      assert!(
+        stderr_messages.iter().any(|msg| msg.contains(&format!("No change: {}", file_path))),
+        "{file_path}: {stderr_messages:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn should_only_search_ancestors_for_node_modules_within_git_repo() {
+    let environment = TestEnvironmentBuilder::with_remote_wasm_plugin()
+      .with_local_config("/project/sub/dprint.json", |c| {
+        c.add_remote_wasm_plugin();
+      })
+      .write_file("/project/sub/file.txt", "text")
+      .initialize()
+      .build();
+    environment.mk_dir_all("/project/node_modules").unwrap();
+    environment.set_cwd("/project/sub");
+    let cache_incremental_dir = environment.get_cache_dir().join_panic_relative("incremental");
+
+    // not in a git repo, so the ancestor's node_modules isn't used
+    run_test_cli(vec!["fmt"], &environment).unwrap();
+    assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
+    assert!(!environment.path_exists("/project/node_modules/.cache"));
+    assert_eq!(collect_dir_entries(&environment, cache_incremental_dir.as_ref()).unwrap().len(), 1);
+
+    // within the git repo, so it's used
+    // (a .git file like in a linked worktree or submodule)
+    environment.write_file("/project/.git", "gitdir: /other/.git/worktrees/project").unwrap();
+    run_test_cli(vec!["fmt"], &environment).unwrap();
+    assert_eq!(
+      get_dir_file_paths(&environment, "/project/node_modules/.cache/dprint"),
+      vec![get_node_modules_incremental_file_path(&environment, "/project", "sub")]
+    );
+    environment.clear_logs();
+  }
+
+  #[test]
+  fn should_warn_and_format_when_incremental_file_corrupt() {
+    let environment = TestEnvironmentBuilder::with_remote_wasm_plugin()
+      .with_default_config(|c| {
+        c.add_remote_wasm_plugin();
+      })
+      .write_file("/file1.txt", "text1_formatted")
+      .initialize()
+      .build();
+    environment.mk_dir_all("/node_modules").unwrap();
+    let incremental_file_path = &get_node_modules_incremental_file_path(&environment, "/", "");
+    run_test_cli(vec!["fmt"], &environment).unwrap();
+    environment.write_file(incremental_file_path, "corrupt").unwrap();
+
+    environment.clear_logs();
+    run_test_cli(vec!["fmt", "--log-level=debug"], &environment).unwrap();
+    let stderr_messages = environment.take_stderr_messages();
+    assert!(
+      stderr_messages
+        .iter()
+        .any(|msg| msg.contains("Error reading incremental file") && msg.contains("The file is corrupt."))
+    );
+    assert!(!stderr_messages.iter().any(|msg| msg.contains("No change: /file1.txt")));
+
+    // the file is written again, so the next run uses it
+    environment.clear_logs();
+    run_test_cli(vec!["fmt", "--log-level=debug"], &environment).unwrap();
+    assert!(environment.take_stderr_messages().iter().any(|msg| msg.contains("No change: /file1.txt")));
   }
 
   #[test]
@@ -8052,5 +8338,35 @@ text_formatted"
     assert_eq!(environment.read_file("/file.txt_ps").unwrap(), "text_formatted_process");
 
     let _ = environment.take_stderr_messages(); // drain process-plugin extract progress
+  }
+
+  fn get_node_modules_incremental_file_path(environment: &TestEnvironment, node_modules_parent_dir: &str, relative_path: &str) -> String {
+    format!(
+      "{}/node_modules/.cache/dprint/incremental-{}-v1{}",
+      node_modules_parent_dir.trim_end_matches('/'),
+      crate::utils::get_bytes_hash(relative_path.as_bytes()),
+      if should_use_file_stats(IncrementalMode::Auto, environment) {
+        "-stats"
+      } else {
+        ""
+      }
+    )
+  }
+
+  fn get_dir_file_paths(environment: &TestEnvironment, dir_path: &str) -> Vec<String> {
+    let file_paths = collect_dir_entries(environment, dir_path.as_ref())
+      .unwrap()
+      .into_iter()
+      .map(|entry| match entry {
+        DirEntry::File { path, .. } => path.to_string_lossy().replace('\\', "/"),
+        entry => panic!("Expected a file: {:?}", entry),
+      })
+      .collect();
+    sorted(file_paths)
+  }
+
+  fn sorted(mut values: Vec<String>) -> Vec<String> {
+    values.sort();
+    values
   }
 }

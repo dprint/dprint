@@ -3,12 +3,16 @@ use anyhow::Result;
 use anyhow::anyhow;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use sys_traits::FsDirEntry;
+use sys_traits::FsReadDir;
 
 use crate::arg_parser::ConfigDiscovery;
 use crate::configuration::DOT_CONFIG_DIR_NAME;
@@ -18,15 +22,15 @@ use crate::configuration::get_dot_config_file_paths;
 use crate::configuration::is_dot_config_dir;
 use crate::configuration::is_dot_config_dir_name;
 use crate::environment::CanonicalizedPathBuf;
-use crate::environment::DirEntry;
 use crate::environment::Environment;
-use crate::environment::PathKind;
+use crate::utils::fs::DirEntry;
 use crate::utils::gitignore::DirEntriesHint;
+use crate::utils::gitignore::DirGitIgnores;
 use crate::utils::gitignore::GitIgnoreTree;
 use crate::utils::gitignore::GitIgnoreTreeOptions;
 use crate::utils::gitignore::resolve_global_gitignore_lines;
 use crate::utils::read_matching_shebang_line;
-use indexmap::IndexSet;
+use indexmap::IndexMap;
 
 use super::ExcludeMatchDetail;
 use super::GlobMatcher;
@@ -36,6 +40,8 @@ use super::GlobPattern;
 use super::GlobPatterns;
 use super::escape_glob_text;
 use super::is_pattern;
+use super::literal_path_resolver::LiteralPathResolver;
+use super::literal_path_resolver::ResolvedLiteralPath;
 use super::non_negated_glob;
 use super::unescape_glob_text;
 
@@ -107,17 +113,17 @@ pub fn glob(environment: &impl Environment, mut opts: GlobOptions) -> Result<Glo
     log_debug!(environment, "Skipping traversal because the CLI args were all file paths.");
   }
 
-  let mut git_ignore_tree = if opts.no_gitignore {
+  let git_ignore_tree = if opts.no_gitignore {
     None
   } else {
-    Some(GitIgnoreTree::new(
+    Some(Arc::new(GitIgnoreTree::new(
       environment.clone(),
       GitIgnoreTreeOptions {
         include_paths: opts.file_patterns.include_paths(),
         global_gitignore_lines: resolve_global_gitignore_lines(environment),
         detect_changes: false,
       },
-    ))
+    )))
   };
   let shebangs = opts.file_patterns.shebangs.clone();
   let glob_matcher = Arc::new(GlobMatcher::new(
@@ -151,7 +157,7 @@ pub fn glob(environment: &impl Environment, mut opts: GlobOptions) -> Result<Glo
   if run_traversal && opts.start_dir != opts.pattern_base.as_ref() && opts.start_dir.starts_with(opts.pattern_base.as_ref()) {
     match check_dir_chain(
       &glob_matcher,
-      &mut git_ignore_tree,
+      git_ignore_tree.as_deref(),
       discover_configs.then_some(&mut config_file_finder),
       opts.pattern_base.as_ref(),
       &opts.start_dir,
@@ -173,7 +179,8 @@ pub fn glob(environment: &impl Environment, mut opts: GlobOptions) -> Result<Glo
   // match the literal file paths (a gitignored file is still matched when
   // explicitly specified, but not when one of its ancestor directories is
   // gitignored because a traversal wouldn't descend into the directory)
-  for file_path in literal_arg_paths.file_paths {
+  let mut large_files = Vec::new();
+  for (file_path, size) in literal_arg_paths.file_paths {
     if run_traversal && file_path.starts_with(&opts.start_dir) {
       continue; // the traversal will find this file
     }
@@ -186,7 +193,7 @@ pub fn glob(environment: &impl Environment, mut opts: GlobOptions) -> Result<Glo
     {
       match check_dir_chain(
         &glob_matcher,
-        &mut git_ignore_tree,
+        git_ignore_tree.as_deref(),
         discover_configs.then_some(&mut config_file_finder),
         opts.pattern_base.as_ref(),
         parent,
@@ -200,9 +207,15 @@ pub fn glob(environment: &impl Environment, mut opts: GlobOptions) -> Result<Glo
       }
     }
     if glob_matcher.matches(&file_path) {
+      if let Some(size) = size
+        && size >= LARGE_FILE_SIZE
+      {
+        large_files.push((size, output.file_paths.len()));
+      }
       output.file_paths.push(file_path);
     }
   }
+  move_large_files_first(&mut output.file_paths, large_files);
 
   if run_traversal {
     let shared_state = Arc::new(SharedState::new(opts.start_dir.clone()));
@@ -219,6 +232,7 @@ pub fn glob(environment: &impl Environment, mut opts: GlobOptions) -> Result<Glo
       environment.clone(),
       shared_state.clone(),
       glob_matcher.clone(),
+      git_ignore_tree,
       ReadDirRunnerOptions {
         start_dir: opts.start_dir,
         config_discovery: opts.config_discovery,
@@ -227,13 +241,18 @@ pub fn glob(environment: &impl Environment, mut opts: GlobOptions) -> Result<Glo
         shebangs,
       },
     ));
-    for _ in 0..read_dir_thread_count {
-      let read_dir_runner = read_dir_runner.clone();
-      dprint_core::async_runtime::spawn_blocking(move || read_dir_runner.run());
-    }
-
     // run the glob matching on the current thread (it communicates with the reader threads)
-    let mut glob_matching_processor = GlobMatchingProcessor::new(shared_state, git_ignore_tree);
+    let mut glob_matching_processor = GlobMatchingProcessor::new(
+      shared_state,
+      ReaderThreads {
+        max_count: read_dir_thread_count,
+        count: 0,
+        start: Box::new(move || {
+          let read_dir_runner = read_dir_runner.clone();
+          dprint_core::async_runtime::spawn_blocking(move || read_dir_runner.run());
+        }),
+      },
+    );
     let results = glob_matching_processor.run()?;
     output.file_paths.extend(results.file_paths);
     output.shebang_lines.extend(results.shebang_lines);
@@ -252,8 +271,9 @@ pub fn glob(environment: &impl Environment, mut opts: GlobOptions) -> Result<Glo
 }
 
 struct LiteralArgPaths {
-  /// Files to match in the current scope, without duplicates.
-  file_paths: IndexSet<PathBuf>,
+  /// Files to match in the current scope, without duplicates, along with their
+  /// sizes in bytes when they're known.
+  file_paths: IndexMap<PathBuf, Option<u64>>,
   /// Existing paths outside the pattern base directory.
   outside_base_paths: Vec<OutsideBasePath>,
 }
@@ -271,10 +291,13 @@ fn extract_literal_arg_paths(environment: &impl Environment, file_patterns: &mut
   // the outside paths that were already added
   let mut seen = HashSet::new();
   let mut result = LiteralArgPaths {
-    file_paths: IndexSet::new(),
+    file_paths: IndexMap::new(),
     outside_base_paths: Vec::new(),
   };
-  for pattern in file_patterns.arg_includes.iter_mut().flatten() {
+  let arg_includes = file_patterns.arg_includes.as_deref_mut().unwrap_or_default();
+  let paths = arg_includes.iter().map(get_literal_path).collect::<Vec<_>>();
+  let mut resolver = LiteralPathResolver::new(environment, paths.iter().flatten().map(|path| path.as_path()));
+  for (pattern, path) in arg_includes.iter_mut().zip(&paths) {
     if pattern.is_negated() {
       // a negated arg with an existing literal name should skip that path
       // instead of matching as a glob (ex. `!routes/[id].svelte`)
@@ -284,44 +307,20 @@ fn extract_literal_arg_paths(environment: &impl Environment, file_patterns: &mut
     if !could_be_literal_path(&pattern.relative_pattern) {
       continue;
     }
-    let relative_path = pattern.relative_pattern.strip_prefix("./").unwrap_or(&pattern.relative_pattern);
-    let relative_path = relative_path.trim_end_matches('/');
-    // unescape so escaped glob characters resolve to the actual path
-    // (ex. `\[a\]/file.js`)
-    let relative_path = unescape_glob_text(relative_path);
-    let (path, is_file) = if relative_path.is_empty() {
+    let relative_path = literal_relative_path(pattern).into_owned();
+    let ResolvedLiteralPath { path, is_file, size } = if relative_path.is_empty() {
       // the pattern resolved to its base directory itself (ex. `dprint fmt ..`)
-      (pattern.base_dir.as_ref().to_path_buf(), false)
+      ResolvedLiteralPath {
+        path: pattern.base_dir.as_ref().to_path_buf(),
+        is_file: false,
+        size: None,
+      }
     } else {
-      // use platform-style separators so the resolved paths are
-      // consistent with the paths a traversal produces
-      let path = if cfg!(windows) {
-        pattern.base_dir.join(relative_path.replace('/', "\\"))
-      } else {
-        pattern.base_dir.join(relative_path.as_ref())
-      };
-      let Some(kind) = environment.path_kind(&path) else {
+      match path.as_ref().and_then(|path| resolver.resolve(path)) {
+        Some(resolved) => resolved,
         // a glob-like pattern stays a glob when nothing has its literal name
-        continue;
-      };
-      // resolve symlinks and casing differences so the path gets classified
-      // and matched based on where it actually is on the file system
-      let path = match environment.canonicalize(&path) {
-        Ok(canonical) => canonical.into_path_buf(),
-        Err(_) => path,
-      };
-      let is_file = match kind {
-        PathKind::File => true,
-        PathKind::Dir => false,
-        // stat the canonicalized path to see what the symlink points at
-        PathKind::Symlink => match environment.path_kind(&path) {
-          Some(PathKind::File) => true,
-          Some(PathKind::Dir) => false,
-          // a broken symlink stays a glob like a nonexistent path
-          _ => continue,
-        },
-      };
-      (path, is_file)
+        None => continue,
+      }
     };
     if !is_file && pattern_base.as_ref().starts_with(&path) {
       // a directory at or above the pattern base directory, so match
@@ -359,7 +358,7 @@ fn extract_literal_arg_paths(environment: &impl Environment, file_patterns: &mut
       pattern.base_dir = pattern_base.clone();
       if is_file {
         pattern.relative_pattern = format!("./{}", escape_glob_text(&relative));
-        result.file_paths.insert(path);
+        result.file_paths.insert(path, size);
       } else {
         // an existing directory, so match everything within it
         pattern.relative_pattern = format!("./{}/**", escape_glob_text(&relative));
@@ -367,6 +366,28 @@ fn extract_literal_arg_paths(environment: &impl Environment, file_patterns: &mut
     }
   }
   result
+}
+
+/// Gets the path the pattern names, or `None` when it's a glob or negated.
+fn get_literal_path(pattern: &GlobPattern) -> Option<PathBuf> {
+  if pattern.is_negated() || !could_be_literal_path(&pattern.relative_pattern) {
+    return None;
+  }
+  let relative_path = literal_relative_path(pattern);
+  // use platform-style separators so the resolved paths are
+  // consistent with the paths a traversal produces
+  Some(if cfg!(windows) {
+    pattern.base_dir.join(relative_path.replace('/', "\\"))
+  } else {
+    pattern.base_dir.join(relative_path.as_ref())
+  })
+}
+
+fn literal_relative_path(pattern: &GlobPattern) -> Cow<'_, str> {
+  let relative_path = pattern.relative_pattern.strip_prefix("./").unwrap_or(&pattern.relative_pattern);
+  // unescape so escaped glob characters resolve to the actual path
+  // (ex. `\[a\]/file.js`)
+  unescape_glob_text(relative_path.trim_end_matches('/'))
 }
 
 /// Rewrites the CLI arg patterns whose text names an existing path to match
@@ -543,7 +564,7 @@ enum DirChainResult {
 /// descending into them would.
 fn check_dir_chain<TEnvironment: Environment>(
   glob_matcher: &GlobMatcher,
-  git_ignore_tree: &mut Option<GitIgnoreTree<TEnvironment>>,
+  git_ignore_tree: Option<&GitIgnoreTree<TEnvironment>>,
   mut config_file_finder: Option<&mut DirConfigFileFinder<'_, TEnvironment>>,
   base_dir: &Path,
   dir: &Path,
@@ -559,7 +580,7 @@ fn check_dir_chain<TEnvironment: Environment>(
       ExcludeMatchDetail::Excluded => return DirChainResult::Excluded,
       ExcludeMatchDetail::OptedOutExclude => {}
       ExcludeMatchDetail::NotExcluded => {
-        if let Some(tree) = git_ignore_tree.as_mut()
+        if let Some(tree) = git_ignore_tree
           && let Some(gitignore) = tree.get_resolved_git_ignore_for_file(dir)
           && gitignore.is_ignored(dir, /* is dir */ true)
         {
@@ -652,30 +673,47 @@ fn resolve_read_dir_thread_count(environment: &impl Environment) -> usize {
 }
 
 struct DirEntries {
-  path: PathBuf,
-  /// Derived from the full directory listing on the reader thread, since the
-  /// entries below have already had the non-matching ones (usually including
-  /// the `.gitignore` itself) filtered out.
-  hint: DirEntriesHint,
   entries: Vec<DirOrConfigEntry>,
 }
 
-/// An entry that made it past the pattern matching done on the reader threads,
-/// leaving only the gitignore for the matching thread to apply.
+/// An entry that made it past the pattern and gitignore matching done on the
+/// reader threads.
 enum DirOrConfigEntry {
-  Dir {
-    path: PathBuf,
-    check_gitignore: bool,
-  },
+  Dir(PathBuf),
   File {
     path: PathBuf,
-    check_gitignore: bool,
+    /// The size in bytes when reading the directory provided it.
+    size: Option<u64>,
     /// The first line of an extensionless file when it matches a configured
     /// shebang, which the matching thread hands to plugin resolution.
     shebang_line: Option<Vec<u8>>,
   },
   // todo: get rid of this from here probably
   Config(PathBuf),
+}
+
+/// The gitignores that apply to the entries of a directory, which are only
+/// resolved once an entry needs them because nothing in a directory might
+/// match the patterns.
+struct LazyDirGitIgnores<'a, TEnvironment: Environment> {
+  tree: Option<&'a GitIgnoreTree<TEnvironment>>,
+  dir_path: &'a Path,
+  /// Derived from the directory's full listing, which avoids file system calls
+  /// when resolving.
+  hint: DirEntriesHint,
+  resolved: Option<Option<Arc<DirGitIgnores>>>,
+}
+
+impl<TEnvironment: Environment> LazyDirGitIgnores<'_, TEnvironment> {
+  fn is_ignored(&mut self, path: &Path, is_dir: bool) -> bool {
+    let Some(tree) = self.tree else {
+      return false;
+    };
+    let resolved = self
+      .resolved
+      .get_or_insert_with(|| tree.get_resolved_git_ignore_for_dir_children(self.dir_path, self.hint));
+    resolved.as_ref().is_some_and(|gitignore| gitignore.is_ignored(path, is_dir))
+  }
 }
 
 const PUSH_DIR_ENTRIES_BATCH_COUNT: usize = 500;
@@ -693,15 +731,23 @@ struct ReadDirRunner<TEnvironment: Environment> {
   environment: TEnvironment,
   shared_state: Arc<SharedState>,
   glob_matcher: Arc<GlobMatcher>,
+  git_ignore_tree: Option<Arc<GitIgnoreTree<TEnvironment>>>,
   options: ReadDirRunnerOptions,
 }
 
 impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
-  pub fn new(environment: TEnvironment, shared_state: Arc<SharedState>, glob_matcher: Arc<GlobMatcher>, options: ReadDirRunnerOptions) -> Self {
+  pub fn new(
+    environment: TEnvironment,
+    shared_state: Arc<SharedState>,
+    glob_matcher: Arc<GlobMatcher>,
+    git_ignore_tree: Option<Arc<GitIgnoreTree<TEnvironment>>>,
+    options: ReadDirRunnerOptions,
+  ) -> Self {
     Self {
       environment,
       shared_state,
       glob_matcher,
+      git_ignore_tree,
       options,
     }
   }
@@ -738,14 +784,13 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
   ///
   /// The matching happens here rather than on the thread that consumes these
   /// because these threads run in parallel and it's the bulk of the per entry
-  /// work. Only the gitignore is left to the consumer, since resolving one
-  /// caches lazily up the directory tree and so can't be shared.
+  /// work, including resolving and applying the gitignores.
   ///
   /// `Ok(None)` means the directory contributed nothing and should be skipped
   /// (it was empty, nothing in it matched, or it couldn't be read for a
   /// non-fatal reason).
   fn read_dir_entries(&self, current_dir: PathBuf) -> Result<Option<(usize, DirEntries)>> {
-    let entries = match self.environment.dir_info(&current_dir) {
+    let ReadEntries { entries, entries_read, hint } = match self.read_entries(&current_dir) {
       Ok(entries) => entries,
       Err(err) => {
         if is_system_volume_error(&current_dir, &err) {
@@ -761,10 +806,6 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
     if entries.is_empty() {
       return Ok(None);
     }
-    let entries_read = entries.len();
-    // derive this before filtering, because the `.gitignore` that the hint is
-    // about is itself usually not a file that matches the patterns
-    let hint = DirEntriesHint::from_dir_entries(&entries);
     // Note the start directory is exempt from config file detection because the
     // traversal starts there, so a config file in it would take over the entire
     // scope. Usually `current_config_path` already filters it out, but not when
@@ -784,28 +825,51 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
       return Ok(Some((
         entries_read,
         DirEntries {
-          path: current_dir,
-          hint,
           entries: vec![DirOrConfigEntry::Config(config_file)],
         },
       )));
     }
 
+    let mut gitignore = LazyDirGitIgnores {
+      tree: self.git_ignore_tree.as_deref(),
+      dir_path: &current_dir,
+      hint,
+      resolved: None,
+    };
     let mut matched_entries = Vec::with_capacity(entries.len());
-    matched_entries.extend(entries.into_iter().filter_map(|e| self.match_entry(e)));
+    matched_entries.extend(entries.into_iter().filter_map(|e| self.match_entry(e, &mut gitignore)));
     if matched_entries.is_empty() {
       // nothing matched means no `Dir` entry was produced either, so nothing
       // below this directory is ever traversed and its gitignore is never needed
       return Ok(None);
     }
-    Ok(Some((
-      entries_read,
-      DirEntries {
-        path: current_dir,
-        hint,
-        entries: matched_entries,
-      },
-    )))
+    Ok(Some((entries_read, DirEntries { entries: matched_entries })))
+  }
+
+  /// Reads the entries of the directory that could be used.
+  ///
+  /// Most files usually aren't ones that get formatted, so this decides based on
+  /// the name in order to not create a path or match the globs for those.
+  fn read_entries(&self, dir: &Path) -> std::io::Result<ReadEntries> {
+    let mut result = ReadEntries::default();
+    for entry in self.environment.fs_read_dir(dir)? {
+      let entry = entry?;
+      let file_type = entry.file_type()?;
+      if !file_type.is_dir() && !file_type.is_file() {
+        continue;
+      }
+      let name = entry.file_name();
+      result.entries_read += 1;
+      // do this before filtering, because the `.gitignore` that the hint is
+      // about is itself usually not a file that matches the patterns
+      result.hint.add_entry_name(&name);
+      if file_type.is_dir() {
+        result.entries.push(DirEntry::Directory(entry.path().into_owned()));
+      } else if self.glob_matcher.may_match_file_name(&name) || is_config_file_name(&name) {
+        result.entries.push(DirEntry::from_file_entry(&entry));
+      }
+    }
+    Ok(result)
   }
 
   /// Finds the config file in the directory from its entries, which creates
@@ -823,12 +887,8 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
         DirEntry::Directory(path) => {
           has_dot_config_dir |= is_dot_config_dir_name(&self.environment, path);
         }
-        DirEntry::File { path } => {
-          let is_config_file = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| POSSIBLE_CONFIG_FILE_NAMES.contains(&name));
-          if is_config_file && is_not_current(path) {
+        DirEntry::File { path, .. } => {
+          if path.file_name().is_some_and(is_config_file_name) && is_not_current(path) {
             return Some(path.clone());
           }
         }
@@ -848,7 +908,7 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
     }
   }
 
-  fn match_entry(&self, entry: DirEntry) -> Option<DirOrConfigEntry> {
+  fn match_entry(&self, entry: DirEntry, gitignore: &mut LazyDirGitIgnores<TEnvironment>) -> Option<DirOrConfigEntry> {
     match entry {
       DirEntry::Directory(path) => {
         if path.file_name().map(|f| f == ".git").unwrap_or(false) {
@@ -860,9 +920,12 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
           ExcludeMatchDetail::OptedOutExclude => false,
           ExcludeMatchDetail::NotExcluded => true,
         };
-        Some(DirOrConfigEntry::Dir { path, check_gitignore })
+        if check_gitignore && gitignore.is_ignored(&path, /* is dir */ true) {
+          return None;
+        }
+        Some(DirOrConfigEntry::Dir(path))
       }
-      DirEntry::File { path } => {
+      DirEntry::File { path, size } => {
         // read the shebang here too since these threads run in parallel and
         // reading the file is I/O bound
         let shebang_line = self.maybe_read_shebang_line(&path);
@@ -871,11 +934,10 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
           GlobMatchesDetail::Matched => true,
           GlobMatchesDetail::MatchedOptedOutExclude => false,
         };
-        Some(DirOrConfigEntry::File {
-          path,
-          check_gitignore,
-          shebang_line,
-        })
+        if check_gitignore && gitignore.is_ignored(&path, /* is dir */ false) {
+          return None;
+        }
+        Some(DirOrConfigEntry::File { path, size, shebang_line })
       }
     }
   }
@@ -944,6 +1006,41 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
   }
 }
 
+/// Moves the large files to the front with the largest first, keeping the order
+/// of the other ones.
+///
+/// Files are formatted in order, so otherwise formatting could end with every
+/// thread waiting on a single one that's formatting a large file.
+fn move_large_files_first(file_paths: &mut Vec<PathBuf>, mut large_files: Vec<(u64, usize)>) {
+  if large_files.is_empty() {
+    return;
+  }
+  // a path that's been taken is left empty
+  let mut result = Vec::with_capacity(file_paths.len());
+  large_files.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
+  result.extend(large_files.into_iter().map(|(_, index)| std::mem::take(&mut file_paths[index])));
+  result.extend(file_paths.drain(..).filter(|path| !path.as_os_str().is_empty()));
+  *file_paths = result;
+}
+
+/// What was read from a directory.
+#[derive(Default)]
+struct ReadEntries {
+  entries: Vec<DirEntry>,
+  /// The number of directories and files read, including what's not in `entries`.
+  entries_read: usize,
+  /// Derived from everything that was read.
+  hint: DirEntriesHint,
+}
+
+fn is_config_file_name(name: &OsStr) -> bool {
+  name.to_str().is_some_and(|name| POSSIBLE_CONFIG_FILE_NAMES.contains(&name))
+}
+
+/// The size in bytes of a file that could take long enough to format on its own
+/// that it's worth starting on it early.
+pub const LARGE_FILE_SIZE: u64 = 256 * 1024;
+
 /// Maximum number of directories a reader grabs per lock acquisition. Kept small
 /// so work stays balanced across readers and the matching thread is fed steadily,
 /// while still amortizing the lock over several directories.
@@ -965,54 +1062,65 @@ fn is_system_volume_error(dir_path: &Path, err: &std::io::Error) -> bool {
     && matches!(dir_path.file_name().and_then(|f| f.to_str()), Some("System Volume Information"))
 }
 
-struct GlobMatchingProcessor<TEnvironment: Environment> {
-  shared_state: Arc<SharedState>,
-  git_ignore_tree: Option<GitIgnoreTree<TEnvironment>>,
+/// The threads reading directories, which are started as there's more to read
+/// because starting all of them takes longer than reading a few directories.
+struct ReaderThreads {
+  max_count: usize,
+  count: usize,
+  start: Box<dyn Fn()>,
 }
 
-impl<TEnvironment: Environment> GlobMatchingProcessor<TEnvironment> {
-  pub fn new(shared_state: Arc<SharedState>, git_ignore_tree: Option<GitIgnoreTree<TEnvironment>>) -> Self {
-    Self { shared_state, git_ignore_tree }
+impl ReaderThreads {
+  pub fn ensure_started(&mut self, pending_dir_count: usize) {
+    while self.count < pending_dir_count.min(self.max_count) {
+      (self.start)();
+      self.count += 1;
+    }
+  }
+}
+
+struct GlobMatchingProcessor {
+  shared_state: Arc<SharedState>,
+  reader_threads: ReaderThreads,
+}
+
+impl GlobMatchingProcessor {
+  pub fn new(shared_state: Arc<SharedState>, reader_threads: ReaderThreads) -> Self {
+    Self { shared_state, reader_threads }
   }
 
   pub fn run(&mut self) -> Result<GlobOutput> {
     let mut output = GlobOutput::default();
+    // the sizes and indexes of the large files
+    let mut large_files = Vec::new();
+    self.reader_threads.ensure_started(1); // for the start directory
 
     loop {
       let mut pending_dirs = Vec::new();
 
       match self.get_next_entries() {
-        Ok(None) => return Ok(output),
+        Ok(None) => {
+          move_large_files_first(&mut output.file_paths, large_files);
+          return Ok(output);
+        }
         Err(err) => return Err(err), // error
         Ok(Some(entries)) => {
           for dir in entries.into_iter().flatten() {
-            // reuse the directory listing we already have to avoid extra file system calls
-            let gitignore = self
-              .git_ignore_tree
-              .as_mut()
-              .and_then(|t| t.get_resolved_git_ignore_for_dir_children(&dir.path, dir.hint));
-            let is_gitignored = |path: &Path, check_gitignore: bool, is_dir: bool| match &gitignore {
-              Some(gitignore) if check_gitignore => gitignore.is_ignored(path, is_dir),
-              _ => false,
-            };
             for entry in dir.entries {
               match entry {
-                DirOrConfigEntry::Dir { path, check_gitignore } => {
-                  if !is_gitignored(&path, check_gitignore, /* is dir */ true) {
-                    pending_dirs.push(path);
-                  }
+                DirOrConfigEntry::Dir(path) => {
+                  pending_dirs.push(path);
                 }
-                DirOrConfigEntry::File {
-                  path,
-                  check_gitignore,
-                  shebang_line,
-                } => {
-                  if !is_gitignored(&path, check_gitignore, /* is dir */ false) {
-                    if let Some(shebang_line) = shebang_line {
-                      output.shebang_lines.insert(path.clone(), shebang_line);
-                    }
-                    output.file_paths.push(path);
+                DirOrConfigEntry::File { path, size, shebang_line } => {
+                  if let Some(size) = size
+                    && size >= LARGE_FILE_SIZE
+                  {
+                    large_files.push((size, output.file_paths.len()));
                   }
+                  if let Some(shebang_line) = shebang_line {
+                    output.shebang_lines.insert(path.clone(), shebang_line);
+                  }
+                  output.file_paths.push(path);
                 }
                 DirOrConfigEntry::Config(path) => {
                   output.config_files.push(path);
@@ -1027,14 +1135,18 @@ impl<TEnvironment: Environment> GlobMatchingProcessor<TEnvironment> {
     }
   }
 
-  fn push_pending_dirs(&self, pending_dirs: Vec<PathBuf>) {
+  fn push_pending_dirs(&mut self, pending_dirs: Vec<PathBuf>) {
     if pending_dirs.is_empty() {
       return; // nothing new to read; don't bother waking the readers
     }
     let (lock, cvar) = &self.shared_state.inner;
     let mut state = lock.lock();
     state.pending_dirs.extend(pending_dirs);
+    let pending_dir_count = state.pending_dirs.len();
     cvar.notify_all();
+    drop(state);
+    // the ones already started might be busy, so don't count on them
+    self.reader_threads.ensure_started(pending_dir_count);
   }
 
   fn get_next_entries(&self) -> Result<Option<Vec<Vec<DirEntries>>>> {
@@ -1111,6 +1223,78 @@ mod test {
   use super::*;
   use crate::environment::TestEnvironmentBuilder;
   use crate::utils::GlobPattern;
+
+  #[tokio::test]
+  async fn should_match_large_literal_file_paths_first() {
+    let large = "a".repeat(LARGE_FILE_SIZE as usize);
+    let environment = TestEnvironmentBuilder::new()
+      .write_file("/a.txt", "")
+      .write_file("/large.txt", &large)
+      .write_file("/almost_large.txt", &large[1..])
+      .write_file("/larger.txt", &format!("{}a", large))
+      .build();
+    let root_dir = environment.canonicalize("/").unwrap();
+    let result = glob(
+      &environment,
+      GlobOptions {
+        current_config_path: None,
+        start_dir: PathBuf::from("/"),
+        config_discovery: ConfigDiscovery::Default,
+        file_patterns: GlobPatterns {
+          config_includes_from_plugins: false,
+          shebangs: Vec::new(),
+          arg_includes: Some(GlobPattern::new_vec(
+            ["./a.txt", "./large.txt", "./almost_large.txt", "./larger.txt"].map(|p| p.to_string()).to_vec(),
+            root_dir.clone(),
+          )),
+          config_includes: Some(vec![GlobPattern::new("**/*.txt".to_string(), root_dir.clone())]),
+          arg_excludes: None,
+          config_excludes: Vec::new(),
+        },
+        pattern_base: root_dir,
+        no_gitignore: false,
+      },
+    )
+    .unwrap();
+    let file_paths = result.file_paths.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>();
+    assert_eq!(file_paths, vec!["/larger.txt", "/large.txt", "/a.txt", "/almost_large.txt"]);
+  }
+
+  #[cfg(windows)]
+  #[tokio::test]
+  async fn should_match_large_files_first() {
+    let large = "a".repeat(LARGE_FILE_SIZE as usize);
+    let environment = TestEnvironmentBuilder::new()
+      .write_file("/a.txt", "")
+      .write_file("/almost_large.txt", &large[1..])
+      .write_file("/z/large.txt", &large)
+      .write_file("/z/larger.txt", &format!("{}a", large))
+      .write_file("/z/not_matched.ts", &format!("{}aa", large))
+      .write_file("/z/z.txt", "")
+      .build();
+    let root_dir = environment.canonicalize("/").unwrap();
+    let result = glob(
+      &environment,
+      GlobOptions {
+        current_config_path: None,
+        start_dir: PathBuf::from("/"),
+        config_discovery: ConfigDiscovery::Default,
+        file_patterns: GlobPatterns {
+          config_includes_from_plugins: false,
+          shebangs: Vec::new(),
+          arg_includes: None,
+          config_includes: Some(vec![GlobPattern::new("**/*.txt".to_string(), root_dir.clone())]),
+          arg_excludes: None,
+          config_excludes: Vec::new(),
+        },
+        pattern_base: root_dir,
+        no_gitignore: false,
+      },
+    )
+    .unwrap();
+    let file_paths = result.file_paths.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>();
+    assert_eq!(file_paths, vec!["/z/larger.txt", "/z/large.txt", "/a.txt", "/almost_large.txt", "/z/z.txt"]);
+  }
 
   // `glob` internally uses tokio::spawn_blocking so that's why these
   // are using tokio::test, then that requires async
@@ -1542,7 +1726,7 @@ mod test {
       .build();
     // error any attempt at reading a directory in order to
     // prove that literal file paths don't cause a traversal
-    environment.set_dir_info_error(std::io::Error::other("FAILURE"));
+    environment.set_read_dir_error(std::io::Error::other("FAILURE"));
     let root_dir = environment.canonicalize("/").unwrap();
     let result = glob(
       &environment,
@@ -1735,9 +1919,9 @@ mod test {
   }
 
   #[tokio::test]
-  async fn should_handle_dir_info_erroring() {
+  async fn should_handle_read_dir_erroring() {
     let environment = TestEnvironmentBuilder::new().build();
-    environment.set_dir_info_error(std::io::Error::new(std::io::ErrorKind::Other, "FAILURE"));
+    environment.set_read_dir_error(std::io::Error::new(std::io::ErrorKind::Other, "FAILURE"));
     let root_dir = environment.canonicalize("/").unwrap();
     let err_message = glob(
       &environment,
@@ -1765,7 +1949,7 @@ mod test {
   #[tokio::test]
   async fn should_ignore_permission_denied_error() {
     let environment = TestEnvironmentBuilder::new().build();
-    environment.set_dir_info_error(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Permission denied"));
+    environment.set_read_dir_error(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Permission denied"));
     let root_dir = environment.canonicalize("/").unwrap();
     let result = glob(
       &environment,

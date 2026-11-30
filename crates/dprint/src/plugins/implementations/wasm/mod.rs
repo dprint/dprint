@@ -3,6 +3,7 @@ mod instance;
 mod load_instance;
 mod plugin;
 mod setup_wasm_plugin;
+mod thread_stack;
 
 pub use compile::*;
 use instance::*;

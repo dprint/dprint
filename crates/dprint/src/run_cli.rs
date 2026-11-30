@@ -17,6 +17,9 @@ use crate::commands;
 use crate::resolution::NoPluginsFoundError;
 use crate::resolution::ResolvePluginsError;
 
+/// Exit code for when files aren't formatted.
+pub const CHECK_FAILED_EXIT_CODE: i32 = 20;
+
 #[derive(Debug, Error)]
 #[error("{inner:#}")]
 pub struct AppError {
@@ -103,7 +106,7 @@ impl From<CheckError> for AppError {
   fn from(inner: CheckError) -> Self {
     AppError {
       inner: inner.into(),
-      exit_code: 20,
+      exit_code: CHECK_FAILED_EXIT_CODE,
     }
   }
 }

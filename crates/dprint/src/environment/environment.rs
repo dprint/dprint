@@ -17,6 +17,7 @@ use sys_traits::BaseFsCreateDir;
 use sys_traits::BaseFsMetadata;
 use sys_traits::BaseFsOpen;
 use sys_traits::BaseFsRead;
+use sys_traits::BaseFsReadDir;
 use sys_traits::BaseFsRemoveFile;
 use sys_traits::BaseFsRename;
 use sys_traits::BaseFsSetPermissions;
@@ -27,6 +28,7 @@ use sys_traits::ThreadSleep;
 use crate::plugins::CompilationResult;
 use crate::utils::BasicShowConfirmStrategy;
 use crate::utils::DownloadPolicy;
+use crate::utils::FileStat;
 use crate::utils::LogLevel;
 use crate::utils::NpmrcProxy;
 use crate::utils::OutputSink;
@@ -35,12 +37,6 @@ use crate::utils::PromptTerminal;
 use crate::utils::ShowConfirmStrategy;
 
 use super::CanonicalizedPathBuf;
-
-#[derive(Debug)]
-pub enum DirEntry {
-  Directory(PathBuf),
-  File { path: PathBuf },
-}
 
 /// An exclusive lock of a file, which is released when it's dropped (see
 /// `Environment::try_lock_file`).
@@ -276,6 +272,7 @@ pub trait Environment:
   + BaseFsMetadata
   + BaseFsOpen
   + BaseFsRead
+  + BaseFsReadDir
   + BaseFsRemoveFile
   + BaseFsRename
   + BaseFsSetPermissions
@@ -364,7 +361,6 @@ pub trait Environment:
       log_debug!(self, "{:#}", err);
     }
   }
-  fn dir_info(&self, dir_path: impl AsRef<Path>) -> io::Result<Vec<DirEntry>>;
   /// Tries to take an exclusive lock of the file, which is created when it
   /// doesn't exist. The lock is held until it's dropped or the process exits,
   /// and it's `None` when the file is locked already, including by another
@@ -399,6 +395,11 @@ pub trait Environment:
   fn path_kind(&self, path: impl AsRef<Path>) -> Option<PathKind>;
   /// Reads what a symlink points at without following it any further, which
   /// may be relative to the symlink's directory.
+  /// Stats a path without opening it or following symlinks. This is an
+  /// `Unsupported` error when the system is not capable of it.
+  fn file_stat(&self, path: &Path) -> io::Result<FileStat> {
+    FileStat::from_symlink_metadata(self, path)
+  }
   fn read_link(&self, path: impl AsRef<Path>) -> io::Result<PathBuf>;
   /// Gets whether the directory is the root of an automounter's file system
   /// (ex. `autofs` for `/net` on Linux and macOS), where looking up a child

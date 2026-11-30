@@ -1,31 +1,48 @@
 use anyhow::Result;
 use anyhow::bail;
+use dprint_core::async_runtime::FutureExt;
 use dprint_core::async_runtime::future;
+use dprint_core::communication::AtomicFlag;
+use dprint_core::configuration::ConfigKeyMap;
 use dprint_core::plugins::CancellationToken as FormatCancellationToken;
 use dprint_core::plugins::FormatRange;
 use dprint_core::plugins::NullCancellationToken;
 use dprint_core::plugins::process::HostFormatCallback;
+use parking_lot::Mutex;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
+use sys_traits::FsMetadata;
+use sys_traits::FsMetadataValue;
 use thiserror::Error;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::arg_parser::LineRange;
 use crate::environment::Environment;
 use crate::incremental::IncrementalFile;
+use crate::plugins::FormatThreadFormatter;
+use crate::plugins::ThreadHostFormat;
 use crate::resolution::GetPluginResult;
 use crate::resolution::InitializedPluginWithConfig;
 use crate::resolution::InitializedPluginWithConfigFormatRequest;
+use crate::resolution::InitializedPluginWithConfigFormatThreadRequest;
 use crate::resolution::PluginWithConfig;
 use crate::resolution::PluginsScope;
 use crate::resolution::PluginsScopeAndPaths;
+use crate::utils::AtomicCounter;
 use crate::utils::ErrorCountLogger;
+use crate::utils::LARGE_FILE_SIZE;
 use crate::utils::Semaphore;
 
 struct TaskWork {
@@ -61,7 +78,20 @@ struct FormatContext<TEnvironment: Environment> {
   scope: Rc<PluginsScope<TEnvironment>>,
   plugins: Vec<(Rc<PluginWithConfig>, InitializedPluginWithConfig)>,
   on_host_format: HostFormatCallback,
+  /// Does the same as `on_host_format` on the thread of the plugin.
+  thread_host_format: Arc<dyn ThreadHostFormat>,
+  /// For when the plugins skip formatting the file until it's stable (see
+  /// `PluginsScope::create_host_format_callback`).
+  on_stable_host_format: HostFormatCallback,
   token: Arc<dyn FormatCancellationToken>,
+}
+
+impl<TEnvironment: Environment> FormatContext<TEnvironment> {
+  /// Gets whether every plugin that formats the files says formatting its
+  /// output again never changes it (see `ReceivedPluginInfo::skip_stable_format`).
+  fn plugins_skip_stable_format(&self) -> bool {
+    self.plugins.iter().all(|(plugin, _)| plugin.info().skip_stable_format)
+  }
 }
 
 enum FileFormatKind {
@@ -112,6 +142,11 @@ pub enum RunParallelizedError {
   Io(#[from] std::io::Error),
 }
 
+/// Formats the files, calling `f` with each file's path, original text and
+/// formatted text.
+///
+/// `f` is called on this thread when formatting didn't change the text, so it
+/// shouldn't block in that case (ex. by writing to a file).
 pub async fn run_parallelized<F, TEnvironment: Environment>(
   scope_and_paths: PluginsScopeAndPaths<TEnvironment>,
   environment: &TEnvironment,
@@ -196,17 +231,33 @@ where
         }
 
         let context = Rc::new(FormatContext {
-          on_host_format: scope.create_host_format_callback(),
+          on_host_format: scope.create_host_format_callback(EnsureStableFormat(false)),
+          thread_host_format: scope.create_thread_host_format(),
+          on_stable_host_format: scope.create_host_format_callback(EnsureStableFormat(true)),
           token: Arc::new(NullCancellationToken),
           environment,
           plugins,
           scope,
         });
-        let mut format_handles = Vec::with_capacity(task_work.file_paths.len());
-        for file_path in task_work.file_paths.into_iter() {
+        let (batch_files, file_paths) = take_batch_files(&context, &line_ranges, task_work.file_paths);
+        let mut format_handles = Vec::with_capacity(file_paths.len() + 1);
+        if !batch_files.is_empty() {
+          format_handles.push(dprint_core::async_runtime::spawn(run_batches(
+            context.clone(),
+            task_work.semaphore.clone(),
+            error_logger.clone(),
+            BatchOptions {
+              incremental_file: incremental_file.clone(),
+              ensure_stable_format,
+              files: batch_files,
+            },
+            f.clone(),
+          )));
+        }
+        for file_path in file_paths.into_iter() {
           let permit = match task_work.semaphore.acquire().await {
             Ok(permit) => permit,
-            Err(_) => return, // semaphore was closed, so stop working
+            Err(_) => break, // semaphore was closed, so stop working
           };
           let semaphore = task_work.semaphore.clone();
           let context = context.clone();
@@ -225,32 +276,13 @@ where
             let result = tokio::select! {
               biased;
               result = &mut format_future => result,
-              _ = tokio::time::sleep(Duration::from_secs(10)) => {
-                log_warn!(context.environment, "WARNING: Formatting is slow for {}", file_path.display());
+              _ = tokio::time::sleep(SLOW_FORMAT_DURATION) => {
+                log_slow_format_warning(&context.environment, &file_path);
                 format_future.await
               }
             };
             if let Err(err) = result {
-              match err {
-                RunForFilePathError::Stop => {
-                  semaphore.close(); // stop formatting
-                }
-                RunForFilePathError::Any(err) => {
-                  if let Some(err) = crate::plugins::maybe_critical_format_error(&err) {
-                    error_logger.log_error(&format!(
-                      "Critical error formatting {}. Cannot continue. Message: {}",
-                      file_path.display(),
-                      dprint_core::plugins::error_to_string(err)
-                    ));
-                    semaphore.close(); // stop formatting
-                  } else {
-                    error_logger.log_error(&format!("Error formatting {}. Message: {:#}", file_path.display(), err));
-                  }
-                }
-                RunForFilePathError::TokioJoin(_) | RunForFilePathError::Io(_) => {
-                  error_logger.log_error(&format!("Error formatting {}. Message: {:#}", file_path.display(), err));
-                }
-              }
+              handle_file_error(&error_logger, &semaphore, &file_path, err);
             }
             // drop the semaphore permit when we're all done
             drop(permit);
@@ -287,14 +319,9 @@ where
       let environment = context.environment.clone();
       let file_path = file_path.clone();
       move || {
-        let file_text = environment.read_file_bytes(file_path.as_ref())?;
-
-        if let Some(incremental_file) = &incremental_file
-          && incremental_file.is_file_known_formatted(&file_text)
-        {
-          log_debug!(environment, "No change: {}", file_path.display());
+        let Some(file_text) = read_file_to_format(&environment, incremental_file.as_deref(), &file_path)? else {
           return Ok::<_, std::io::Error>(None);
-        }
+        };
         Ok(Some((file_text, environment)))
       }
     })
@@ -319,8 +346,15 @@ where
       // the ranges wouldn't apply to the formatted text, so only format them once
       FileFormatKind::LineRanges(line_ranges) => run_line_ranges_for_file_path(context, &file_paths, &file_text, &line_ranges).await?,
       FileFormatKind::EntireFile(ensure_stable_format) => {
-        let (start_instant, formatted_text) = run_single_pass_for_file_path(context, &file_paths, &file_text, None).await?;
-        let formatted_text = if ensure_stable_format.0 && formatted_text != file_text {
+        let skip_stable_format = ensure_stable_format.0 && context.plugins_skip_stable_format();
+        // the plugins' output isn't made stable, so make what they format with other plugins stable instead
+        let on_host_format = if skip_stable_format {
+          &context.on_stable_host_format
+        } else {
+          &context.on_host_format
+        };
+        let (start_instant, formatted_text) = run_single_pass_for_file_path(context, &file_paths, &file_text, None, on_host_format).await?;
+        let formatted_text = if ensure_stable_format.0 && formatted_text != file_text && !skip_stable_format {
           get_stabilized_format_text(context, &file_paths, formatted_text).await?
         } else {
           formatted_text
@@ -329,7 +363,13 @@ where
       }
     };
 
-    dprint_core::async_runtime::spawn_blocking(move || f(&file_paths.real, &file_text, &formatted_text, start_instant, environment)).await??;
+    if formatted_text == file_text {
+      // this is the case for most files and there's little to do for them, so
+      // it's faster to do it here than to send it to another thread and back
+      f(&file_paths.real, &file_text, &formatted_text, start_instant, environment)?;
+    } else {
+      dprint_core::async_runtime::spawn_blocking(move || f(&file_paths.real, &file_text, &formatted_text, start_instant, environment)).await??;
+    }
 
     Ok(())
   }
@@ -340,7 +380,9 @@ where
     formatted_text: Arc<Vec<u8>>,
   ) -> Result<Arc<Vec<u8>>> {
     stabilize_format_text(&context.environment, &file_paths.real, formatted_text, |text| async move {
-      run_single_pass_for_file_path(context, file_paths, &text, None).await.map(|(_, text)| text)
+      run_single_pass_for_file_path(context, file_paths, &text, None, &context.on_host_format)
+        .await
+        .map(|(_, text)| text)
     })
     .await
   }
@@ -360,7 +402,7 @@ where
       let Some(range) = get_line_range_byte_range(&file_text, line_range) else {
         continue; // past the end of the text
       };
-      let (_, formatted_text) = run_single_pass_for_file_path(context, file_paths, &file_text, Some(range)).await?;
+      let (_, formatted_text) = run_single_pass_for_file_path(context, file_paths, &file_text, Some(range), &context.on_host_format).await?;
       file_text = formatted_text;
     }
     Ok((start_instant, file_text))
@@ -371,6 +413,7 @@ where
     file_paths: &FormatFilePaths,
     original_text: &Arc<Vec<u8>>,
     range: FormatRange,
+    on_host_format: &HostFormatCallback,
   ) -> Result<(Instant, Arc<Vec<u8>>)> {
     let start_instant = Instant::now();
     let mut file_text = original_text.clone();
@@ -384,7 +427,7 @@ where
           file_bytes: file_text.clone(),
           range: range.clone(),
           override_config: plugin.get_config_file_overrides_for_path(file_path),
-          on_host_format: context.on_host_format.clone(),
+          on_host_format: on_host_format.clone(),
           token: context.token.clone(),
         })
         .await;
@@ -404,23 +447,7 @@ where
       }
     }
 
-    // some heuristic to stop plugins accidentally formatting a file to empty
-    const MIN_CHARS_TO_EMPTY: usize = 300;
-    if file_text.len() < 100 && original_text.len() > MIN_CHARS_TO_EMPTY {
-      let original_text = String::from_utf8_lossy(original_text);
-      let new_text = String::from_utf8_lossy(&file_text);
-      if original_text.trim().len() > MIN_CHARS_TO_EMPTY && new_text.trim().is_empty() {
-        bail!(
-          concat!(
-            "The original file text was greater than {} characters, but the formatted text was empty. ",
-            "Most likely this is a bug in the plugin and the dprint CLI has prevented the plugin from ",
-            "formatting the file to an empty file. Please report this scenario.",
-          ),
-          MIN_CHARS_TO_EMPTY
-        )
-      }
-    }
-
+    ensure_not_formatted_to_empty(original_text, &file_text)?;
     Ok((start_instant, file_text))
   }
 }
@@ -467,7 +494,7 @@ pub async fn stabilize_format_text<TFuture: Future<Output = Result<Arc<Vec<u8>>>
   environment: &impl Environment,
   file_path: &Path,
   mut formatted_text: Arc<Vec<u8>>,
-  format_pass: impl Fn(Arc<Vec<u8>>) -> TFuture,
+  mut format_pass: impl FnMut(Arc<Vec<u8>>) -> TFuture,
 ) -> Result<Arc<Vec<u8>>> {
   log_debug!(environment, "Ensuring stable format: {}", file_path.display());
   let mut count = 0;
@@ -503,6 +530,464 @@ pub async fn stabilize_format_text<TFuture: Future<Output = Result<Arc<Vec<u8>>>
       );
     }
   }
+}
+
+/// How long formatting a file can take before a warning says it's slow.
+const SLOW_FORMAT_DURATION: Duration = Duration::from_secs(10);
+
+/// How long a batch formats files for before it gives back its permit, which
+/// keeps the permits meaningful (ex. when they're reduced to throttle the cpu).
+const MAX_BATCH_DURATION: Duration = Duration::from_millis(100);
+
+/// How many batches to run at the same time when most of their time is spent
+/// reading files.
+///
+/// On macOS, threads opening files contend with each other to the point where
+/// more of them than this is slower.
+const MAX_READ_BOUND_BATCHES: Option<usize> = if cfg!(target_os = "macos") { Some(4) } else { None };
+
+/// The amount of files to read before deciding what most of the time is spent on.
+const MIN_READ_BOUND_FILES: usize = 64;
+
+/// The amount of files there need to be to look for the large ones.
+const MIN_FILES_TO_STAT: usize = 64;
+
+/// A file to format in a batch (see `run_batches`).
+#[derive(Clone)]
+struct BatchFile {
+  path: Arc<PathBuf>,
+  override_config: ConfigKeyMap,
+}
+
+struct BatchOptions<TEnvironment: Environment> {
+  incremental_file: Option<Arc<IncrementalFile<TEnvironment>>>,
+  ensure_stable_format: EnsureStableFormat,
+  files: Vec<BatchFile>,
+}
+
+/// Takes the files that can be formatted in batches out of the file paths,
+/// which are the ones formatted in their entirety by a single plugin that
+/// formats on a thread of its own (ex. a Wasm plugin).
+fn take_batch_files<TEnvironment: Environment>(
+  context: &FormatContext<TEnvironment>,
+  line_ranges: &LineRangesByPath,
+  file_paths: Vec<PathBuf>,
+) -> (Vec<BatchFile>, Vec<PathBuf>) {
+  let [(plugin, initialized_plugin)] = context.plugins.as_slice() else {
+    return (Vec::new(), file_paths);
+  };
+  if !initialized_plugin.has_format_thread() {
+    return (Vec::new(), file_paths);
+  }
+  let mut batch_files = Vec::with_capacity(file_paths.len());
+  let mut other_file_paths = Vec::new();
+  for file_path in file_paths {
+    // the ranges of a file are formatted one at a time, and the path given to
+    // the plugin for a file that might be formatted because of its shebang
+    // line depends on the file's text
+    if line_ranges.contains_key(&file_path) || context.scope.plugin_name_maps.may_match_shebang(&file_path) {
+      other_file_paths.push(file_path);
+    } else {
+      batch_files.push(BatchFile {
+        override_config: plugin.get_config_file_overrides_for_path(&file_path),
+        path: Arc::new(file_path),
+      });
+    }
+  }
+  (batch_files, other_file_paths)
+}
+
+/// Formats the files in batches that read, format and handle them on the
+/// threads the plugin formats on, which saves going between those threads and
+/// this one for each file. This thread is otherwise what limits how fast files
+/// are formatted with fast plugins.
+async fn run_batches<F, TEnvironment: Environment>(
+  context: Rc<FormatContext<TEnvironment>>,
+  semaphore: Rc<Semaphore>,
+  error_logger: ErrorCountLogger<TEnvironment>,
+  options: BatchOptions<TEnvironment>,
+  f: F,
+) where
+  F: Fn(&Path, &[u8], &[u8], Instant, TEnvironment) -> Result<(), RunForFilePathError> + 'static + Clone + Send + Sync,
+{
+  let queue = Arc::new(BatchQueue {
+    files: Mutex::new(options.files.into()),
+    stop: AtomicFlag::default(),
+    error_count: AtomicCounter::default(),
+    max_read_bound_batches: MAX_READ_BOUND_BATCHES,
+    running_count: AtomicUsize::new(0),
+    file_count: AtomicUsize::new(0),
+    read_nanos: AtomicU64::new(0),
+    total_nanos: AtomicU64::new(0),
+  });
+  // globbing already did this on Windows
+  if cfg!(not(windows)) && queue.len() >= MIN_FILES_TO_STAT {
+    dprint_core::async_runtime::spawn_blocking({
+      let queue = queue.clone();
+      let environment = context.environment.clone();
+      move || queue.move_large_files_first(|path| Some(environment.fs_metadata(path).ok()?.len()))
+    });
+  }
+  let skip_stable_format = options.ensure_stable_format.0 && context.plugins_skip_stable_format();
+  let mut handles = Vec::new();
+  let running_count = Rc::new(Cell::new(0));
+  let batch_finished = Rc::new(Notify::new());
+  loop {
+    let Ok(permit) = semaphore.acquire().await else {
+      break; // semaphore was closed, so stop working
+    };
+    let remaining_count = queue.len();
+    if remaining_count == 0 {
+      break;
+    }
+    if running_count.get() >= remaining_count || queue.has_enough_batches(running_count.get()) {
+      // there's a batch for each file that's left (ex. when there are only a
+      // few files), so wait for one to finish instead of creating another
+      // instance of the plugin
+      drop(permit);
+      batch_finished.notified().await;
+      continue;
+    }
+    running_count.set(running_count.get() + 1);
+    let job = Arc::new(BatchJob {
+      environment: context.environment.clone(),
+      incremental_file: options.incremental_file.clone(),
+      ensure_stable_format: options.ensure_stable_format,
+      skip_stable_format,
+      f: f.clone(),
+      queue: queue.clone(),
+      current: Default::default(),
+    });
+    let context = context.clone();
+    let semaphore = semaphore.clone();
+    let error_logger = error_logger.clone();
+    let running_count = running_count.clone();
+    let batch_finished = batch_finished.clone();
+    handles.push(dprint_core::async_runtime::spawn(async move {
+      run_batch(&context, &semaphore, &error_logger, job).await;
+      drop(permit);
+      running_count.set(running_count.get() - 1);
+      batch_finished.notify_one();
+    }));
+  }
+  future::join_all(handles).await;
+  error_logger.add_error_count(queue.error_count.get());
+}
+
+async fn run_batch<F, TEnvironment: Environment>(
+  context: &FormatContext<TEnvironment>,
+  semaphore: &Semaphore,
+  error_logger: &ErrorCountLogger<TEnvironment>,
+  job: Arc<BatchJob<TEnvironment, F>>,
+) where
+  F: Fn(&Path, &[u8], &[u8], Instant, TEnvironment) -> Result<(), RunForFilePathError> + 'static + Clone + Send + Sync,
+{
+  let (_, initialized_plugin) = &context.plugins[0];
+  // the plugin's output isn't made stable, so make what it formats with other plugins stable instead
+  let (on_host_format, thread_host_format) = if job.skip_stable_format {
+    (context.on_stable_host_format.clone(), None)
+  } else {
+    (context.on_host_format.clone(), Some(context.thread_host_format.clone()))
+  };
+  let future = initialized_plugin.run_on_format_thread(InitializedPluginWithConfigFormatThreadRequest {
+    on_host_format,
+    thread_host_format,
+    token: context.token.clone(),
+    job: {
+      let job = job.clone();
+      Arc::new(move |format| job.run(format))
+    },
+  });
+  tokio::pin!(future);
+  let mut warned_file_path = None;
+  let result = loop {
+    tokio::select! {
+      biased;
+      result = &mut future => break result,
+      _ = tokio::time::sleep(Duration::from_secs(1)) => {
+        if let Some(file_path) = job.slow_file_path()
+          && warned_file_path.as_ref() != Some(&file_path)
+        {
+          log_slow_format_warning(&context.environment, &file_path);
+          warned_file_path = Some(file_path);
+        }
+      }
+    }
+  };
+  if let Err(err) = result {
+    // the batch stops at the file it failed on
+    let current = job.current.lock().take();
+    match current {
+      Some(current) => handle_file_error(error_logger, semaphore, &current.file.path, anyhow_to_run_for_file_path_error(err)),
+      // ex. the instance couldn't be created
+      None => match crate::plugins::maybe_critical_format_error(&err) {
+        Some(err) => {
+          error_logger.log_error(&format!(
+            "Critical error formatting. Cannot continue. Message: {}",
+            dprint_core::plugins::error_to_string(err)
+          ));
+          semaphore.close(); // stop formatting
+        }
+        None => error_logger.log_error(&format!("Error formatting. Message: {:#}", err)),
+      },
+    }
+  }
+  if job.queue.stop.is_raised() {
+    semaphore.close(); // stop formatting
+  }
+}
+
+/// The files left to format in batches.
+struct BatchQueue {
+  /// See `MAX_READ_BOUND_BATCHES`.
+  max_read_bound_batches: Option<usize>,
+  /// The number of batches taking files.
+  running_count: AtomicUsize,
+  file_count: AtomicUsize,
+  /// The time all the batches spent reading files.
+  read_nanos: AtomicU64,
+  /// The time all the batches spent on files, including reading them.
+  total_nanos: AtomicU64,
+  files: Mutex<VecDeque<BatchFile>>,
+  /// Raised when a file says to stop formatting (see `RunForFilePathError::Stop`).
+  stop: AtomicFlag,
+  /// The errors the batches logged.
+  error_count: AtomicCounter,
+}
+
+impl BatchQueue {
+  fn len(&self) -> usize {
+    self.files.lock().len()
+  }
+
+  /// Moves the large files to the front, because otherwise formatting could
+  /// end with every thread waiting on a single one that's formatting a large
+  /// file. This is done while the files are being formatted.
+  fn move_large_files_first(&self, get_file_size: impl Fn(&Path) -> Option<u64>) {
+    // start with the files that would be formatted last
+    let paths = self.files.lock().iter().rev().map(|file| file.path.clone()).collect::<Vec<_>>();
+    for (i, path) in paths.into_iter().enumerate() {
+      if i % 16 == 0 && (self.stop.is_raised() || self.len() == 0) {
+        return;
+      }
+      if get_file_size(&path).is_some_and(|size| size >= LARGE_FILE_SIZE) {
+        let mut files = self.files.lock();
+        // it's rare for a file to be large, so this doesn't need to be fast
+        if let Some(index) = files.iter().rposition(|file| Arc::ptr_eq(&file.path, &path))
+          && let Some(file) = files.remove(index)
+        {
+          files.push_front(file);
+        }
+      }
+    }
+  }
+
+  /// Gets whether more batches would only slow down the others.
+  fn has_enough_batches(&self, batch_count: usize) -> bool {
+    self.max_read_bound_batches.is_some_and(|max| batch_count >= max)
+      && self.file_count.load(Ordering::Relaxed) >= MIN_READ_BOUND_FILES
+      && self.read_nanos.load(Ordering::Relaxed) * 2 > self.total_nanos.load(Ordering::Relaxed)
+  }
+
+  /// Gets whether a batch should stop so that fewer of them are running, which
+  /// is no longer counted as running when this is `true`.
+  fn try_leave(&self) -> bool {
+    let mut count = self.running_count.load(Ordering::Relaxed);
+    while count > 0 && self.has_enough_batches(count - 1) {
+      match self.running_count.compare_exchange(count, count - 1, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => return true,
+        Err(current) => count = current,
+      }
+    }
+    false
+  }
+
+  fn pop(&self) -> Option<BatchFile> {
+    self.files.lock().pop_front()
+  }
+}
+
+/// A batch of files, which is run on the thread the plugin formats on.
+struct BatchJob<TEnvironment: Environment, F> {
+  environment: TEnvironment,
+  incremental_file: Option<Arc<IncrementalFile<TEnvironment>>>,
+  ensure_stable_format: EnsureStableFormat,
+  skip_stable_format: bool,
+  f: F,
+  queue: Arc<BatchQueue>,
+  /// The file being formatted, which stays set when formatting it failed in
+  /// a way that has the plugin restarted and the job run again.
+  current: Mutex<Option<CurrentBatchFile>>,
+}
+
+struct CurrentBatchFile {
+  file: BatchFile,
+  start_instant: Instant,
+}
+
+impl<TEnvironment: Environment, F> BatchJob<TEnvironment, F>
+where
+  F: Fn(&Path, &[u8], &[u8], Instant, TEnvironment) -> Result<(), RunForFilePathError> + 'static + Clone + Send + Sync,
+{
+  fn run(&self, format: &mut FormatThreadFormatter) -> Result<()> {
+    // this is the job being run again on a new instance of the plugin after
+    // it failed on a file, so only format that file again in order for a
+    // later file that fails to get the same chance
+    let retry_file = self.current.lock().as_ref().map(|current| current.file.clone());
+    if let Some(file) = retry_file {
+      self.run_file(format, file)?;
+      return Ok(());
+    }
+
+    self.queue.running_count.fetch_add(1, Ordering::Relaxed);
+    let mut left = false;
+    let end_instant = Instant::now() + MAX_BATCH_DURATION;
+    while !self.queue.stop.is_raised() && Instant::now() < end_instant {
+      if self.queue.try_leave() {
+        left = true;
+        break;
+      }
+      let Some(file) = self.queue.pop() else {
+        break;
+      };
+      let start_instant = Instant::now();
+      let result = self.run_file(format, file);
+      if self.queue.max_read_bound_batches.is_some() {
+        self.queue.file_count.fetch_add(1, Ordering::Relaxed);
+        self.queue.total_nanos.fetch_add(start_instant.elapsed().as_nanos() as u64, Ordering::Relaxed);
+      }
+      if result.is_err() {
+        self.queue.running_count.fetch_sub(1, Ordering::Relaxed);
+        return result;
+      }
+    }
+    if !left {
+      self.queue.running_count.fetch_sub(1, Ordering::Relaxed);
+    }
+    Ok(())
+  }
+
+  /// Gets the path of the file being formatted when it's taking long.
+  fn slow_file_path(&self) -> Option<Arc<PathBuf>> {
+    let current = self.current.lock();
+    let current = current.as_ref()?;
+    (current.start_instant.elapsed() >= SLOW_FORMAT_DURATION).then(|| current.file.path.clone())
+  }
+
+  /// Formats the file, only returning an error when the plugin has to be
+  /// restarted because of it.
+  fn run_file(&self, format: &mut FormatThreadFormatter, file: BatchFile) -> Result<()> {
+    *self.current.lock() = Some(CurrentBatchFile {
+      file: file.clone(),
+      start_instant: Instant::now(),
+    });
+    if let Err(err) = self.format_file(format, &file) {
+      match anyhow_to_run_for_file_path_error(err) {
+        RunForFilePathError::Stop => {
+          self.queue.stop.raise();
+        }
+        RunForFilePathError::Any(err) if crate::plugins::maybe_critical_format_error(&err).is_some() => {
+          return Err(err); // keep it as the current file for the retry
+        }
+        err => {
+          log_error!(self.environment, "Error formatting {}. Message: {:#}", file.path.display(), err);
+          self.queue.error_count.inc();
+        }
+      }
+    }
+    *self.current.lock() = None;
+    Ok(())
+  }
+
+  fn format_file(&self, format: &mut FormatThreadFormatter, file: &BatchFile) -> Result<()> {
+    let file_path = file.path.as_path();
+    let start_instant = Instant::now();
+    let file_text = read_file_to_format(&self.environment, self.incremental_file.as_deref(), file_path)?;
+    if self.queue.max_read_bound_batches.is_some() {
+      self.queue.read_nanos.fetch_add(start_instant.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let Some(file_text) = file_text else {
+      return Ok(());
+    };
+
+    let start_instant = Instant::now();
+    let mut format_pass = |text: Arc<Vec<u8>>| -> Result<Arc<Vec<u8>>> {
+      let start_instant = Instant::now();
+      let result = format(file_path, &text, &file.override_config);
+      log_debug!(
+        self.environment,
+        "Formatted file: {} in {}ms",
+        file_path.display(),
+        start_instant.elapsed().as_millis()
+      );
+      match result? {
+        Some(formatted_text) => {
+          ensure_not_formatted_to_empty(&text, &formatted_text)?;
+          Ok(Arc::new(formatted_text))
+        }
+        None => Ok(text),
+      }
+    };
+    let file_text = Arc::new(file_text);
+    let formatted_text = format_pass(file_text.clone())?;
+    let formatted_text = if self.ensure_stable_format.0 && formatted_text != file_text && !self.skip_stable_format {
+      // the passes are done synchronously, so this is already done once polled
+      stabilize_format_text(&self.environment, file_path, formatted_text, |text| std::future::ready(format_pass(text)))
+        .now_or_never()
+        .expect("stabilizing the format synchronously didn't finish")?
+    } else {
+      formatted_text
+    };
+    (self.f)(file_path, &file_text, &formatted_text, start_instant, self.environment.clone()).map_err(run_for_file_path_error_to_anyhow)
+  }
+}
+
+/// Reads the file or returns `None` when it's known to be formatted.
+fn read_file_to_format<TEnvironment: Environment>(
+  environment: &TEnvironment,
+  incremental_file: Option<&IncrementalFile<TEnvironment>>,
+  file_path: &Path,
+) -> std::io::Result<Option<Vec<u8>>> {
+  let Some(incremental_file) = incremental_file else {
+    return environment.read_file_bytes(file_path).map(Some);
+  };
+  let file_text = incremental_file.read_file(file_path)?;
+  if file_text.is_none() {
+    log_debug!(environment, "No change: {}", file_path.display());
+  }
+  Ok(file_text)
+}
+
+fn handle_file_error<TEnvironment: Environment>(
+  error_logger: &ErrorCountLogger<TEnvironment>,
+  semaphore: &Semaphore,
+  file_path: &Path,
+  err: RunForFilePathError,
+) {
+  match err {
+    RunForFilePathError::Stop => {
+      semaphore.close(); // stop formatting
+    }
+    RunForFilePathError::Any(err) => {
+      if let Some(err) = crate::plugins::maybe_critical_format_error(&err) {
+        error_logger.log_error(&format!(
+          "Critical error formatting {}. Cannot continue. Message: {}",
+          file_path.display(),
+          dprint_core::plugins::error_to_string(err)
+        ));
+        semaphore.close(); // stop formatting
+      } else {
+        error_logger.log_error(&format!("Error formatting {}. Message: {:#}", file_path.display(), err));
+      }
+    }
+    RunForFilePathError::TokioJoin(_) | RunForFilePathError::Io(_) => {
+      error_logger.log_error(&format!("Error formatting {}. Message: {:#}", file_path.display(), err));
+    }
+  }
+}
+
+fn log_slow_format_warning(environment: &impl Environment, file_path: &Path) {
+  log_warn!(environment, "WARNING: Formatting is slow for {}", file_path.display());
 }
 
 fn target_cpu_decrease_bound(number_threads: usize) -> u8 {
@@ -654,12 +1139,112 @@ fn add_permits(semaphores: &[Rc<Semaphore>], amount: usize) {
   }
 }
 
+/// A heuristic to stop plugins accidentally formatting a file to empty.
+fn ensure_not_formatted_to_empty(original_text: &[u8], formatted_text: &[u8]) -> Result<()> {
+  const MIN_CHARS_TO_EMPTY: usize = 300;
+  if formatted_text.len() < 100 && original_text.len() > MIN_CHARS_TO_EMPTY {
+    let original_text = String::from_utf8_lossy(original_text);
+    let new_text = String::from_utf8_lossy(formatted_text);
+    if original_text.trim().len() > MIN_CHARS_TO_EMPTY && new_text.trim().is_empty() {
+      bail!(
+        concat!(
+          "The original file text was greater than {} characters, but the formatted text was empty. ",
+          "Most likely this is a bug in the plugin and the dprint CLI has prevented the plugin from ",
+          "formatting the file to an empty file. Please report this scenario.",
+        ),
+        MIN_CHARS_TO_EMPTY
+      )
+    }
+  }
+  Ok(())
+}
+
+/// Converts the error so it can be given back from a `FormatThreadJob`.
+fn run_for_file_path_error_to_anyhow(err: RunForFilePathError) -> anyhow::Error {
+  match err {
+    RunForFilePathError::Any(err) => err,
+    err => err.into(),
+  }
+}
+
+/// Gets back the error a `FormatThreadJob` gave (see `run_for_file_path_error_to_anyhow`).
+fn anyhow_to_run_for_file_path_error(err: anyhow::Error) -> RunForFilePathError {
+  match err.downcast::<RunForFilePathError>() {
+    Ok(err) => err,
+    Err(err) => RunForFilePathError::Any(err),
+  }
+}
+
 #[cfg(test)]
 mod test {
   use std::rc::Rc;
 
   use super::*;
   use crate::utils::Semaphore;
+
+  #[test]
+  fn moves_large_files_first() {
+    let names = ["a", "large1", "b", "large2", "missing", "c"];
+    let queue = BatchQueue {
+      max_read_bound_batches: None,
+      running_count: AtomicUsize::new(0),
+      file_count: AtomicUsize::new(0),
+      read_nanos: AtomicU64::new(0),
+      total_nanos: AtomicU64::new(0),
+      files: Mutex::new(
+        names
+          .iter()
+          .map(|name| BatchFile {
+            path: Arc::new(PathBuf::from(name)),
+            override_config: Default::default(),
+          })
+          .collect(),
+      ),
+      stop: AtomicFlag::default(),
+      error_count: AtomicCounter::default(),
+    };
+    queue.move_large_files_first(|path| match path.to_str().unwrap() {
+      "missing" => None,
+      name if name.starts_with("large") => Some(LARGE_FILE_SIZE),
+      // a file that was taken to be formatted in the meantime isn't added again
+      "b" => {
+        queue.files.lock().retain(|file| !file.path.ends_with("large1"));
+        Some(LARGE_FILE_SIZE - 1)
+      }
+      _ => Some(0),
+    });
+    let result = std::iter::from_fn(|| queue.pop())
+      .map(|file| file.path.to_string_lossy().into_owned())
+      .collect::<Vec<_>>();
+    assert_eq!(result, vec!["large2", "a", "b", "missing", "c"]);
+  }
+
+  #[test]
+  fn batches_leave_only_when_bound_by_reading() {
+    let new_queue = |max_read_bound_batches: Option<usize>, file_count: usize, read_nanos: u64| BatchQueue {
+      max_read_bound_batches,
+      running_count: AtomicUsize::new(6),
+      file_count: AtomicUsize::new(file_count),
+      read_nanos: AtomicU64::new(read_nanos),
+      total_nanos: AtomicU64::new(100),
+      files: Default::default(),
+      stop: AtomicFlag::default(),
+      error_count: AtomicCounter::default(),
+    };
+    let leave_count = |queue: BatchQueue| (0..10).filter(|_| queue.try_leave()).count();
+    // leaves until only the max are left
+    assert_eq!(leave_count(new_queue(Some(4), MIN_READ_BOUND_FILES, 51)), 2);
+    // mostly formatting
+    assert_eq!(leave_count(new_queue(Some(4), MIN_READ_BOUND_FILES, 50)), 0);
+    // doesn't know yet
+    assert_eq!(leave_count(new_queue(Some(4), MIN_READ_BOUND_FILES - 1, 51)), 0);
+    // not limited on this platform
+    assert_eq!(leave_count(new_queue(None, MIN_READ_BOUND_FILES, 51)), 0);
+    // another batch isn't started when there are enough
+    let queue = new_queue(Some(4), MIN_READ_BOUND_FILES, 51);
+    assert!(queue.has_enough_batches(4));
+    assert!(!queue.has_enough_batches(3));
+  }
 
   #[test]
   fn should_get_line_range_byte_range() {

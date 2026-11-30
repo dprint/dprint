@@ -21,6 +21,7 @@ use sys_traits::BaseFsCreateDir;
 use sys_traits::BaseFsMetadata;
 use sys_traits::BaseFsOpen;
 use sys_traits::BaseFsRead;
+use sys_traits::BaseFsReadDir;
 use sys_traits::BaseFsRemoveFile;
 use sys_traits::BaseFsRename;
 use sys_traits::BaseFsSetPermissions;
@@ -37,7 +38,6 @@ use url::Url;
 use dprint_core::async_runtime::async_trait;
 
 use super::CanonicalizedPathBuf;
-use super::DirEntry;
 use super::DownloadOptions;
 use super::DownloadedFile;
 use super::Environment;
@@ -49,6 +49,7 @@ use super::UrlDownloader;
 use crate::plugins::CompilationResult;
 use crate::utils::DownloadPolicy;
 use crate::utils::FastInsecureHasher;
+use crate::utils::FileStat;
 use crate::utils::LogLevel;
 use crate::utils::Logger;
 use crate::utils::LoggerOptions;
@@ -78,6 +79,7 @@ static CACHED_HOME_DIR: OnceCell<Option<CanonicalizedPathBuf>> = OnceCell::new()
 pub struct RealEnvironmentOptions {
   pub log_level: LogLevel,
   pub is_stdout_machine_readable: bool,
+  pub closed_stdout_exit_code: Option<i32>,
 }
 
 #[derive(Clone)]
@@ -95,6 +97,7 @@ impl RealEnvironment {
     let logger = Arc::new(Logger::new(&LoggerOptions {
       initial_context_name: "dprint".to_string(),
       is_stdout_machine_readable: options.is_stdout_machine_readable,
+      closed_stdout_exit_code: options.closed_stdout_exit_code,
       log_level: options.log_level,
     }));
     let progress_bars = ProgressBarsCell::new(ProgressBars::new(&logger).map(Arc::new));
@@ -176,6 +179,7 @@ impl RealEnvironment {
     let env = RealEnvironment::new(RealEnvironmentOptions {
       log_level: LogLevel::Info,
       is_stdout_machine_readable: false,
+      closed_stdout_exit_code: None,
     })
     .unwrap();
 
@@ -224,6 +228,14 @@ impl BaseFsOpen for RealEnvironment {
 impl BaseFsRead for RealEnvironment {
   fn base_fs_read(&self, path: &Path) -> io::Result<Cow<'static, [u8]>> {
     RealSys.base_fs_read(path)
+  }
+}
+
+impl BaseFsReadDir for RealEnvironment {
+  type ReadDirEntry = <RealSys as BaseFsReadDir>::ReadDirEntry;
+
+  fn base_fs_read_dir(&self, path: &Path) -> io::Result<Box<dyn Iterator<Item = io::Result<Self::ReadDirEntry>>>> {
+    RealSys.base_fs_read_dir(path)
   }
 }
 
@@ -449,25 +461,6 @@ impl Environment for RealEnvironment {
     })
   }
 
-  fn dir_info(&self, dir_path: impl AsRef<Path>) -> io::Result<Vec<DirEntry>> {
-    let mut entries = Vec::new();
-
-    #[allow(clippy::disallowed_methods)]
-    let dir_info = std::fs::read_dir(&dir_path)?;
-
-    for entry in dir_info {
-      let entry = entry?;
-      let file_type = entry.file_type()?;
-      if file_type.is_dir() {
-        entries.push(DirEntry::Directory(entry.path()));
-      } else if file_type.is_file() {
-        entries.push(DirEntry::File { path: entry.path() });
-      }
-    }
-
-    Ok(entries)
-  }
-
   fn try_lock_file(&self, file_path: impl AsRef<Path>) -> io::Result<Option<FileLock>> {
     let file_path = file_path.as_ref();
     log_debug!(self, "Locking file: {}", file_path.display());
@@ -520,6 +513,10 @@ impl Environment for RealEnvironment {
     } else {
       PathKind::File
     })
+  }
+
+  fn file_stat(&self, path: &Path) -> io::Result<FileStat> {
+    crate::utils::real_file_stat(path)
   }
 
   fn read_link(&self, path: impl AsRef<Path>) -> io::Result<PathBuf> {
@@ -1176,6 +1173,7 @@ mod test {
     let environment = RealEnvironment::new(RealEnvironmentOptions {
       log_level: LogLevel::Info,
       is_stdout_machine_readable: false,
+      closed_stdout_exit_code: None,
     })
     .unwrap();
     let temp_dir = tempfile::tempdir().unwrap();

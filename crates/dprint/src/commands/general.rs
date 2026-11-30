@@ -985,7 +985,7 @@ SOFTWARE.
     let get_line = |start_text: &str| fmt_section.lines().find(|line| line.starts_with(start_text)).unwrap();
     assert!(get_line("'--config-discovery=").ends_with(r":BOOLEAN:(true false ignore-descendants global)' \"));
     // the value is optional
-    assert!(get_line("'--incremental=").ends_with(r":: :(true false)' \"));
+    assert!(get_line("'--incremental=").ends_with(r":: :(true false content metadata)' \"));
     assert!(get_line("'--reload=").ends_with(r"::config|plugins:(config plugins all)' \"));
     // the colons need to be escaped in order to not end the message
     assert!(get_line("'*--lines=").ends_with(r":[file-path\:]first-last[,first-last]...:_files' \"));

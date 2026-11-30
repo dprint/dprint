@@ -56,10 +56,11 @@ mod test {
   use std::path::PathBuf;
 
   use pretty_assertions::assert_eq;
+  use sys_traits::FsDirEntry;
+  use sys_traits::FsReadDir;
 
   use super::NO_AUTO_INSTALL_ENV_VAR_NAME as ENV_VAR;
   use super::*;
-  use crate::environment::DirEntry;
   use crate::environment::TestEnvironment;
   use crate::environment::TestEnvironmentBuilder;
   use crate::plugins::PluginCache;
@@ -411,13 +412,9 @@ mod test {
 
   fn cached_file(environment: &TestEnvironment, extension: &str) -> PathBuf {
     environment
-      .dir_info(environment.get_cache_dir().join("plugins"))
+      .fs_read_dir(environment.get_cache_dir().join("plugins"))
       .unwrap()
-      .into_iter()
-      .filter_map(|entry| match entry {
-        DirEntry::File { path } => Some(path),
-        DirEntry::Directory(_) => None,
-      })
+      .map(|entry| entry.unwrap().path().to_path_buf())
       .find(|path| path.extension().is_some_and(|value| value == extension))
       .unwrap()
   }
