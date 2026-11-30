@@ -47,6 +47,7 @@ use super::FilesWatcher;
 use super::PathKind;
 use super::UrlDownloader;
 use crate::plugins::CompilationResult;
+use crate::utils::AllowedHosts;
 use crate::utils::DownloadPolicy;
 use crate::utils::FastInsecureHasher;
 use crate::utils::FileStat;
@@ -280,10 +281,13 @@ impl SystemTimeNow for RealEnvironment {
 #[async_trait(?Send)]
 impl UrlDownloader for RealEnvironment {
   async fn download_file_no_redirects(&self, url: &Url, options: DownloadOptions<'_>) -> Result<Option<DownloadedFile>> {
+    // before the download policy so there's nothing to ask about when it's not allowed
+    let allowed_hosts = AllowedHosts::from_env(self);
+    allowed_hosts.ensure_allows_download(url, options.proxy)?;
     self.download_policy.lock().ensure_allows_download(url, options.proxy)?;
     log_debug!(self, "Downloading url: {}", url);
 
-    self.url_downloader.download(url, options).await
+    self.url_downloader.download(url, options, &allowed_hosts).await
   }
 }
 

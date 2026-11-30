@@ -62,6 +62,7 @@ use super::FilesWatcher;
 use super::PathKind;
 use super::UrlDownloader;
 use crate::plugins::CompilationResult;
+use crate::utils::AllowedHosts;
 use crate::utils::DownloadPolicy;
 use crate::utils::LogLevel;
 use crate::utils::OutputSink;
@@ -856,6 +857,7 @@ impl SystemTimeNow for TestEnvironment {
 #[async_trait(?Send)]
 impl UrlDownloader for TestEnvironment {
   async fn download_file_no_redirects(&self, url: &Url, options: DownloadOptions<'_>) -> Result<Option<DownloadedFile>> {
+    AllowedHosts::from_env(self).ensure_allows_download(url, options.proxy)?;
     self.download_policy.lock().ensure_allows_download(url, options.proxy)?;
     self.remote_file_auth.lock().insert(url.to_string(), options.auth.map(|s| s.to_string()));
     self.remote_file_proxies.lock().insert(url.to_string(), format!("{:?}", options.proxy));

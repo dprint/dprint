@@ -22,6 +22,7 @@ use crate::plugins::PluginCache;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::ReceivedPluginInfo;
 use crate::plugins::ThreadWasmPlugin;
+use crate::utils::AllowedHosts;
 use crate::utils::AsyncCell;
 use crate::utils::DownloadPolicy;
 use crate::utils::PathSource;
@@ -231,6 +232,7 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
     match self.plugin_cache.get_download_url(plugin_reference) {
       // resolving it errors instead of downloading it, so there's nothing to ask about
       Ok(_) if !self.options.auto_install.allows(plugin_reference) => return downloads,
+      Ok(Some(url)) if AllowedHosts::from_env(&self.environment).ensure_allows_url(&url).is_err() => return downloads,
       // a registry allows each package from it, unlike a url
       Ok(Some(url)) if is_npm => {
         if let Err(err) = download_policy.ensure_allows_npm_registry(&url) {
@@ -267,6 +269,14 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
             plugin_reference.display(),
             AUTO_INSTALL_ENV_VAR_NAME,
           );
+        }
+        // don't forget what can't be downloaded again
+        if self.is_reloadable(&plugin_reference)
+          && let PathSource::Remote(source) = &plugin_reference.path_source
+        {
+          AllowedHosts::from_env(&self.environment)
+            .ensure_allows_url(&source.url)
+            .with_context(|| format!("Cannot reload plugin {}", plugin_reference.display()))?;
         }
         if self.should_reload(&plugin_reference) {
           self

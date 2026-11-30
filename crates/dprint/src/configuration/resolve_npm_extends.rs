@@ -17,6 +17,7 @@ use crate::plugins::config_file_not_installed_error;
 use crate::plugins::ensure_npm_package_extracted;
 use crate::plugins::find_package_in_node_modules;
 use crate::plugins::is_npm_package_extracted;
+use crate::utils::AllowedHosts;
 use crate::utils::NpmPathSource;
 use crate::utils::NpmSpecifier;
 use crate::utils::NpmrcProxy;
@@ -191,7 +192,7 @@ impl NpmExtendsResolver {
     let Ok(url) = Url::parse(&registry.url) else {
       return Ok(None);
     };
-    let proxy = registry.npmrc_proxy_for(&url).cloned();
+    let proxy = registry.npmrc_proxy_for(&url, &AllowedHosts::from_env(environment)).cloned();
     Ok(Some((url, proxy)))
   }
 

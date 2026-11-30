@@ -30,6 +30,7 @@ use crate::patterns::process_config_pattern;
 use crate::patterns::relative_to_descendant_dir;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::parse_plugin_source_reference;
+use crate::utils::AllowedHosts;
 use crate::utils::DownloadPolicy;
 use crate::utils::GlobPatternKind;
 use crate::utils::PathSource;
@@ -765,8 +766,12 @@ fn ensure_download_allowed(specifier: &str, context: &ExtendsContext, environmen
   if matches!(download_policy, DownloadPolicy::All) {
     return Ok(());
   }
+  // downloading from any other host errors, so there's nothing to ask about
+  let allowed_hosts = AllowedHosts::from_env(environment);
   if specifier.starts_with("npm:") {
-    if let Some((registry_url, npmrc_proxy)) = context.npm_resolver.get_download(specifier, &context.base_path, environment)? {
+    if let Some((registry_url, npmrc_proxy)) = context.npm_resolver.get_download(specifier, &context.base_path, environment)?
+      && allowed_hosts.ensure_allows_url(&registry_url).is_ok()
+    {
       download_policy.ensure_allows_npm_registry(&registry_url)?;
       if let Some(npmrc_proxy) = npmrc_proxy {
         download_policy.ensure_allows_npmrc_proxy(&npmrc_proxy)?;
@@ -776,6 +781,7 @@ fn ensure_download_allowed(specifier: &str, context: &ExtendsContext, environmen
   }
   if let Ok(PathSource::Remote(remote)) = resolve_url_or_file_path_to_path_source(specifier, &context.base_path, environment)
     && !is_url_cached(&remote.url, environment)
+    && allowed_hosts.ensure_allows_url(&remote.url).is_ok()
   {
     download_policy.ensure_allows(&remote.url)?;
   }

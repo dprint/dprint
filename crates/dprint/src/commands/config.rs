@@ -50,6 +50,7 @@ use crate::resolution::resolve_plugins_scope;
 use crate::resolution::resolve_plugins_scope_and_paths;
 use crate::utils::CachedDownloader;
 use crate::utils::DependencyAgeCutoff;
+use crate::utils::HostNotAllowedError;
 use crate::utils::MinimumDependencyAgeArg;
 use crate::utils::PathSource;
 use crate::utils::PluginKind;
@@ -544,8 +545,17 @@ async fn resolve_plugin_url_to_add<TEnvironment: Environment>(
         &cached_downloader,
         &Url::parse(&format!("https://plugins.dprint.dev/{}/latest.json", plugin_name))?,
       )
-      .await?
-      {
+      .await
+      .map_err(|err| match HostNotAllowedError::is_in(&err) {
+        true => err.context(format!(
+          "Failed finding the plugin by name. Maybe specify an npm package instead (ex. `dprint add npm:{}`)",
+          match plugin_name_or_url.contains('/') {
+            true => "<package>".to_string(),
+            false => format!("@dprint/{}", plugin_name_or_url),
+          }
+        )),
+        false => err,
+      })? {
         Some(result) => result,
         None => {
           let trailing_message = if let Ok(possible_plugins) = get_possible_plugins_to_add(environment, plugin_resolver, config_plugins.to_vec()).await {
