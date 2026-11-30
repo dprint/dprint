@@ -122,8 +122,6 @@ Use a wildcard to allow the subdomains of a domain, which doesn't include the do
 
 This applies to every command and only allows `https`. When using a proxy, its host needs to be in the list as well. Editors also still ask before downloading from a domain that isn't [trusted](#trusted-domains).
 
-Note: This doesn't limit what process plugins connect to or reading a file on another machine (ex. a UNC path on Windows).
-
 ## Trusted Domains
 
 Opening a project in an editor isn't the same as choosing to download what its configuration file says, and a download can send information to the domain it's from (ex. that the project was opened and from where). To limit that, editors only download plugins and the configuration files that a configuration file extends from these domains and their subdomains without asking you first: `registry.npmjs.org`, `plugins.dprint.dev`, `github.com`, and `githubusercontent.com`. This includes each redirect, and reading a file on another machine (ex. a UNC path on Windows) is asked about like a download. Editors also ask before downloading through a proxy that an `.npmrc` file other than your own `~/.npmrc` sets (ex. the project's). The CLI downloads from any domain because you ran it.
