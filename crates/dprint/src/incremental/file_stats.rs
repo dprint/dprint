@@ -26,10 +26,21 @@ const MIN_AGE: Duration = Duration::from_secs(2);
 
 /// Whether a change to a file's contents always changes what's in its stats.
 ///
-/// IMPORTANT: This isn't the case on Windows. There, writing to a file that's
-/// mapped into memory doesn't change any of its times. Additionally, what's in a
-/// directory listing isn't updated for a file that's still open, or that's
-/// changed through another hard link.
+/// IMPORTANT: Don't enable this on Windows, even though it would be faster there
+/// as well. A changed file could then be considered formatted, because (tried on
+/// Windows 11 with both NTFS and ReFS):
+///
+/// - Writing to a file that's mapped into memory doesn't change its modified time
+///   or its change time (the one from `FILE_BASIC_INFO`), not even seconds after
+///   the mapping and file were closed. Its size and id stay the same too, so
+///   nothing that a stat provides says that the file changed.
+/// - The size and modified time in a directory listing, which are there without
+///   doing a stat, aren't updated when a file is changed through another hard
+///   link, not even once it's closed, or while a file that was written to is
+///   still open.
+///
+/// On macOS and Linux, the change time is updated in all of those cases. It's
+/// also updated when setting the modified time to a previous one.
 const ARE_STATS_RELIABLE: bool = cfg!(unix);
 
 /// The stats of files and the hash of the contents they had, which is for
