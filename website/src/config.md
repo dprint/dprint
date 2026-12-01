@@ -161,22 +161,6 @@ This also updates the npm specifiers with a version in the configuration file's 
 
 To preview the updates that would be made without modifying any files, run `dprint config update --dry-run`.
 
-### Installing a Process Plugin Offline
-
-For a process plugin distributed as a JSON manifest and platform ZIP archives, download the manifest and the ZIP for your operating system and architecture while you have network access.
-
-1. Copy both files to a local directory, such as `plugins/` next to your dprint configuration.
-2. In the manifest entry for your platform, change `reference` to the ZIP's path relative to the manifest, such as `./formatter-windows-x86_64.zip`. Keep the release's ZIP checksum in that entry.
-3. Compute the SHA-256 checksum of the edited manifest and append it to the manifest path in your configuration's `plugins` array. Replace `<sha256>` with the checksum of the manifest.
-
-   ```jsonc
-   {
-     "plugins": ["./plugins/plugin.json@<sha256>"]
-   }
-   ```
-
-If you edit the manifest again, update its checksum in the configuration. To format entirely offline, make sure every plugin in your configuration is available locally.
-
 ### Using Plugins from npm
 
 Plugins can be referenced by npm specifiers instead of HTTPS URLs. This is useful in environments where downloading from `plugins.dprint.dev` or other domains is restricted, or when you're already using npm and want one place to download dependencies from.
@@ -242,20 +226,27 @@ noproxy=npm.mycorp.com,localhost
 - `http://`, `https://`, and `socks` proxies are supported. The setting of an `.npmrc` file other than your own `~/.npmrc` is ignored with a warning when it isn't the url of a proxy (a scheme, a host, and optionally a port and credentials, ex. `http://user:pass@proxy.mycorp.com:8080`), like one with a path or with text after the url, because the editors show it when asking whether to use it.
 - When npm has no proxy configured, the `HTTPS_PROXY`/`HTTP_PROXY` environment variables are used the same as for any other download (see [Proxy](/setup#proxy)).
 
-#### Process plugins distributed via npm
-
-A process plugin's `plugin.json` lists per-platform binaries; for npm-installed process plugins the `reference` field must be one of:
-
-- a relative path (`"./bin.zip"`) or `file:///…` URL — resolved against the plugin.json's directory inside the npm package. This is the simplest layout: ship `plugin.json` and `bin.zip` together in one npm package.
-- an `npm:` specifier — used when the per-platform binary lives in a separate npm package (e.g., the manifest references `npm:@scope/foo-linux-x86_64@1.0.0/plugin`, where `plugin` is the executable in that package). List these packages in the plugin package's `optionalDependencies` so that package managers install the one for the current platform.
-
-`http://` and `https://` references are rejected for npm-installed process plugins. The whole point of installing via npm is to avoid surprise network fetches at format time, so the binary must come from the npm package(s) you already installed.
-
 #### Cache layout
 
-Resolved npm packages are extracted under `<dprint-cache>/npm/<registry-host>/<name>@<version>/`. Different registries (public vs. private mirror) get separate directories. Compiled wasm modules and extracted process-plugin binaries continue to live under `<dprint-cache>/plugins/`. `dprint clear-cache` wipes everything.
+Resolved npm packages are extracted under `<dprint-cache>/npm/<registry-host>/<name>@<version>/`. Different registries (public vs. private mirror) get separate directories. Compiled Wasm modules and extracted process-plugin binaries continue to live under `<dprint-cache>/plugins/`. `dprint clear-cache` wipes everything.
 
-### Editing Config via CLI
+### Installing a Process Plugin Offline
+
+For a process plugin distributed as a JSON manifest and platform ZIP archives, download the manifest and the ZIP for your operating system and architecture while you have network access.
+
+1. Copy both files to a local directory, such as `plugins/` next to your dprint configuration.
+2. In the manifest entry for your platform, change `reference` to the ZIP's path relative to the manifest, such as `./formatter-windows-x86_64.zip`. Keep the release's ZIP checksum in that entry.
+3. Compute the SHA-256 checksum of the edited manifest and append it to the manifest path in your configuration's `plugins` array. Replace `<sha256>` with the checksum of the manifest.
+
+   ```jsonc
+   {
+     "plugins": ["./plugins/plugin.json@<sha256>"]
+   }
+   ```
+
+If you edit the manifest again, update its checksum in the configuration. To format entirely offline, make sure every plugin in your configuration is available locally.
+
+## Editing Config via CLI
 
 ```sh
 dprint config edit
