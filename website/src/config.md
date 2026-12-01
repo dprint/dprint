@@ -161,6 +161,22 @@ This also updates the npm specifiers with a version in the configuration file's 
 
 To preview the updates that would be made without modifying any files, run `dprint config update --dry-run`.
 
+### Installing a Process Plugin Offline
+
+For a process plugin distributed as a JSON manifest and platform ZIP archives, download the manifest and the ZIP for your operating system and architecture while you have network access.
+
+1. Copy both files to a local directory, such as `plugins/` next to your dprint configuration.
+2. In the manifest entry for your platform, change `reference` to the ZIP's path relative to the manifest, such as `./formatter-windows-x86_64.zip`. Keep the release's ZIP checksum in that entry.
+3. Compute the SHA-256 checksum of the edited manifest and append it to the manifest path in your configuration's `plugins` array. Replace `<sha256>` with the checksum of the manifest.
+
+   ```jsonc
+   {
+     "plugins": ["./plugins/plugin.json@<sha256>"]
+   }
+   ```
+
+If you edit the manifest again, update its checksum in the configuration. To format entirely offline, make sure every plugin in your configuration is available locally.
+
 ### Using Plugins from npm
 
 Plugins can be referenced by npm specifiers instead of HTTPS URLs. This is useful in environments where downloading from `plugins.dprint.dev` or other domains is restricted, or when you're already using npm and want one place to download dependencies from.
