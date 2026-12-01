@@ -52,7 +52,6 @@ impl NpmRegistryResolution {
       proxy: self.proxy_for(packument_url),
       cache_validators: Default::default(),
       fail_fast: false,
-      host_restriction: Default::default(),
     }
   }
 
@@ -64,7 +63,6 @@ impl NpmRegistryResolution {
       proxy: self.proxy_for(tarball_url),
       cache_validators: Default::default(),
       fail_fast: false,
-      host_restriction: Default::default(),
     }
   }
 

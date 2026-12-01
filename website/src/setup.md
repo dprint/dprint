@@ -120,7 +120,7 @@ export DPRINT_ALLOWED_HOSTS=registry.npmjs.org
 
 Use a wildcard to allow the subdomains of a domain, which doesn't include the domain itself (ex. `*.example.com`), or any host (`*`).
 
-This only allows `https` and applies to every command, except [`dprint upgrade`](/cli#upgrade). That way, you do not need to allow the hosts it uses for everything else. When using a proxy, its host needs to be in the list as well. Editors also still ask before downloading from a domain that isn't an [automatic download domain](#automatic-download-domains-in-editors).
+This applies to every command and only allows `https`. When using a proxy, its host needs to be in the list as well. Editors also still ask before downloading from a domain that isn't an [automatic download domain](#automatic-download-domains-in-editors).
 
 ## Automatic Download Domains in Editors
 
@@ -208,7 +208,6 @@ dprint check
 Some things these settings don't do:
 
 - They limit what dprint downloads, not what's already on the machine. Plugins in the cache are used regardless of where they were downloaded from, so run `dprint clear-cache` when first setting this up. Plugins that are local files or in `node_modules` can also be used.
-- The allowed hosts don't apply to [`dprint upgrade`](/cli#upgrade), which only runs when you ask it to.
 - The allowed hosts are only for dprint's own requests. Process plugins and the commands they run (ex. with dprint-plugin-exec) can connect to any host.
 - Anyone can publish to the public npm registry, so allowing it doesn't make every package on it safe. Use a private registry to limit which packages are available.
 - They don't make it safe to run dprint with a configuration file you don't trust. Review changes to configuration files, `.npmrc` files, and lockfiles like you would code.
