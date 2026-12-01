@@ -27,16 +27,16 @@ pub async fn upgrade<TEnvironment: Environment>(cmd: &UpgradeSubCommand, environ
 
   let package_name = npm_package_name(env!("TARGET")).with_context(|| format!("dprint is not released for {}.", env!("TARGET")))?;
   let age_cutoff = resolve_dependency_age_cutoff(cmd.minimum_dependency_age.as_ref(), None, environment);
-  let package = NpmExecutablePackage::resolve_latest(package_name, age_cutoff.as_ref(), environment)
+  let package = NpmExecutablePackage::resolve_latest(package_name, environment)
     .await
     .context("Error fetching latest CLI version.")?;
-  let latest_version = package.version();
+  let latest_version = package.version().to_string();
   let current_version = environment.cli_version();
   if current_version == latest_version {
     log_stdout_info!(environment, "Already on latest version {}", latest_version);
     return Ok(());
   }
-  if !is_newer_version(latest_version, &current_version)? {
+  if !is_newer_version(&latest_version, &current_version)? {
     log_stdout_info!(
       environment,
       "Not upgrading because the current version {} is newer than {}",
@@ -46,7 +46,35 @@ pub async fn upgrade<TEnvironment: Environment>(cmd: &UpgradeSubCommand, environ
     return Ok(());
   }
 
-  log_stdout_info!(environment, "Upgrading from {} to {}...", current_version, latest_version);
+  // only consider the age when there's something to upgrade to
+  let package = match &age_cutoff {
+    Some(cutoff) => {
+      let package = package.into_old_enough(cutoff, environment)?;
+      let Some(package) = package.filter(|package| is_newer_version(package.version(), &current_version).unwrap_or(false)) else {
+        log_stderr_info!(
+          environment,
+          "Not upgrading to dprint {}, which is newer than the minimum dependency age allows ({}). Pass --minimum-dependency-age=0 to upgrade anyway.",
+          latest_version,
+          cutoff.description(),
+        );
+        return Ok(());
+      };
+      if package.version() != latest_version {
+        log_stderr_info!(
+          environment,
+          "Using dprint {} instead of {}, which is newer than the minimum dependency age allows ({}). Pass --minimum-dependency-age=0 to use the latest version.",
+          package.version(),
+          latest_version,
+          cutoff.description(),
+        );
+      }
+      package
+    }
+    None => package,
+  };
+  let new_version = package.version();
+
+  log_stdout_info!(environment, "Upgrading from {} to {}...", current_version, new_version);
 
   let exe_path = environment.current_exe()?;
   ensure_not_managed(&exe_path)?;
@@ -77,7 +105,7 @@ pub async fn upgrade<TEnvironment: Environment>(cmd: &UpgradeSubCommand, environ
   })
   .context("Upgrade error")?;
 
-  log_stdout_info!(environment, "Upgraded to dprint {}", latest_version);
+  log_stdout_info!(environment, "Upgraded to dprint {}", new_version);
 
   Ok(())
 }
@@ -270,20 +298,56 @@ mod test {
   }
 
   #[test]
-  fn should_use_minimum_dependency_age() {
-    let environment = TestEnvironment::new();
-    let packument = r#"{ "dist-tags": { "latest": "0.1.0" }, "versions": { "0.1.0": {} }, "time": { "0.1.0": "2100-01-01T00:00:00.000Z" } }"#;
-    environment.add_remote_file(&packument_url(), packument.as_bytes());
-    let home_dir = environment.get_home_dir().unwrap();
-    environment.mk_dir_all(&home_dir).unwrap();
-    environment.write_file(home_dir.join(".npmrc"), "min-release-age=3").unwrap();
-    let err = run_test_cli(vec!["upgrade"], &environment).err().unwrap();
-    assert!(err.to_string().contains("old enough"), "{}", err.to_string());
-    // ignores it
-    environment.set_current_exe_path("/usr/local/Cellar/dprint");
-    let err = run_test_cli(vec!["upgrade", "--minimum-dependency-age=0"], &environment).err().unwrap();
-    assert!(err.to_string().contains("Homebrew"), "{}", err.to_string());
-    environment.clear_logs();
+  fn should_say_when_newer_version_not_old_enough() {
+    // the current version is 0.0.0 and these are too new or old enough
+    const NEW: &str = "2100-01-01T00:00:00.000Z";
+    const OLD: &str = "1969-01-01T00:00:00.000Z";
+    const NOT_UPGRADING: &str = "Not upgrading to dprint 0.2.0, which is newer than the minimum dependency age allows (min-release-age=3 in .npmrc). Pass --minimum-dependency-age=0 to upgrade anyway.";
+    let run = |versions: &[(&str, &str)], args: Vec<&str>| {
+      let environment = TestEnvironment::new();
+      add_npm_versions(&environment, versions);
+      let home_dir = environment.get_home_dir().unwrap();
+      environment.mk_dir_all(&home_dir).unwrap();
+      environment.write_file(home_dir.join(".npmrc"), "min-release-age=3").unwrap();
+      // stops it after it decides on a version
+      environment.set_current_exe_path("/usr/local/Cellar/dprint");
+      let result = run_test_cli(args, &environment);
+      let stdout = environment.take_stdout_messages();
+      assert_eq!(result.is_err(), stdout.iter().any(|text| text.starts_with("Upgrading")));
+      (stdout, environment.take_stderr_messages())
+    };
+    let none = Vec::<String>::new();
+    let upgrade = || vec!["upgrade"];
+
+    // the current version is the newest that's old enough
+    assert_eq!(
+      run(&[("0.0.0", OLD), ("0.2.0", NEW)], upgrade()),
+      (none.clone(), vec![NOT_UPGRADING.to_string()])
+    );
+    // nothing is old enough
+    assert_eq!(
+      run(&[("0.0.0", NEW), ("0.2.0", NEW)], upgrade()),
+      (none.clone(), vec![NOT_UPGRADING.to_string()])
+    );
+    // what's old enough is older
+    assert_eq!(
+      run(&[("0.0.0-a", OLD), ("0.2.0", NEW)], upgrade()),
+      (none.clone(), vec![NOT_UPGRADING.to_string()])
+    );
+    // something in between is old enough
+    assert_eq!(
+      run(&[("0.0.0", OLD), ("0.1.0", OLD), ("0.2.0", NEW)], upgrade()),
+      (
+        vec!["Upgrading from 0.0.0 to 0.1.0...".to_string()],
+        vec!["Using dprint 0.1.0 instead of 0.2.0, which is newer than the minimum dependency age allows (min-release-age=3 in .npmrc). Pass --minimum-dependency-age=0 to use the latest version.".to_string()]
+      )
+    );
+    // nothing is said when the latest is old enough, the age is
+    // ignored, or it's already on the latest
+    let upgrading = vec!["Upgrading from 0.0.0 to 0.2.0...".to_string()];
+    assert_eq!(run(&[("0.2.0", OLD)], upgrade()), (upgrading.clone(), none.clone()));
+    assert_eq!(run(&[("0.2.0", NEW)], vec!["upgrade", "--minimum-dependency-age=0"]), (upgrading, none.clone()));
+    assert_eq!(run(&[("0.0.0", NEW)], upgrade()), (vec!["Already on latest version 0.0.0".to_string()], none));
   }
 
   #[test]
@@ -359,6 +423,17 @@ mod test {
 
   fn add_npm_version(environment: &TestEnvironment, version: &str) {
     let packument = serde_json::json!({ "dist-tags": { "latest": version }, "versions": { version: {} } });
+    environment.add_remote_file_bytes(&packument_url(), packument.to_string().into_bytes());
+  }
+
+  /// Adds the versions and when they were published, with the last being the latest.
+  fn add_npm_versions(environment: &TestEnvironment, versions: &[(&str, &str)]) {
+    let times = versions.iter().copied().collect::<std::collections::HashMap<_, _>>();
+    let manifests = versions
+      .iter()
+      .map(|(version, _)| (*version, serde_json::json!({})))
+      .collect::<std::collections::HashMap<_, _>>();
+    let packument = serde_json::json!({ "dist-tags": { "latest": versions.last().unwrap().0 }, "versions": manifests, "time": times });
     environment.add_remote_file_bytes(&packument_url(), packument.to_string().into_bytes());
   }
 

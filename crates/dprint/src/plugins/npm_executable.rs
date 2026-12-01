@@ -10,12 +10,14 @@ use sha2::Digest;
 use sha2::Sha512;
 use url::Url;
 
+use super::npm_resolution::MinimumDependencyAgeError;
 use super::npm_resolution::NpmRegistryResolution;
 use super::npm_resolution::fetch_packument_with_options;
+use super::npm_resolution::find_version_in_packument;
 use super::npm_resolution::get_packument_url;
 use super::npm_resolution::get_tarball_url_from_packument;
+use super::npm_resolution::latest_version_from_packument;
 use super::npm_resolution::resolve_registry_for_package;
-use super::npm_resolution::select_version_from_packument;
 use crate::environment::DownloadOptions;
 use crate::environment::Environment;
 use crate::utils::DependencyAgeCutoff;
@@ -36,12 +38,12 @@ pub struct NpmExecutablePackage {
 }
 
 impl NpmExecutablePackage {
-  /// Resolves the latest version that's old enough.
+  /// Resolves the latest version, regardless of how old it is.
   ///
   /// IMPORTANT: This only uses the user's own `.npmrc` and never one found from
   /// the current directory, because a project must not be able to choose
   /// where the executable is downloaded from.
-  pub async fn resolve_latest(name: &str, cutoff: Option<&DependencyAgeCutoff>, environment: &impl Environment) -> Result<Self> {
+  pub async fn resolve_latest(name: &str, environment: &impl Environment) -> Result<Self> {
     let registry = resolve_registry_for_package(name, None, environment)?;
     let packument_url = Url::parse(&get_packument_url(&registry.url, name)).context("Failed to parse npm registry URL.")?;
     let options = DownloadOptions {
@@ -50,10 +52,8 @@ impl NpmExecutablePackage {
       ..registry.packument_download_options(&packument_url)
     };
     let packument = fetch_packument_with_options(name, &packument_url, options, environment).await?;
-    let version = select_version_from_packument(&packument, name, cutoff, environment)?;
-    if !is_strict_version(&version) {
-      bail!("The version of {} was not a valid version: {:?}", name, version);
-    }
+    let version = latest_version_from_packument(&packument, name)?;
+    ensure_valid_version(name, &version)?;
     Ok(Self {
       name: name.to_string(),
       version,
@@ -61,6 +61,18 @@ impl NpmExecutablePackage {
       packument,
       packument_url,
     })
+  }
+
+  /// Changes to the newest version that's old enough, which
+  /// is `None` when there isn't one.
+  pub fn into_old_enough(mut self, cutoff: &DependencyAgeCutoff, environment: &impl Environment) -> Result<Option<Self>> {
+    self.version = match find_version_in_packument(&self.packument, &self.name, Some(cutoff), environment) {
+      Ok(version) => version,
+      Err(err) if err.is::<MinimumDependencyAgeError>() => return Ok(None),
+      Err(err) => return Err(err),
+    };
+    ensure_valid_version(&self.name, &self.version)?;
+    Ok(Some(self))
   }
 
   pub fn version(&self) -> &str {
@@ -106,6 +118,13 @@ impl NpmExecutablePackage {
   fn display(&self) -> String {
     format!("{}@{}", self.name, self.version)
   }
+}
+
+fn ensure_valid_version(name: &str, version: &str) -> Result<()> {
+  if !is_strict_version(version) {
+    bail!("The version of {} was not a valid version: {:?}", name, version);
+  }
+  Ok(())
 }
 
 /// Reads a single file in the tarball without extracting anything.
@@ -239,7 +258,7 @@ mod test {
   fn resolve_and_download(environment: &TestEnvironment) -> Result<Vec<u8>> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
-      let package = NpmExecutablePackage::resolve_latest(NAME, None, environment).await?;
+      let package = NpmExecutablePackage::resolve_latest(NAME, environment).await?;
       package.download_file(FILE_PATH, environment).await
     })
   }

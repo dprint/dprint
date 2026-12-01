@@ -342,7 +342,32 @@ pub async fn fetch_packument_with_options(
 /// A version the registry reports no publish date for can't be shown to be
 /// too new, so it stays eligible and the caller is warned. Failing against a
 /// registry that doesn't serve `time` would be worse than saying so.
-pub fn select_version_from_packument(
+fn select_version_from_packument(
+  packument: &serde_json::Value,
+  name: &str,
+  cutoff: Option<&DependencyAgeCutoff>,
+  environment: &impl Environment,
+) -> Result<String> {
+  let version = find_version_in_packument(packument, name, cutoff, environment)?;
+  let latest = latest_version_from_packument(packument, name)?;
+  if let Some(cutoff) = cutoff
+    && version != latest
+  {
+    log_stderr_info!(
+      environment,
+      "Using {} {} instead of {}, which is newer than the minimum dependency age allows ({}). Pass --minimum-dependency-age=0 to use the latest version.",
+      name,
+      version,
+      latest,
+      cutoff.description(),
+    );
+  }
+  Ok(version)
+}
+
+/// Finds the version for `select_version_from_packument`, leaving it to the
+/// caller to say when it's not the latest one.
+pub fn find_version_in_packument(
   packument: &serde_json::Value,
   name: &str,
   cutoff: Option<&DependencyAgeCutoff>,
@@ -423,14 +448,6 @@ pub fn select_version_from_packument(
           version
         );
       }
-      log_stderr_info!(
-        environment,
-        "Using {} {} instead of {}, which is newer than the minimum dependency age allows ({}). Pass --minimum-dependency-age=0 to use the latest version.",
-        name,
-        version,
-        latest,
-        cutoff.description(),
-      );
       Ok(version.to_string())
     }
     None => Err(too_new_error(name, &latest, cutoff)),
@@ -455,7 +472,7 @@ fn published_time(times: &serde_json::Map<String, serde_json::Value>, version: &
 }
 
 /// Reads `dist-tags.latest` from a packument.
-fn latest_version_from_packument(packument: &serde_json::Value, name: &str) -> Result<String> {
+pub fn latest_version_from_packument(packument: &serde_json::Value, name: &str) -> Result<String> {
   packument
     .get("dist-tags")
     .and_then(|d| d.get("latest"))
