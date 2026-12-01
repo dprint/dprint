@@ -25,7 +25,7 @@ pub async fn upgrade<TEnvironment: Environment>(cmd: &UpgradeSubCommand, environ
     bail!("Cannot upgrade when DPRINT_IGNORE_CERTS is set because what's downloaded could be from anyone. Unset it and try again.");
   }
 
-  let package_name = npm_package_name(env!("TARGET")).with_context(|| format!("dprint is not released for {}.", env!("TARGET")))?;
+  let package_name = npm_package_name(env!("TARGET")).with_context(|| format!("dprint is not released for {}. Please open an issue.", env!("TARGET")))?;
   let age_cutoff = resolve_dependency_age_cutoff(cmd.minimum_dependency_age.as_ref(), None, environment);
   let package = NpmExecutablePackage::resolve_latest(package_name, environment)
     .await
