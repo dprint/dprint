@@ -10,6 +10,7 @@ use url::Url;
 use crate::environment::DownloadOptions;
 use crate::environment::Environment;
 use crate::environment::FilePermissions;
+use crate::environment::HostRestriction;
 use crate::utils::extract_zip;
 use crate::utils::get_running_pids_by_name;
 use crate::utils::kill_process_by_id;
@@ -20,7 +21,9 @@ use crate::utils::latest_cli_version;
 // released one, then run `./target/debug/dprint upgrade --log-level=debug`.
 
 pub async fn upgrade<TEnvironment: Environment>(environment: &TEnvironment) -> Result<()> {
-  let latest_version = latest_cli_version(environment).await.context("Error fetching latest CLI version.")?;
+  let latest_version = latest_cli_version(environment, HostRestriction::Any)
+    .await
+    .context("Error fetching latest CLI version.")?;
   let current_version = environment.cli_version();
   if current_version == latest_version {
     log_stdout_info!(environment, "Already on latest version {}", latest_version);
@@ -56,7 +59,11 @@ pub async fn upgrade<TEnvironment: Environment>(environment: &TEnvironment) -> R
     latest_version, zip_filename
   ))?;
 
-  let (_, zip_file) = environment.download_file_err_404(&zip_url, DownloadOptions::default()).await?;
+  let download_options = DownloadOptions {
+    host_restriction: HostRestriction::Any,
+    ..Default::default()
+  };
+  let (_, zip_file) = environment.download_file_err_404(&zip_url, download_options).await?;
   let old_executable = exe_path.with_extension("old.exe");
 
   if !environment.is_real() {

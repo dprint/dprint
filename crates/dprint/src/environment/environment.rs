@@ -108,6 +108,22 @@ pub struct DownloadOptions<'a> {
   /// there's a fallback (ex. a cached copy) and the user shouldn't wait on a
   /// server that can't be reached.
   pub fail_fast: bool,
+  /// Whether the request is limited to the hosts in `DPRINT_ALLOWED_HOSTS`.
+  pub host_restriction: HostRestriction,
+}
+
+/// Which hosts a request, what it's redirected to, and its proxy may be on.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum HostRestriction {
+  /// Only the ones in `DPRINT_ALLOWED_HOSTS`, when it's set.
+  #[default]
+  AllowedHosts,
+  /// Any host, though still only https when `DPRINT_ALLOWED_HOSTS` is set.
+  ///
+  /// IMPORTANT: Only use this for `dprint upgrade`, which the user explicitly
+  /// runs and has urls that nothing in a project can change. Otherwise, the hosts
+  /// it needs would have to be allowed for everything else (ex. plugins).
+  Any,
 }
 
 /// The validators of a cached response that let a server say it's unchanged.

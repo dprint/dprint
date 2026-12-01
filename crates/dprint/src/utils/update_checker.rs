@@ -1,5 +1,6 @@
 use crate::environment::DownloadOptions;
 use crate::environment::Environment;
+use crate::environment::HostRestriction;
 use anyhow::Result;
 use anyhow::anyhow;
 use serde_json::Value;
@@ -7,7 +8,7 @@ use url::Url;
 
 pub async fn is_out_of_date(environment: &impl Environment) -> Option<String> {
   log_debug!(environment, "Checking if CLI out of date...");
-  match latest_cli_version(environment).await {
+  match latest_cli_version(environment, HostRestriction::AllowedHosts).await {
     Ok(latest_version) => {
       let current_version = environment.cli_version();
       if current_version == latest_version {
@@ -25,9 +26,13 @@ pub async fn is_out_of_date(environment: &impl Environment) -> Option<String> {
   }
 }
 
-pub async fn latest_cli_version(environment: &impl Environment) -> Result<String> {
+pub async fn latest_cli_version(environment: &impl Environment, host_restriction: HostRestriction) -> Result<String> {
+  let options = DownloadOptions {
+    host_restriction,
+    ..Default::default()
+  };
   let (_, file) = environment
-    .download_file_err_404(&Url::parse("https://plugins.dprint.dev/cli.json")?, DownloadOptions::default())
+    .download_file_err_404(&Url::parse("https://plugins.dprint.dev/cli.json")?, options)
     .await?;
   let data: Value = serde_json::from_slice(&file.content)?;
   let obj = data.as_object().ok_or_else(|| anyhow!("Root was not object."))?;
@@ -47,7 +52,7 @@ mod test {
       .add_remote_file("https://plugins.dprint.dev/cli.json", r#"{ "version": "0.1.0" }"#)
       .build();
     environment.clone().run_in_runtime(async move {
-      assert_eq!(latest_cli_version(&environment).await.unwrap(), "0.1.0");
+      assert_eq!(latest_cli_version(&environment, HostRestriction::AllowedHosts).await.unwrap(), "0.1.0");
     });
   }
 
