@@ -3,7 +3,6 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use anyhow::Result;
 use deno_terminal::colors;
 use once_cell::sync::Lazy;
 use thiserror::Error;
@@ -177,15 +176,6 @@ impl From<AppError> for TestAppError {
     Self {
       asserted_exit_code: Default::default(),
       inner,
-    }
-  }
-}
-
-impl From<anyhow::Error> for TestAppError {
-  fn from(inner: anyhow::Error) -> Self {
-    Self {
-      asserted_exit_code: Default::default(),
-      inner: inner.into(),
     }
   }
 }

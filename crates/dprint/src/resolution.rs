@@ -8,8 +8,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use anyhow::Result;
-use anyhow::bail;
 use deno_terminal::colors;
 use dprint_core::async_runtime::FutureExt;
 use dprint_core::async_runtime::LocalBoxFuture;
@@ -34,11 +32,13 @@ use crate::arg_parser::ConfigDiscovery;
 use crate::arg_parser::FilePatternArgs;
 use crate::configuration::ConfigMap;
 use crate::configuration::ConfigMapValue;
+use crate::configuration::GetPluginConfigMapError;
 use crate::configuration::GlobalConfigDiagnostic;
 use crate::configuration::Permissions;
 use crate::configuration::ProcessPluginApproval;
 use crate::configuration::RawPluginConfigOverride;
 use crate::configuration::ResolveConfigError;
+use crate::configuration::ResolveMainConfigPathError;
 use crate::configuration::ResolvedConfig;
 use crate::configuration::ResolvedConfigPathWithText;
 use crate::configuration::get_config_file_found_path;
@@ -54,6 +54,7 @@ use crate::environment::Environment;
 use crate::format::EnsureStableFormat;
 use crate::format::stabilize_format_text;
 use crate::paths::FilesPathsByPlugins;
+use crate::paths::GetFilePathsError;
 use crate::paths::IncludeScope;
 use crate::paths::NoFilesFoundError;
 use crate::paths::get_and_resolve_file_paths;
@@ -75,16 +76,19 @@ use crate::plugins::PluginResolver;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::PluginWrapper;
 use crate::plugins::ReceivedPluginInfo;
+use crate::plugins::ResolvePluginError;
 use crate::plugins::ThreadFormat;
 use crate::plugins::ThreadHostFormat;
 use crate::plugins::ThreadWasmPlugin;
 use crate::plugins::find_npm_plugin_local_path;
 use crate::plugins::output_plugin_config_diagnostics;
 use crate::utils::FastInsecureHasher;
+use crate::utils::GlobMatcherError;
 use crate::utils::GlobOutput;
 use crate::utils::OutsideBasePath;
 use crate::utils::PathSource;
 use crate::utils::PluginKind;
+use crate::utils::UntrustedDownloadError;
 use crate::utils::escape_glob_text_for_cli;
 use crate::utils::get_sha256_checksum;
 use crate::utils::is_negated_glob;
@@ -229,7 +233,7 @@ impl PluginWithConfig {
     self.plugin.info()
   }
 
-  pub async fn initialize(self: &Rc<Self>) -> Result<InitializedPluginWithConfig> {
+  pub async fn initialize(self: &Rc<Self>) -> std::result::Result<InitializedPluginWithConfig, FormatError> {
     let instance = self.plugin.initialize().await?;
     Ok(InitializedPluginWithConfig {
       instance,
@@ -237,7 +241,10 @@ impl PluginWithConfig {
     })
   }
 
-  pub async fn get_or_create_checking_config_diagnostics<TEnvironment: Environment>(self: &Rc<Self>, environment: &TEnvironment) -> Result<GetPluginResult> {
+  pub async fn get_or_create_checking_config_diagnostics<TEnvironment: Environment>(
+    self: &Rc<Self>,
+    environment: &TEnvironment,
+  ) -> std::result::Result<GetPluginResult, FormatError> {
     // only allow one thread to initialize and output the diagnostics (we don't want the messages being spammed)
     let instance = self.initialize().await?;
     let mut config_diagnostics = self.config_diagnostics.lock().await;
@@ -298,29 +305,29 @@ impl InitializedPluginWithConfig {
     self.plugin.info()
   }
 
-  pub async fn resolved_config(&self) -> Result<String> {
+  pub async fn resolved_config(&self) -> std::result::Result<String, FormatError> {
     self.instance.resolved_config(self.plugin.format_config.clone()).await
   }
 
-  pub async fn file_matching_info(&self) -> Result<FileMatchingInfo> {
+  pub async fn file_matching_info(&self) -> std::result::Result<FileMatchingInfo, FormatError> {
     self.instance.file_matching_info(self.plugin.format_config.clone()).await
   }
 
-  pub async fn license_text(&self) -> Result<String> {
+  pub async fn license_text(&self) -> std::result::Result<String, FormatError> {
     self.instance.license_text().await
   }
 
   pub async fn output_config_diagnostics<TEnvironment: Environment>(
     &self,
     environment: &TEnvironment,
-  ) -> Result<Result<(), OutputPluginConfigDiagnosticsError>> {
+  ) -> std::result::Result<std::result::Result<(), OutputPluginConfigDiagnosticsError>, FormatError> {
     output_plugin_config_diagnostics(&self.info().name, &*self.instance, self.plugin.format_config.clone(), environment).await
   }
 
   pub async fn output_override_config_diagnostics<TEnvironment: Environment>(
     &self,
     environment: &TEnvironment,
-  ) -> Result<Result<(), OutputPluginConfigDiagnosticsError>> {
+  ) -> std::result::Result<std::result::Result<(), OutputPluginConfigDiagnosticsError>, FormatError> {
     let mut diagnostics = Vec::new();
     for override_config in self.plugin.overrides.iter() {
       let mut plugin_config = self.plugin.format_config.plugin.clone();
@@ -353,7 +360,7 @@ impl InitializedPluginWithConfig {
     }
   }
 
-  pub async fn check_config_updates(&self, message: CheckConfigUpdatesMessage) -> Result<Vec<ConfigChange>> {
+  pub async fn check_config_updates(&self, message: CheckConfigUpdatesMessage) -> std::result::Result<Vec<ConfigChange>, FormatError> {
     self.instance.check_config_updates(message).await
   }
 
@@ -380,7 +387,7 @@ impl InitializedPluginWithConfig {
 
   /// Runs the job on the thread the plugin formats on (see
   /// `InitializedPlugin::run_on_format_thread`).
-  pub async fn run_on_format_thread(&self, request: InitializedPluginWithConfigFormatThreadRequest) -> Result<()> {
+  pub async fn run_on_format_thread(&self, request: InitializedPluginWithConfigFormatThreadRequest) -> std::result::Result<(), FormatError> {
     self
       .instance
       .run_on_format_thread(FormatThreadRequest {
@@ -442,7 +449,7 @@ impl<TEnvironment: Environment> PluginsScope<TEnvironment> {
     plugins: Vec<Rc<PluginWithConfig>>,
     config: Rc<ResolvedConfig>,
     global_config_diagnostics: Vec<GlobalConfigDiagnostic>,
-  ) -> Result<Self> {
+  ) -> Result<Self, GlobMatcherError> {
     let plugin_name_maps = PluginNameResolutionMaps::from_plugins(plugins.iter().map(|p| p.as_ref()), config.pattern_bases(), config.shebangs.as_ref())?;
 
     Ok(PluginsScope {
@@ -457,7 +464,7 @@ impl<TEnvironment: Environment> PluginsScope<TEnvironment> {
     })
   }
 
-  pub fn ensure_valid_for_cli_args(&self, cli_args: &CliArgs) -> Result<()> {
+  pub fn ensure_valid_for_cli_args(&self, cli_args: &CliArgs) -> Result<(), ValidateScopeError> {
     self.ensure_no_global_config_diagnostics()?;
     self.ensure_plugins_found()?;
     // Skip checking these diagnostics when the user provides
@@ -542,7 +549,7 @@ impl<TEnvironment: Environment> PluginsScope<TEnvironment> {
     if let Some(config) = &self.config {
       output_text.push_str(&format!(" in {}", config.source));
     }
-    Err(ResolveConfigError::Other(anyhow::anyhow!("{}", output_text)))
+    Err(ResolveConfigError::ConfigDiagnostics(output_text))
   }
 
   pub fn process_plugin_count(&self) -> usize {
@@ -750,14 +757,10 @@ impl<TEnvironment: Environment> PluginsScope<TEnvironment> {
         if request.token.is_cancelled() {
           return Ok(text);
         }
-        match scope.format_shared(request).await {
-          Ok(new_text) => Ok(new_text.unwrap_or(text)),
-          Err(err) => Err(anyhow::anyhow!(dprint_core::plugins::error_to_string(&err))),
-        }
+        Ok(scope.format_shared(request).await?.unwrap_or(text))
       }
     })
-    .await
-    .map_err(FormatError::new)?;
+    .await?;
     Ok(Some(Arc::unwrap_or_clone(stable_text)))
   }
 
@@ -895,13 +898,49 @@ struct SharedFormatRequest {
   token: Arc<dyn CancellationToken>,
 }
 
+#[derive(Debug, Error)]
+pub enum ValidateScopeError {
+  #[error(transparent)]
+  ResolveConfig(#[from] ResolveConfigError),
+  #[error(transparent)]
+  NoPluginsFound(#[from] NoPluginsFoundError),
+  #[error(transparent)]
+  NoFilesFound(#[from] NoFilesFoundError),
+}
+
+#[derive(Debug, Error)]
+pub enum ResolveScopeAndPathsError {
+  #[error(transparent)]
+  ResolveConfig(#[from] ResolveConfigError),
+  #[error(transparent)]
+  ResolveMainConfigPath(Box<ResolveMainConfigPathError>),
+  #[error(transparent)]
+  ResolvePlugins(#[from] ResolvePluginsError),
+  #[error(transparent)]
+  GetFilePaths(#[from] GetFilePathsError),
+  #[error(transparent)]
+  Io(#[from] std::io::Error),
+  #[error(
+    "No dprint config file found for '{pattern}'. The path is outside the config file's directory \
+    and no dprint config file was found in the path's ancestor directories. Create one there \
+    or set up a global config file by running `dprint init --global`."
+  )]
+  NoConfigFileForOutsidePath { pattern: String },
+}
+
+impl From<ResolveMainConfigPathError> for ResolveScopeAndPathsError {
+  fn from(err: ResolveMainConfigPathError) -> Self {
+    Self::ResolveMainConfigPath(Box::new(err))
+  }
+}
+
 pub struct PluginsScopeAndPathsCollection<TEnvironment: Environment> {
   environment: TEnvironment,
   inner: Vec<PluginsScopeAndPaths<TEnvironment>>,
 }
 
 impl<TEnvironment: Environment> PluginsScopeAndPathsCollection<TEnvironment> {
-  pub fn ensure_valid_for_cli_args(&self, cli_args: &CliArgs) -> Result<()> {
+  pub fn ensure_valid_for_cli_args(&self, cli_args: &CliArgs) -> Result<(), ValidateScopeError> {
     for scope in &self.inner {
       scope.scope.ensure_valid_for_cli_args(cli_args)?;
     }
@@ -967,7 +1006,7 @@ pub async fn resolve_plugins_scope_and_paths<TEnvironment: Environment>(
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
   options: ResolvePluginsScopeAndPathsOptions,
-) -> Result<PluginsScopeAndPathsCollection<TEnvironment>> {
+) -> Result<PluginsScopeAndPathsCollection<TEnvironment>, ResolveScopeAndPathsError> {
   let resolver = PluginsAndPathsResolver {
     args,
     patterns,
@@ -988,7 +1027,7 @@ struct PluginsAndPathsResolver<'a, TEnvironment: Environment> {
 }
 
 impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
-  pub async fn resolve_for_config(&'a self) -> Result<PluginsScopeAndPathsCollection<TEnvironment>> {
+  pub async fn resolve_for_config(&'a self) -> Result<PluginsScopeAndPathsCollection<TEnvironment>, ResolveScopeAndPathsError> {
     let config = Rc::new(resolve_config_from_args(self.args, self.plugin_resolver.downloader()).await?);
     let scope = resolve_plugins_scope(config.clone(), self.environment, self.plugin_resolver).await?;
     let config_discovery = self.args.config_discovery(self.environment);
@@ -1014,7 +1053,7 @@ impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
       .resolve_outside_base_paths(&mut glob_output, &config, config_discovery, root_config_path.clone())
       .await?;
 
-    let file_paths_by_plugins = get_file_paths_by_plugins(&scope.plugin_name_maps, glob_output.file_paths, glob_output.shebang_lines, self.environment)?;
+    let file_paths_by_plugins = get_file_paths_by_plugins(&scope.plugin_name_maps, glob_output.file_paths, glob_output.shebang_lines, self.environment);
 
     let mut result = vec![PluginsScopeAndPaths { scope, file_paths_by_plugins }];
     // todo: parallelize?
@@ -1044,7 +1083,7 @@ impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
     config: &Rc<ResolvedConfig>,
     config_discovery: ConfigDiscovery,
     root_config_path: Option<CanonicalizedPathBuf>,
-  ) -> Result<Vec<PluginsScopeAndPaths<TEnvironment>>> {
+  ) -> Result<Vec<PluginsScopeAndPaths<TEnvironment>>, ResolveScopeAndPathsError> {
     let outside_base_paths = std::mem::take(&mut glob_output.outside_base_paths);
     if outside_base_paths.is_empty() {
       return Ok(Vec::new());
@@ -1081,7 +1120,7 @@ impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
     outside_path: &OutsideBasePath,
     config: &ResolvedConfig,
     config_discovery: ConfigDiscovery,
-  ) -> Result<Option<OutsideScopeConfig>> {
+  ) -> Result<Option<OutsideScopeConfig>, ResolveScopeAndPathsError> {
     let discover_tree_configs = self.args.config.is_none() && config_discovery.traverse_ancestors();
     if discover_tree_configs && let Some(config_path) = get_default_config_file_in_ancestor_directories(self.environment, &outside_path.config_search_dir)? {
       return Ok(Some(OutsideScopeConfig::ConfigFile(config_path)));
@@ -1110,14 +1149,9 @@ impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
       );
       Ok(None)
     } else {
-      bail!(
-        concat!(
-          "No dprint config file found for '{}'. The path is outside the config file's directory ",
-          "and no dprint config file was found in the path's ancestor directories. Create one there ",
-          "or set up a global config file by running `dprint init --global`."
-        ),
-        outside_path.include_pattern,
-      );
+      Err(ResolveScopeAndPathsError::NoConfigFileForOutsidePath {
+        pattern: outside_path.include_pattern.clone(),
+      })
     }
   }
 
@@ -1130,7 +1164,7 @@ impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
     config: &Rc<ResolvedConfig>,
     config_discovery: ConfigDiscovery,
     root_config_path: Option<CanonicalizedPathBuf>,
-  ) -> Result<Vec<PluginsScopeAndPaths<TEnvironment>>> {
+  ) -> Result<Vec<PluginsScopeAndPaths<TEnvironment>>, ResolveScopeAndPathsError> {
     // carry the negated patterns along so exclusions specified on the
     // command line keep applying in the new scope, but only resolve the
     // grouped paths so files matched by the other args don't get formatted
@@ -1177,7 +1211,7 @@ impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
     config_discovery: ConfigDiscovery,
     root_config_path: Option<CanonicalizedPathBuf>,
     patterns: Rc<FilePatternArgs>,
-  ) -> Result<Vec<PluginsScopeAndPaths<TEnvironment>>> {
+  ) -> Result<Vec<PluginsScopeAndPaths<TEnvironment>>, ResolveScopeAndPathsError> {
     let mut rebased_config = (**config).clone();
     rebased_config.rebase_for_outside_paths(base_path, self.args.config.is_some());
     self
@@ -1187,15 +1221,15 @@ impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
 
   /// Gets the global config file based at the root directory of the provided
   /// path so the path is within the resulting config's directory.
-  fn global_config_path_based_at_path_root(&self, path: &Path) -> Result<Option<ResolvedConfigPathWithText>> {
-    Ok(resolve_global_config_path_and_text_at_path_root(self.environment, path)?)
+  fn global_config_path_based_at_path_root(&self, path: &Path) -> std::io::Result<Option<ResolvedConfigPathWithText>> {
+    resolve_global_config_path_and_text_at_path_root(self.environment, path)
   }
 
   /// Gets the canonicalized root directory of the provided path (ex. the
   /// drive root on Windows).
-  fn canonical_path_root_dir(&self, path: &Path) -> Result<CanonicalizedPathBuf> {
+  fn canonical_path_root_dir(&self, path: &Path) -> std::io::Result<CanonicalizedPathBuf> {
     let root_dir = path.ancestors().last().unwrap();
-    Ok(self.environment.canonicalize(root_dir)?)
+    self.environment.canonicalize(root_dir)
   }
 
   async fn resolve_for_sub_config(
@@ -1205,7 +1239,7 @@ impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
     config_discovery: ConfigDiscovery,
     root_config_path: Option<CanonicalizedPathBuf>,
     patterns: Rc<FilePatternArgs>,
-  ) -> Result<Vec<PluginsScopeAndPaths<TEnvironment>>> {
+  ) -> Result<Vec<PluginsScopeAndPaths<TEnvironment>>, ResolveScopeAndPathsError> {
     log_debug!(self.environment, "Analyzing config file {}", config_file_path.display());
     // one that's a symlink (ex. found for a path that was given) is used for the directory it was found in and
     // known by its path there, like in the editors (see `get_config_file_found_path`)
@@ -1239,7 +1273,7 @@ impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
     config_discovery: ConfigDiscovery,
     root_config_path: Option<CanonicalizedPathBuf>,
     patterns: Rc<FilePatternArgs>,
-  ) -> LocalBoxFuture<'a, Result<Vec<PluginsScopeAndPaths<TEnvironment>>>> {
+  ) -> LocalBoxFuture<'a, Result<Vec<PluginsScopeAndPaths<TEnvironment>>, ResolveScopeAndPathsError>> {
     async move {
       // a config file that opts into inheriting does so from the config
       // files in its own ancestor directories
@@ -1263,7 +1297,7 @@ impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
     config_discovery: ConfigDiscovery,
     root_config_path: Option<CanonicalizedPathBuf>,
     patterns: Rc<FilePatternArgs>,
-  ) -> Result<Vec<PluginsScopeAndPaths<TEnvironment>>> {
+  ) -> Result<Vec<PluginsScopeAndPaths<TEnvironment>>, ResolveScopeAndPathsError> {
     let scope = resolve_plugins_scope(config.clone(), self.environment, self.plugin_resolver).await?;
     let mut glob_output = get_and_resolve_file_paths(
       &config,
@@ -1277,7 +1311,7 @@ impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
     // paths outside this config's directory were already handled when
     // resolving the root scope
     glob_output.outside_base_paths.clear();
-    let file_paths_by_plugins = get_file_paths_by_plugins(&scope.plugin_name_maps, glob_output.file_paths, glob_output.shebang_lines, self.environment)?;
+    let file_paths_by_plugins = get_file_paths_by_plugins(&scope.plugin_name_maps, glob_output.file_paths, glob_output.shebang_lines, self.environment);
 
     let mut result = vec![PluginsScopeAndPaths { scope, file_paths_by_plugins }];
     // todo: parallelize?
@@ -1339,7 +1373,7 @@ pub async fn get_plugins_scope_from_args<TEnvironment: Environment>(
       match err {
         // these commands don't need one
         ResolveConfigError::NotFound { .. } | ResolveConfigError::ConfigDiscoveryDisabled => {}
-        ResolveConfigError::Other(err) => log_warn!(environment, "Failed resolving the configuration. {:#}", err),
+        err => log_warn!(environment, "Failed resolving the configuration. {:#}", err),
       }
       Ok(PluginsScope {
         environment: environment.clone(),
@@ -1360,8 +1394,25 @@ pub async fn get_plugins_scope_from_args<TEnvironment: Environment>(
 pub struct NoPluginsFoundError;
 
 #[derive(Debug, Error)]
-#[error(transparent)]
-pub struct ResolvePluginsError(#[from] pub anyhow::Error);
+pub enum ResolvePluginsError {
+  #[error(transparent)]
+  ResolvePlugin(#[from] ResolvePluginError),
+  #[error(transparent)]
+  GetPluginConfigMap(#[from] GetPluginConfigMapError),
+  #[error(transparent)]
+  GlobMatcher(#[from] GlobMatcherError),
+  #[error(transparent)]
+  Format(#[from] FormatError),
+}
+
+impl ResolvePluginsError {
+  pub fn as_untrusted_download(&self) -> Option<&UntrustedDownloadError> {
+    match self {
+      Self::ResolvePlugin(err) => err.as_untrusted_download(),
+      Self::GetPluginConfigMap(_) | Self::GlobMatcher(_) | Self::Format(_) => None,
+    }
+  }
+}
 
 pub async fn resolve_plugins_scope<TEnvironment: Environment>(
   config: Rc<ResolvedConfig>,
@@ -1582,7 +1633,7 @@ pub async fn resolve_plugins_scope_with_approval<TEnvironment: Environment>(
           });
           let file_matching = instance.file_matching_info(format_config.clone()).await?;
           let serialized_resolved_config = instance.resolved_config(format_config.clone()).await?;
-          Ok::<_, anyhow::Error>(Rc::new(PluginWithConfig::new(
+          Ok::<_, FormatError>(Rc::new(PluginWithConfig::new(
             plugin,
             PluginWithConfigOptions {
               associations: plugin_config.associations,
@@ -1596,7 +1647,7 @@ pub async fn resolve_plugins_scope_with_approval<TEnvironment: Environment>(
         .boxed_local(),
       )
     })
-    .collect::<Result<Vec<_>>>()?;
+    .collect::<Result<Vec<_>, GlobMatcherError>>()?;
   let plugin_results = dprint_core::async_runtime::future::join_all(plugins).await;
   let mut plugins = Vec::with_capacity(plugin_results.len());
   for result in plugin_results {
@@ -1865,7 +1916,7 @@ fn resolve_plugin_config_overrides<TEnvironment: Environment>(
   overrides: Vec<RawPluginConfigOverride>,
   config_bases: ConfigPatternBases,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> Result<Vec<PluginConfigOverride>> {
+) -> Result<Vec<PluginConfigOverride>, GlobMatcherError> {
   overrides
     .into_iter()
     .map(|override_config| {
@@ -2114,8 +2165,7 @@ mod test {
       }
       StableFormatKind::Fmt => {
         environment.write_file(&file_path, file_text).unwrap();
-        let file_paths_by_plugins =
-          crate::paths::get_file_paths_by_plugins(&scope.plugin_name_maps, vec![file_path.clone()], Default::default(), &environment).unwrap();
+        let file_paths_by_plugins = crate::paths::get_file_paths_by_plugins(&scope.plugin_name_maps, vec![file_path.clone()], Default::default(), &environment);
         let result = crate::format::run_parallelized(
           PluginsScopeAndPaths { scope, file_paths_by_plugins },
           &environment,

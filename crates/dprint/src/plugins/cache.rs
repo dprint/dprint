@@ -1,6 +1,3 @@
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::bail;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -19,6 +16,7 @@ use super::cache_fs_locks::CacheFsLockPool;
 use super::cache_meta::ConfigFileMatching;
 use super::cache_meta::LocalStamp;
 use super::cache_meta::PluginCacheMeta;
+use super::cache_meta::WritePluginCacheMetaError;
 use super::cache_meta::current_signature;
 use super::cache_meta::entry_hash;
 use super::cache_meta::npm_cache_dir;
@@ -30,21 +28,25 @@ use super::cache_meta::to_unix_millis;
 use super::cache_meta::wasm_artifact_path;
 use super::cache_meta::write_meta;
 use super::implementations::SetupPluginDest;
+use super::implementations::SetupPluginError;
 use super::implementations::SetupPluginOptions;
 use super::implementations::get_process_plugin_os_path;
 use super::implementations::parse_process_plugin_file;
 use super::implementations::setup_plugin;
 use super::npm_resolution;
 use super::npm_resolution::NpmExecutableLocation;
+use super::npm_resolution::NpmResolutionError;
 use url::Url;
 
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::DownloadOptions;
 use crate::environment::Environment;
+use crate::plugins::AutoInstallError;
 use crate::plugins::AutoInstallPlugins;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::ReceivedPluginInfo;
 use crate::plugins::not_installed_error;
+use crate::utils::DownloadError;
 use crate::utils::Downloader;
 use crate::utils::FileDownloader;
 use crate::utils::NpmSpecifier;
@@ -52,9 +54,88 @@ use crate::utils::NpmrcProxy;
 use crate::utils::PathSource;
 use crate::utils::PluginKind;
 use crate::utils::UntrustedDownloadError;
+use crate::utils::VerifyChecksumError;
 use crate::utils::get_sha256_checksum;
 use crate::utils::resolve_url_or_file_path_to_path_source;
 use crate::utils::verify_sha256_checksum;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PluginCacheError {
+  #[error(transparent)]
+  UntrustedDownload(#[from] UntrustedDownloadError),
+  #[error(transparent)]
+  AutoInstall(#[from] AutoInstallError),
+  #[error(transparent)]
+  Download(Box<DownloadError>),
+  #[error(transparent)]
+  NpmResolution(Box<NpmResolutionError>),
+  #[error(transparent)]
+  SetupPlugin(Box<SetupPluginError>),
+  #[error(transparent)]
+  WriteMeta(#[from] WritePluginCacheMetaError),
+  #[error(transparent)]
+  Io(#[from] std::io::Error),
+  #[error("Resolving {specifier}: {err}")]
+  Resolving { specifier: String, err: Box<NpmResolutionError> },
+  #[error("Setting up {display}: {err}")]
+  SettingUp { display: String, err: Box<PluginCacheError> },
+  #[error("Internal error: resolve_npm_for_add requires a versioned specifier")]
+  AddRequiresVersionedSpecifier,
+  #[error("Internal error: registry resolve did not compute a checksum")]
+  AddMissingChecksum,
+  #[error("Internal error: resolve_remote_for_add requires a remote source")]
+  AddRequiresRemoteSource,
+  #[error("Could not determine plugin kind for {display}")]
+  UnknownPluginKind { display: String },
+  #[error("Expected local path for npm node_modules plugin")]
+  ExpectedLocalPathForNodeModules,
+  #[error("npm plugins should be resolved before reaching get_plugin")]
+  UnexpectedNpmPlugin,
+  #[error("Invalid checksum specified in configuration file. Check the plugin's release notes for what the expected checksum is.\n\n{0}")]
+  InvalidChecksum(VerifyChecksumError),
+  #[error(
+    "The plugin must have a checksum specified for security reasons \
+    since it is not a Wasm plugin. Check the plugin's release notes for what \
+    the checksum is or if you trust the source, you may specify: {display}@{actual}"
+  )]
+  MissingChecksum { display: String, actual: String },
+  #[error("Internal error: expected the process plugin's executable to be in the npm cache: {0}")]
+  ExecutableOutsideNpmCache(std::path::StripPrefixError),
+  #[error("Internal error: cache key requested for unversioned npm specifier {specifier} — this should have been mapped to a local path.")]
+  UnversionedNpmCacheKey { specifier: String },
+}
+
+impl From<DownloadError> for PluginCacheError {
+  fn from(err: DownloadError) -> Self {
+    Self::Download(Box::new(err))
+  }
+}
+
+impl From<NpmResolutionError> for PluginCacheError {
+  fn from(err: NpmResolutionError) -> Self {
+    Self::NpmResolution(Box::new(err))
+  }
+}
+
+impl From<SetupPluginError> for PluginCacheError {
+  fn from(err: SetupPluginError) -> Self {
+    Self::SetupPlugin(Box::new(err))
+  }
+}
+
+impl PluginCacheError {
+  pub fn as_untrusted_download(&self) -> Option<&UntrustedDownloadError> {
+    match self {
+      Self::UntrustedDownload(err) => Some(err),
+      Self::Download(err) => err.as_untrusted_download(),
+      Self::NpmResolution(err) => err.as_untrusted_download(),
+      Self::SetupPlugin(err) => err.as_untrusted_download(),
+      Self::Resolving { err, .. } => err.as_untrusted_download(),
+      Self::SettingUp { err, .. } => err.as_untrusted_download(),
+      _ => None,
+    }
+  }
+}
 
 pub struct PluginCacheItem {
   pub file_path: PathBuf,
@@ -159,7 +240,7 @@ where
     self.auto_install.allows(source_reference)
   }
 
-  pub async fn forget_and_recreate(&self, source_reference: &PluginSourceReference) -> Result<PluginCacheItem> {
+  pub async fn forget_and_recreate(&self, source_reference: &PluginSourceReference) -> Result<PluginCacheItem, PluginCacheError> {
     // lock on the same key the inner forget+resolve will use so this whole
     // forget-then-recreate sequence appears atomic to other processes. For
     // unversioned npm that's the resolved node_modules path (see
@@ -172,7 +253,7 @@ where
     self.get_plugin_cache_item(source_reference).await
   }
 
-  pub async fn forget(&self, source_reference: &PluginSourceReference) -> Result<()> {
+  pub async fn forget(&self, source_reference: &PluginSourceReference) -> Result<(), PluginCacheError> {
     // Unversioned npm specifiers cache under their resolved local node_modules
     // path, not under the npm path. Translate so we target the same key the
     // resolve flow stored under. If the package is no longer in node_modules we
@@ -188,7 +269,7 @@ where
     let cache_key = match self.compute_cache_key(&cache_source) {
       // the registry isn't known until an `.npmrc` file may be read, so there's
       // no entry it could be found by
-      Err(err) if UntrustedDownloadError::find(&err).is_some() => return Ok(()),
+      Err(err) if err.as_untrusted_download().is_some() => return Ok(()),
       result => result?,
     };
     let hash = entry_hash(&cache_key, &self.environment);
@@ -298,7 +379,12 @@ where
 
   /// Remembers the files the plugin matched when an editor resolved the config
   /// file with it (see `get_last_file_matching_info`).
-  pub async fn store_file_matching_info(&self, source_reference: &PluginSourceReference, config: &str, file_matching: &FileMatchingInfo) -> Result<()> {
+  pub async fn store_file_matching_info(
+    &self,
+    source_reference: &PluginSourceReference,
+    config: &str,
+    file_matching: &FileMatchingInfo,
+  ) -> Result<(), PluginCacheError> {
     let Some(path_source) = self.cache_source_for_forget(&source_reference.path_source) else {
       return Ok(());
     };
@@ -330,7 +416,7 @@ where
       },
     );
     entries.truncate(MAX_FILE_MATCHING_CONFIG_FILES);
-    write_meta(&hash, &meta, &self.environment)
+    Ok(write_meta(&hash, &meta, &self.environment)?)
   }
 
   /// Gets the npm registry the plugin is downloaded from when it's an npm
@@ -376,7 +462,7 @@ where
     registry.npmrc_proxy_for(&url, self.downloader.allowed_hosts()).cloned()
   }
 
-  pub async fn get_plugin_cache_item(&self, source_reference: &PluginSourceReference) -> Result<PluginCacheItem> {
+  pub async fn get_plugin_cache_item(&self, source_reference: &PluginSourceReference) -> Result<PluginCacheItem, PluginCacheError> {
     match &source_reference.path_source {
       PathSource::Remote(_) | PathSource::Local(_) => self.get_plugin(source_reference).await,
       PathSource::Npm(npm_source) => {
@@ -390,7 +476,10 @@ where
           let config_dir = base_dir.unwrap_or(fallback_dir.as_ref());
           let resolved = npm_resolution::resolve_npm_from_node_modules(&npm_source.specifier, config_dir, self.auto_install, &self.downloader)
             .await
-            .with_context(|| format!("Resolving {}", npm_source.specifier.display()))?;
+            .map_err(|err| PluginCacheError::Resolving {
+              specifier: npm_source.specifier.display(),
+              err: Box::new(err),
+            })?;
           let local_ref = PluginSourceReference {
             path_source: resolved.local_path,
             checksum: None,
@@ -398,13 +487,20 @@ where
           self
             .get_local_plugin(&local_ref, resolved.pre_resolved_executable)
             .await
-            .with_context(|| format!("Setting up {}", npm_source.specifier.display()))
+            .map_err(|err| PluginCacheError::SettingUp {
+              display: npm_source.specifier.display(),
+              err: Box::new(err),
+            })
         }
       }
     }
   }
 
-  async fn get_npm_registry_plugin(&self, source_reference: &PluginSourceReference, npm_source: &crate::utils::NpmPathSource) -> Result<PluginCacheItem> {
+  async fn get_npm_registry_plugin(
+    &self,
+    source_reference: &PluginSourceReference,
+    npm_source: &crate::utils::NpmPathSource,
+  ) -> Result<PluginCacheItem, PluginCacheError> {
     let (cache_key, hash, _setup_guard) = match self.lookup_or_lock(&source_reference.path_source).await? {
       CacheLookup::Hit(item) => return Ok(item),
       CacheLookup::Miss { cache_key, hash, guard } => (cache_key, hash, guard),
@@ -442,7 +538,10 @@ where
         local_stamps: None,
       })
       .await
-      .with_context(|| format!("Setting up {}", specifier.display()))
+      .map_err(|err| PluginCacheError::SettingUp {
+        display: specifier.display(),
+        err: Box::new(err),
+      })
   }
 
   /// Sets up a versioned npm plugin for `dprint add`: resolves the plugin file
@@ -455,11 +554,8 @@ where
     specifier: &NpmSpecifier,
     path_was_explicit: bool,
     base_dir: Option<&CanonicalizedPathBuf>,
-  ) -> Result<NpmAddResolution> {
-    let version = specifier
-      .version
-      .as_deref()
-      .ok_or_else(|| anyhow::anyhow!("Internal error: resolve_npm_for_add requires a versioned specifier"))?;
+  ) -> Result<NpmAddResolution, PluginCacheError> {
+    let version = specifier.version.as_deref().ok_or(PluginCacheError::AddRequiresVersionedSpecifier)?;
     let base_dir_ref = base_dir.map(|d| d.as_ref());
 
     // fast path: a prior add/format cached this version's tarball checksum, so
@@ -495,10 +591,7 @@ where
       &self.downloader,
     )
     .await?;
-    let checksum = resolved
-      .tarball_checksum
-      .clone()
-      .ok_or_else(|| anyhow::anyhow!("Internal error: registry resolve did not compute a checksum"))?;
+    let checksum = resolved.tarball_checksum.clone().ok_or(PluginCacheError::AddMissingChecksum)?;
 
     // warm the compiled cache under the resolved path's key so the first
     // `dprint fmt` is a hit (the key ignores the checksum, so writing it to
@@ -521,7 +614,10 @@ where
           local_stamps: None,
         })
         .await
-        .with_context(|| format!("Setting up {}", specifier.display()))?;
+        .map_err(|err| PluginCacheError::SettingUp {
+          display: specifier.display(),
+          err: Box::new(err),
+        })?;
     }
 
     Ok(NpmAddResolution {
@@ -534,14 +630,14 @@ where
   /// Downloads a remote plugin for `dprint add`, computes its checksum, and
   /// warms the plugin cache so the first `dprint fmt` is a hit. Returns the
   /// checksum for the caller to write into config.
-  pub async fn resolve_remote_for_add(&self, source_reference: &PluginSourceReference) -> Result<String> {
+  pub async fn resolve_remote_for_add(&self, source_reference: &PluginSourceReference) -> Result<String, PluginCacheError> {
     let remote = match &source_reference.path_source {
       PathSource::Remote(remote) => remote,
-      _ => bail!("Internal error: resolve_remote_for_add requires a remote source"),
+      _ => return Err(PluginCacheError::AddRequiresRemoteSource),
     };
-    let plugin_kind = source_reference
-      .plugin_kind()
-      .ok_or_else(|| anyhow::anyhow!("Could not determine plugin kind for {}", source_reference.display()))?;
+    let plugin_kind = source_reference.plugin_kind().ok_or_else(|| PluginCacheError::UnknownPluginKind {
+      display: source_reference.display(),
+    })?;
     let (resolved_url, file) = self.downloader.download_file_err_404(&remote.url, DownloadOptions::default()).await?;
     let file_bytes = file.content;
     let checksum = get_sha256_checksum(&file_bytes);
@@ -559,7 +655,10 @@ where
           local_stamps: None,
         })
         .await
-        .with_context(|| format!("Setting up {}", source_reference.display()))?;
+        .map_err(|err| PluginCacheError::SettingUp {
+          display: source_reference.display(),
+          err: Box::new(err),
+        })?;
     }
 
     Ok(checksum)
@@ -570,11 +669,11 @@ where
     &self,
     source_reference: &PluginSourceReference,
     pre_resolved_executable: Option<npm_resolution::PreResolvedProcessPluginExecutable>,
-  ) -> Result<PluginCacheItem> {
+  ) -> Result<PluginCacheItem, PluginCacheError> {
     let local_path = source_reference
       .path_source
       .maybe_local_path()
-      .ok_or_else(|| anyhow::anyhow!("Expected local path for npm node_modules plugin"))?
+      .ok_or(PluginCacheError::ExpectedLocalPathForNodeModules)?
       .clone();
 
     let executable_path = pre_resolved_executable.as_ref().map(|executable| executable.executable_path.as_path());
@@ -587,9 +686,9 @@ where
     // caught next run (the stored stamp predates the bytes we compile).
     let primary_stamp = self.stamp_for(&local_path);
     let file_bytes = self.environment.read_file_bytes(&local_path)?;
-    let plugin_kind = source_reference
-      .plugin_kind()
-      .ok_or_else(|| anyhow::anyhow!("Could not determine plugin kind for {}", source_reference.display()))?;
+    let plugin_kind = source_reference.plugin_kind().ok_or_else(|| PluginCacheError::UnknownPluginKind {
+      display: source_reference.display(),
+    })?;
 
     // for a process plugin, `build_local_stamps` also stamps its per-platform
     // executable (or the archive it's in), so that a change to it (ex. the
@@ -614,7 +713,7 @@ where
       .await
   }
 
-  async fn get_plugin(&self, source_reference: &PluginSourceReference) -> Result<PluginCacheItem> {
+  async fn get_plugin(&self, source_reference: &PluginSourceReference) -> Result<PluginCacheItem, PluginCacheError> {
     let (cache_key, hash, _setup_guard) = match self.lookup_or_lock(&source_reference.path_source).await? {
       CacheLookup::Hit(item) => return Ok(item),
       CacheLookup::Miss { cache_key, hash, guard } => (cache_key, hash, guard),
@@ -637,7 +736,7 @@ where
         let bytes = self.environment.read_file_bytes(&local.path)?;
         (bytes, source_reference.path_source.clone())
       }
-      PathSource::Npm(_) => bail!("npm plugins should be resolved before reaching get_plugin"),
+      PathSource::Npm(_) => return Err(PluginCacheError::UnexpectedNpmPlugin),
     };
 
     self
@@ -652,7 +751,7 @@ where
       .await
   }
 
-  fn ensure_can_set_up(&self, source_reference: &PluginSourceReference) -> Result<()> {
+  fn ensure_can_set_up(&self, source_reference: &PluginSourceReference) -> Result<(), AutoInstallError> {
     if self.can_set_up(source_reference) {
       Ok(())
     } else {
@@ -662,7 +761,7 @@ where
 
   /// Shared tail of plugin setup once the file bytes are in hand: verifies the
   /// checksum, computes local stamps, and stores the cached entry.
-  async fn verify_and_store_plugin(&self, options: VerifyAndStoreOptions<'_>) -> Result<PluginCacheItem> {
+  async fn verify_and_store_plugin(&self, options: VerifyAndStoreOptions<'_>) -> Result<PluginCacheItem, PluginCacheError> {
     let VerifyAndStoreOptions {
       source_reference,
       cache_key,
@@ -671,28 +770,20 @@ where
       resolved_source,
       primary_stamp,
     } = options;
-    let plugin_kind = source_reference
-      .plugin_kind()
-      .ok_or_else(|| anyhow::anyhow!("Could not determine plugin kind for {}", source_reference.display()))?;
+    let plugin_kind = source_reference.plugin_kind().ok_or_else(|| PluginCacheError::UnknownPluginKind {
+      display: source_reference.display(),
+    })?;
 
     // check checksum only if provided (not required for Wasm plugins)
     if let Some(checksum) = &source_reference.checksum {
       if let Err(err) = verify_sha256_checksum(&file_bytes, checksum) {
-        bail!(
-          "Invalid checksum specified in configuration file. Check the plugin's release notes for what the expected checksum is.\n\n{:#}",
-          err
-        );
+        return Err(PluginCacheError::InvalidChecksum(err));
       }
     } else if plugin_kind != PluginKind::Wasm {
-      bail!(
-        concat!(
-          "The plugin must have a checksum specified for security reasons ",
-          "since it is not a Wasm plugin. Check the plugin's release notes for what ",
-          "the checksum is or if you trust the source, you may specify: {}@{}"
-        ),
-        source_reference.path_source.display(),
-        get_sha256_checksum(&file_bytes),
-      );
+      return Err(PluginCacheError::MissingChecksum {
+        display: source_reference.path_source.display(),
+        actual: get_sha256_checksum(&file_bytes),
+      });
     }
 
     // a local source never redirects, so resolved_source == the stamped source;
@@ -720,14 +811,18 @@ where
   /// lock and probes again (the standard double-checked pattern). Centralizes
   /// the invariant that the lock key matches the key the entry is stored under.
   /// On `Miss` the returned guard must be held for the duration of the setup.
-  async fn lookup_or_lock(&self, source: &PathSource) -> Result<CacheLookup<TEnvironment>> {
+  async fn lookup_or_lock(&self, source: &PathSource) -> Result<CacheLookup<TEnvironment>, PluginCacheError> {
     self.lookup_or_lock_with_executable(source, None).await
   }
 
   /// Like `lookup_or_lock`, but with the executable that a process plugin in
   /// node_modules resolves to there, which is a miss when the entry was set up
   /// with another one.
-  async fn lookup_or_lock_with_executable(&self, source: &PathSource, node_modules_executable: Option<&Path>) -> Result<CacheLookup<TEnvironment>> {
+  async fn lookup_or_lock_with_executable(
+    &self,
+    source: &PathSource,
+    node_modules_executable: Option<&Path>,
+  ) -> Result<CacheLookup<TEnvironment>, PluginCacheError> {
     let cache_key = self.compute_cache_key(source)?;
     let hash = entry_hash(&cache_key, &self.environment);
     if let Some(item) = self.cached_item(source, &hash, &cache_key, node_modules_executable) {
@@ -744,7 +839,7 @@ where
   /// Sets up a freshly resolved plugin into the flat cache layout, writes its
   /// sidecar, and returns the cache item. Overwrites any existing entry for the
   /// same hash (e.g. a changed local file), so no explicit forget is needed.
-  async fn setup_and_store(&self, options: SetupAndStoreOptions<'_>) -> Result<PluginCacheItem> {
+  async fn setup_and_store(&self, options: SetupAndStoreOptions<'_>) -> Result<PluginCacheItem, PluginCacheError> {
     let SetupAndStoreOptions {
       hash,
       cache_key,
@@ -764,7 +859,7 @@ where
           let sub_path = executable
             .executable_path
             .strip_prefix(npm_cache_dir(&self.environment))
-            .context("Internal error: expected the process plugin's executable to be in the npm cache")?;
+            .map_err(PluginCacheError::ExecutableOutsideNpmCache)?;
           npm_executable_sub_path = Some(sub_path.to_string_lossy().into_owned());
           npm_executable_checksum = Some(tarball_checksum.clone());
         }
@@ -1009,7 +1104,7 @@ where
   /// (e.g. a remote url and an npm specifier) is cached twice, by design — the
   /// flat layout trades a little duplicate disk for not needing to know a
   /// plugin's name@version before setting it up.
-  fn compute_cache_key(&self, path_source: &PathSource) -> Result<String> {
+  fn compute_cache_key(&self, path_source: &PathSource) -> Result<String, PluginCacheError> {
     Ok(match path_source {
       PathSource::Remote(remote_source) => format!("remote:{}", remote_source.url.as_str()),
       PathSource::Local(local_source) => {
@@ -1024,10 +1119,9 @@ where
         // single package can ship plugin.wasm and plugin.json) so distinct
         // specifiers don't share an entry.
         let Some(version) = npm_source.specifier.version.as_deref() else {
-          bail!(
-            "Internal error: cache key requested for unversioned npm specifier {} — this should have been mapped to a local path.",
-            npm_source.specifier.display(),
-          );
+          return Err(PluginCacheError::UnversionedNpmCacheKey {
+            specifier: npm_source.specifier.display(),
+          });
         };
         let start_dir = npm_source.base_dir.as_ref().map(|d| d.as_ref());
         let registry = self.resolve_registry_url(&npm_source.specifier.name, start_dir)?;
@@ -1062,9 +1156,10 @@ mod test {
   use crate::test_helpers::WASM_PLUGIN_0_1_0_BYTES;
   use crate::test_helpers::WASM_PLUGIN_BYTES;
   use crate::utils::NpmSpecifier;
-  use anyhow::Result;
   use pretty_assertions::assert_eq;
   use std::path::PathBuf;
+
+  type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
   #[test]
   fn should_not_look_up_a_stamped_archive_on_another_machine_in_the_editors() {

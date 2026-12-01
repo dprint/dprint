@@ -1,13 +1,14 @@
-use anyhow::Result;
-use anyhow::anyhow;
 use std::path::PathBuf;
 
+use super::WasmError;
 use super::WasmModuleCreator;
 use super::process;
 use super::wasm;
 use crate::environment::Environment;
+use crate::plugins::AutoInstallError;
 use crate::plugins::Plugin;
 use crate::plugins::PluginCache;
+use crate::plugins::PluginCacheError;
 use crate::plugins::PluginCacheItem;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::ReceivedPluginInfo;
@@ -15,6 +16,53 @@ use crate::plugins::unusable_plugin_error;
 use crate::utils::Downloader;
 use crate::utils::PathSource;
 use crate::utils::PluginKind;
+use crate::utils::UntrustedDownloadError;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SetupPluginError {
+  #[error(transparent)]
+  Wasm(#[from] wasm::SetupWasmPluginError),
+  #[error(transparent)]
+  Process(#[from] process::SetupProcessPluginError),
+}
+
+impl SetupPluginError {
+  pub fn as_untrusted_download(&self) -> Option<&UntrustedDownloadError> {
+    match self {
+      Self::Wasm(_) => None,
+      Self::Process(err) => err.as_untrusted_download(),
+    }
+  }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CreateWasmPluginError {
+  #[error(transparent)]
+  Io(#[from] std::io::Error),
+  #[error(transparent)]
+  Wasm(#[from] WasmError),
+  #[error(transparent)]
+  Join(#[from] tokio::task::JoinError),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CreatePluginError {
+  #[error(transparent)]
+  Cache(#[from] PluginCacheError),
+  #[error(transparent)]
+  CreateWasm(#[from] CreateWasmPluginError),
+  #[error(transparent)]
+  AutoInstall(#[from] AutoInstallError),
+}
+
+impl CreatePluginError {
+  pub fn as_untrusted_download(&self) -> Option<&UntrustedDownloadError> {
+    match self {
+      Self::Cache(err) => err.as_untrusted_download(),
+      Self::CreateWasm(_) | Self::AutoInstall(_) => None,
+    }
+  }
+}
 
 pub struct SetupPluginResult {
   pub file_path: PathBuf,
@@ -47,7 +95,10 @@ pub struct SetupPluginOptions<'a> {
   pub dest: &'a SetupPluginDest,
 }
 
-pub async fn setup_plugin<TEnvironment: Environment>(options: SetupPluginOptions<'_>, downloader: &Downloader<TEnvironment>) -> Result<SetupPluginResult> {
+pub async fn setup_plugin<TEnvironment: Environment>(
+  options: SetupPluginOptions<'_>,
+  downloader: &Downloader<TEnvironment>,
+) -> Result<SetupPluginResult, SetupPluginError> {
   let environment = downloader.environment();
   let SetupPluginOptions {
     resolved_source,
@@ -57,8 +108,8 @@ pub async fn setup_plugin<TEnvironment: Environment>(options: SetupPluginOptions
     dest,
   } = options;
   match plugin_kind {
-    PluginKind::Wasm => wasm::setup_wasm_plugin(resolved_source, file_bytes, &dest.wasm_file_path, environment).await,
-    PluginKind::Process => process::setup_process_plugin(resolved_source, &file_bytes, pre_resolved_executable, &dest.process_dir_path, downloader).await,
+    PluginKind::Wasm => Ok(wasm::setup_wasm_plugin(resolved_source, file_bytes, &dest.wasm_file_path, environment).await?),
+    PluginKind::Process => Ok(process::setup_process_plugin(resolved_source, &file_bytes, pre_resolved_executable, &dest.process_dir_path, downloader).await?),
   }
 }
 
@@ -74,10 +125,10 @@ pub async fn create_plugin<TEnvironment: Environment>(
   environment: TEnvironment,
   plugin_reference: &PluginSourceReference,
   wasm_module_creator: &WasmModuleCreator,
-) -> Result<CreatedPlugin> {
+) -> Result<CreatedPlugin, CreatePluginError> {
   let cache_item = match plugin_cache.get_plugin_cache_item(plugin_reference).await {
     Ok(cache_item) => cache_item,
-    Err(err) if !plugin_cache.can_set_up(plugin_reference) => return Err(err),
+    Err(err) if !plugin_cache.can_set_up(plugin_reference) => return Err(err.into()),
     Err(err) => {
       log_debug!(
         environment,
@@ -98,7 +149,7 @@ pub async fn create_plugin<TEnvironment: Environment>(
       // forget the cache, recompile from source, and try once more.
       let (plugin, was_set_up) = match create_wasm_plugin(&environment, &cache_item, wasm_module_creator).await {
         Ok(plugin) => (plugin, cache_item.was_set_up),
-        Err(err) if !plugin_cache.can_set_up(plugin_reference) => return Err(unusable_plugin_error(err)),
+        Err(err) if !plugin_cache.can_set_up(plugin_reference) => return Err(unusable_plugin_error(err).into()),
         Err(err) => {
           log_debug!(
             environment,
@@ -119,7 +170,7 @@ pub async fn create_plugin<TEnvironment: Environment>(
     PluginKind::Process => {
       let cache_item = if !environment.path_exists(&cache_item.file_path) {
         if !plugin_cache.can_set_up(plugin_reference) {
-          return Err(unusable_plugin_error(anyhow!("Could not find {}", cache_item.file_path.display())));
+          return Err(unusable_plugin_error(format!("Could not find {}", cache_item.file_path.display())).into());
         }
         log_debug!(
           environment,
@@ -149,16 +200,16 @@ async fn create_wasm_plugin<TEnvironment: Environment>(
   environment: &TEnvironment,
   cache_item: &PluginCacheItem,
   wasm_module_creator: &WasmModuleCreator,
-) -> Result<wasm::WasmPlugin<TEnvironment>> {
+) -> Result<wasm::WasmPlugin<TEnvironment>, CreateWasmPluginError> {
   // do this on a blocking thread so that the plugins get loaded in parallel
   dprint_core::async_runtime::spawn_blocking({
     let environment = environment.clone();
     let file_path = cache_item.file_path.clone();
     let plugin_info = cache_item.info.clone();
     let wasm_module_creator = wasm_module_creator.clone();
-    move || {
+    move || -> Result<_, CreateWasmPluginError> {
       // memory mapping the file is much faster than reading it
-      let read_module = || wasm_module_creator.create_from_serialized(&environment.read_file_bytes(&file_path)?);
+      let read_module = || -> Result<_, CreateWasmPluginError> { Ok(wasm_module_creator.create_from_serialized(&environment.read_file_bytes(&file_path)?)?) };
       let module = if environment.is_real() {
         match wasm_module_creator.create_from_serialized_file(&file_path) {
           Ok(module) => module,
@@ -172,7 +223,7 @@ async fn create_wasm_plugin<TEnvironment: Environment>(
       } else {
         read_module()?
       };
-      wasm::WasmPlugin::new(module, plugin_info, environment)
+      Ok(wasm::WasmPlugin::new(module, plugin_info, environment))
     }
   })
   .await?

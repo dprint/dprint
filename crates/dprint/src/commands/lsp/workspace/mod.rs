@@ -14,12 +14,12 @@ use std::rc::Rc;
 use std::rc::Weak;
 use std::sync::Arc;
 
-use anyhow::Result;
 use deno_tower_lsp::lsp_types::MessageType;
 use deno_tower_lsp::lsp_types::Uri;
 use dprint_core::configuration::ConfigKeyMap;
 use dprint_core::plugins::CriticalFormatError;
 use dprint_core::plugins::FileMatchingInfo;
+use dprint_core::plugins::FormatError;
 use dprint_core::plugins::FormatRange;
 use dprint_core::plugins::HostFormatRequest;
 use indexmap::IndexMap;
@@ -59,11 +59,11 @@ use crate::commands::process_plugin_approval::get_process_plugin_decision;
 use crate::commands::process_plugin_approval::get_process_plugin_store_error_message;
 use crate::commands::process_plugin_approval::store_process_plugin_action;
 use crate::commands::scope_container::PluginsScopeContainer;
+use crate::commands::scope_container::ScopeContainerError;
 use crate::commands::scope_container::get_config_file_key;
 use crate::configuration::ConfigFileOnAnotherMachineError;
 use crate::configuration::ConfigMapValue;
 use crate::configuration::GLOBAL_CONFIG_FILE_NAMES;
-use crate::configuration::NewerApprovalsFileError;
 use crate::configuration::POSSIBLE_CONFIG_FILE_NAMES;
 use crate::configuration::ResolvedConfig;
 use crate::configuration::ResolvedConfigPathWithText;
@@ -106,7 +106,6 @@ use crate::utils::LogLevel;
 use crate::utils::NpmrcProxy;
 use crate::utils::PathSource;
 use crate::utils::Semaphore;
-use crate::utils::UntrustedDownloadError;
 use crate::utils::escape_text;
 use crate::utils::get_bytes_hash;
 use crate::utils::get_download_approval_message;
@@ -187,6 +186,32 @@ const ALLOWED_SINCE_MESSAGE: &str = "What you denied was allowed since, so it's 
 const NOT_ALLOWABLE_PATH_MESSAGE: &str =
   "It can't be allowed because its path isn't valid Unicode, so it can't be told apart from other paths. Rename it to use it.";
 
+#[derive(Debug, thiserror::Error)]
+pub enum WorkspaceError {
+  #[error(transparent)]
+  InvalidParams(#[from] InvalidParamsError),
+  #[error(transparent)]
+  UnsupportedDocument(#[from] UnsupportedDocumentError),
+  #[error(transparent)]
+  ApprovalChanged(Box<ApprovalChangedError>),
+  #[error(transparent)]
+  ScopeContainer(#[from] ScopeContainerError),
+  #[error(transparent)]
+  Format(#[from] FormatError),
+  #[error(transparent)]
+  Join(#[from] tokio::task::JoinError),
+  #[error("The formatted text isn't valid UTF-8.")]
+  FormattedTextNotUtf8,
+  #[error("The language server stopped.")]
+  ServerStopped,
+}
+
+impl From<ApprovalChangedError> for WorkspaceError {
+  fn from(err: ApprovalChangedError) -> Self {
+    Self::ApprovalChanged(Box::new(err))
+  }
+}
+
 /// The error for approving what isn't pending anymore (ex. what needs to be
 /// approved changed because the config file changed).
 #[derive(Debug, thiserror::Error)]
@@ -208,21 +233,24 @@ pub struct UnsupportedDocumentError {
 }
 
 impl UnsupportedDocumentError {
-  fn unsupported(message: String) -> anyhow::Error {
+  fn unsupported(message: String) -> Self {
     UnsupportedDocumentError {
       reason: NotFormattedReason::UnsupportedDocument,
       message,
     }
-    .into()
+  }
+
+  fn into_not_formatted(self) -> NotFormatted {
+    NotFormatted::new(self.reason, Some(self.message), Vec::new())
   }
 }
 
 /// Gets why a document isn't formatted when the error is for a document that
 /// can't be formatted, which is otherwise the error.
-fn into_unsupported_document(err: anyhow::Error) -> Result<NotFormatted> {
-  match err.downcast::<UnsupportedDocumentError>() {
-    Ok(err) => Ok(NotFormatted::new(err.reason, Some(err.message), Vec::new())),
-    Err(err) => Err(err),
+fn into_unsupported_document(err: WorkspaceError) -> Result<NotFormatted, WorkspaceError> {
+  match err {
+    WorkspaceError::UnsupportedDocument(err) => Ok(err.into_not_formatted()),
+    err => Err(err),
   }
 }
 
@@ -529,7 +557,7 @@ struct ConfigFailure {
 impl ConfigFailure {
   /// The failure of a config file that couldn't be found or loaded, which
   /// isn't known then.
-  fn unknown_config_file(err: &anyhow::Error) -> Self {
+  fn unknown_config_file(err: &impl std::fmt::Display) -> Self {
     ConfigFailure {
       config_file: None,
       config_key: None,
@@ -922,14 +950,19 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
       .any(|key| is_config_file_key(key, file_path))
   }
 
-  pub async fn file_info(self: &Rc<Self>, document: &DocumentInfo, text: Option<&str>, global_config: Option<GlobalConfigUse>) -> Result<FileInfoResult> {
+  pub async fn file_info(
+    self: &Rc<Self>,
+    document: &DocumentInfo,
+    text: Option<&str>,
+    global_config: Option<GlobalConfigUse>,
+  ) -> Result<FileInfoResult, WorkspaceError> {
     let document_file = match self.get_document_file(document) {
       Ok(document_file) => document_file,
       Err(err) => {
         return Ok(FileInfoResult {
           config_file: None,
           plugins: Vec::new(),
-          status: FormatStatus::NotFormatted(into_unsupported_document(err)?),
+          status: FormatStatus::NotFormatted(err.into_not_formatted()),
         });
       }
     };
@@ -993,7 +1026,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
     })
   }
 
-  pub async fn config_info(self: &Rc<Self>, target: &ConfigTarget, global_config: Option<GlobalConfigUse>) -> Result<ConfigInfoResult> {
+  pub async fn config_info(self: &Rc<Self>, target: &ConfigTarget, global_config: Option<GlobalConfigUse>) -> Result<ConfigInfoResult, WorkspaceError> {
     let use_global_config = self.resolve_global_config_use(global_config);
     let (target, config) = match self.resolve_config_target(target, use_global_config).await {
       Ok(config) => config,
@@ -1138,7 +1171,11 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
   /// changed once the schemas that didn't download in time did. It fails like
   /// `config_info` for params that can't be handled (ex. a file that isn't a
   /// config file).
-  pub async fn config_schema(self: &Rc<Self>, target: &ConfigTarget, global_config: Option<GlobalConfigUse>) -> Result<(serde_json::Value, bool)> {
+  pub async fn config_schema(
+    self: &Rc<Self>,
+    target: &ConfigTarget,
+    global_config: Option<GlobalConfigUse>,
+  ) -> Result<(serde_json::Value, bool), WorkspaceError> {
     let mut plugins = Vec::new();
     let use_global_config = self.resolve_global_config_use(global_config);
     // a config file that fails to resolve was shown to the user, so its plugins are only left out
@@ -1146,7 +1183,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
     let mut config_changed = None;
     let resolved = match self.resolve_config_target(target, use_global_config).await {
       Ok((_, config)) => Some(config),
-      Err(err) if err.downcast_ref::<InvalidParamsError>().is_some() => return Err(err),
+      Err(err @ WorkspaceError::InvalidParams(_)) => return Err(err),
       Err(_) => None,
     };
     if let Some(DocumentConfig::Resolved(scope)) = resolved {
@@ -1191,7 +1228,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
   pub async fn pending_approvals(
     self: &Rc<Self>,
     config_file: Option<(Uri, Option<Uri>)>,
-  ) -> Result<(Vec<PendingApproval>, Option<(Option<ConfigFileInfo>, FormatStatus)>)> {
+  ) -> Result<(Vec<PendingApproval>, Option<(Option<ConfigFileInfo>, FormatStatus)>), WorkspaceError> {
     // what's pending for one config file says whether it's used
     if let Some((uri, dir_uri)) = config_file {
       let (target, config) = match self.resolve_config_target(&ConfigTarget::ConfigFile { uri, dir_uri }, false).await {
@@ -1234,26 +1271,30 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
     }
   }
 
-  async fn resolve_approval_target(self: &Rc<Self>, target: &ApprovalTarget) -> Result<DocumentConfig<TEnvironment>> {
+  async fn resolve_approval_target(self: &Rc<Self>, target: &ApprovalTarget) -> Result<DocumentConfig<TEnvironment>, WorkspaceError> {
     match target {
       ApprovalTarget::File { file_path, use_global_config } => {
         // the editor's path it was asked about with may not be the one the editor uses now (ex. another symlink to
         // the same directory), which is the one the paths of its result are through (ex. the config file of a failure)
         let file_path = self.get_current_editor_path(file_path);
-        self.resolve_scope(&file_path, *use_global_config).await
+        Ok(self.resolve_scope(&file_path, *use_global_config).await?)
       }
       ApprovalTarget::ConfigFile { file_path, dir_path } => match self.load_config_file(file_path, dir_path.as_deref()) {
-        Ok(Some(config_file)) => self.resolve_found_config(config_file).await,
+        Ok(Some(config_file)) => Ok(self.resolve_found_config(config_file).await),
         Ok(None) => Ok(DocumentConfig::NotFound),
-        Err(err) => match find_config_file_on_another_machine(&err) {
+        Err(err) => match err.as_config_file_on_another_machine() {
           Some(err) => Ok(DocumentConfig::Failed(self.new_config_file_on_another_machine_failure(err))),
-          None => Err(err),
+          None => Err(err.into()),
         },
       },
     }
   }
 
-  async fn resolve_config_target(self: &Rc<Self>, target: &ConfigTarget, use_global_config: bool) -> Result<(ApprovalTarget, DocumentConfig<TEnvironment>)> {
+  async fn resolve_config_target(
+    self: &Rc<Self>,
+    target: &ConfigTarget,
+    use_global_config: bool,
+  ) -> Result<(ApprovalTarget, DocumentConfig<TEnvironment>), WorkspaceError> {
     match target {
       ConfigTarget::ConfigFile { uri, dir_uri } => {
         // the server uses one config file for every file (`dprint lsp --config <path>`)
@@ -1290,7 +1331,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
           }
           Err(err) => {
             // it's read once the user allows reading it from the other machine
-            let failure = match find_config_file_on_another_machine(&err) {
+            let failure = match err.as_config_file_on_another_machine() {
               Some(err) => self.new_config_file_on_another_machine_failure(err),
               None => ConfigFailure::unknown_config_file(&err),
             };
@@ -1309,7 +1350,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
           file_path: config_file_path,
           dir_path,
         };
-        let config = self.resolve_found_config(config_file).await?;
+        let config = self.resolve_found_config(config_file).await;
         Ok((target, config))
       }
       ConfigTarget::Document(document) => {
@@ -1348,7 +1389,11 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
   }
 
   /// Formats the document, which says the config file that was used.
-  pub async fn format(self: &Rc<Self>, request: FormatRequest, token: &Arc<CancellationToken>) -> Result<(FormatOutcome, Option<ConfigFileInfo>)> {
+  pub async fn format(
+    self: &Rc<Self>,
+    request: FormatRequest,
+    token: &Arc<CancellationToken>,
+  ) -> Result<(FormatOutcome, Option<ConfigFileInfo>), WorkspaceError> {
     // a request from before the client asked the server to shut down, which
     // stopped the plugins, so they're not set up again for it
     if self.stopped.is_cancelled() {
@@ -1356,7 +1401,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
     }
     let document_file = match self.get_document_file(&request.document) {
       Ok(document_file) => document_file,
-      Err(err) => return Ok((FormatOutcome::NotFormatted(into_unsupported_document(err)?), None)),
+      Err(err) => return Ok((FormatOutcome::NotFormatted(err.into_not_formatted()), None)),
     };
     let use_global_config = self.resolve_global_config_use(request.global_config);
     let is_notebook_cell = document_file.notebook_path.is_some();
@@ -1398,7 +1443,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
     target: ApprovalTarget,
     use_global_config: bool,
     token: &Arc<CancellationToken>,
-  ) -> Result<FormatOutcome> {
+  ) -> Result<FormatOutcome, WorkspaceError> {
     let is_notebook_cell = document_file.notebook_path.is_some();
     let approvals = self.get_scope_approvals(&scope, &target);
     let chosen_file = self.choose_file(&scope, document_file, Some(request.text.as_bytes()));
@@ -1496,7 +1541,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
       let range_edits = dprint_core::async_runtime::spawn_blocking({
         let text = text.clone();
         move || {
-          let formatted_text = String::from_utf8(formatted_text).map_err(|_| anyhow::anyhow!("The formatted text isn't valid UTF-8."))?;
+          let formatted_text = String::from_utf8(formatted_text).map_err(|_| WorkspaceError::FormattedTextNotUtf8)?;
           // the editor owns the document's line endings, so match them rather than
           // imposing the plugin's configured newline kind (see #965)
           let formatted_text = normalize_to_source_line_endings(&text, formatted_text);
@@ -1505,7 +1550,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
           } else {
             formatted_text
           };
-          Ok::<_, anyhow::Error>(get_range_utf16_edits(&text, &formatted_text, &range_format.edits_range))
+          Ok::<_, WorkspaceError>(get_range_utf16_edits(&text, &formatted_text, &range_format.edits_range))
         }
       })
       .await??;
@@ -1549,7 +1594,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
   /// stored), which may be about a decision made before (ex. an "Always
   /// Allow" for process plugins that weren't set up is stored once this sets
   /// them up).
-  pub async fn approve(self: &Rc<Self>, id: &str, decision: ApprovalDecision) -> Result<ApproveResult> {
+  pub async fn approve(self: &Rc<Self>, id: &str, decision: ApprovalDecision) -> Result<ApproveResult, WorkspaceError> {
     let stored = self.approvals.borrow().values().flatten().find(|stored| stored.approval.id == id).cloned();
     let Some(stored) = stored else {
       // a denial of downloads that were each allowed exactly since (ex. for another config file, which resolved
@@ -1615,8 +1660,10 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
           // file as the decisions have it, so forgetting its decisions removes it
           let config_file = &stored.approval.config_file;
           let result = match self.get_decisions_config_file(&config_file.uri, Some(&config_file.dir_uri)) {
-            Ok((config_file, _)) => store_download_allows(&self.environment, &config_file, urls).await,
-            Err(err) => Err(err),
+            Ok((config_file, _)) => store_download_allows(&self.environment, &config_file, urls)
+              .await
+              .map_err(|err| err.to_string()),
+            Err(err) => Err(err.to_string()),
           };
           if let Err(err) = result {
             let message = format!("Failed storing the decision, so it's only kept until the editor restarts: {:#}", err);
@@ -1654,10 +1701,12 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
             // it's stored with the config file as the decisions have it, which forgetting them removes it by
             let result = match self.get_decisions_config_file(&denied.config_file.uri, denied.config_file.dir_uri.as_ref()) {
               Ok((config_file, _)) => match serde_json::to_value(&denied) {
-                Ok(denial) => store_download_denial(&self.environment, &config_file, denial).await,
-                Err(err) => Err(err.into()),
+                Ok(denial) => store_download_denial(&self.environment, &config_file, denial)
+                  .await
+                  .map_err(|err| err.to_string()),
+                Err(err) => Err(err.to_string()),
               },
-              Err(err) => Err(err),
+              Err(err) => Err(err.to_string()),
             };
             if let Err(err) = result {
               let message = format!("Failed storing the decision, so it's only kept until the editor restarts: {:#}", err);
@@ -1749,7 +1798,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
 
   /// Gets the error for approving what isn't pending anymore, which says what
   /// needs to be approved now when the config file is known.
-  async fn new_approval_changed_error(self: &Rc<Self>, id: &str) -> anyhow::Error {
+  async fn new_approval_changed_error(self: &Rc<Self>, id: &str) -> WorkspaceError {
     let target = self.approval_files.borrow().get(id).map(|provided| provided.target.clone());
     let current = match target {
       // it's still an approval that changed when the config file can't be resolved right now
@@ -1836,7 +1885,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
   ///
   /// It's with what to tell the user about forgetting them (ex. the stored
   /// decisions couldn't be forgotten).
-  pub async fn forget_decisions(self: &Rc<Self>, identifier: Option<(Uri, Option<Uri>)>) -> Result<(Vec<Decision>, Option<Notice>)> {
+  pub async fn forget_decisions(self: &Rc<Self>, identifier: Option<(Uri, Option<Uri>)>) -> Result<(Vec<Decision>, Option<Notice>), WorkspaceError> {
     // the config file as the process plugin decisions have it and its key, which is found without
     // resolving it because that would run what the user wants to stop allowing
     let config_file = identifier
@@ -1868,7 +1917,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
     self.resolve_used_configs_again().await;
     // what was forgotten for the session still is when the stored decisions can't be
     let mut notice = stored_result.err().map(|err| {
-      let message = match err.chain().find_map(|err| err.downcast_ref::<NewerApprovalsFileError>()) {
+      let message = match err.as_newer_approvals_file() {
         // this version never writes to the file (see `EditorApprovals`)
         Some(err) => format!(
           "This version of dprint is older than the one that stored the approval decisions in {}, so the ones stored there couldn't be forgotten. Update dprint to forget them.",
@@ -1891,7 +1940,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
   /// Gets what the user decided for the config file, or for every config file
   /// when `None`, which says whether the settings file allows every process
   /// plugin.
-  pub fn decisions(&self, identifier: Option<(Uri, Option<Uri>)>) -> Result<(Vec<Decision>, bool)> {
+  pub fn decisions(&self, identifier: Option<(Uri, Option<Uri>)>) -> Result<(Vec<Decision>, bool), WorkspaceError> {
     let config_file = identifier
       .as_ref()
       .map(|(uri, dir_uri)| self.get_decisions_config_file(uri, dir_uri.as_ref()))
@@ -2153,7 +2202,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
 
   /// Gets the config file the decisions of a config file are for as the
   /// process plugin decisions have it, with its key.
-  fn get_decisions_config_file(&self, uri: &Uri, dir_uri: Option<&Uri>) -> Result<(String, String)> {
+  fn get_decisions_config_file(&self, uri: &Uri, dir_uri: Option<&Uri>) -> Result<(String, String), WorkspaceError> {
     let get_path_config_file = |file_path: &Path| {
       let key = file_path_to_uri(file_path).map(|uri| uri.as_str().to_string()).unwrap_or_default();
       (file_path.display().to_string(), key)
@@ -2192,8 +2241,8 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
         // IMPORTANT: One on another machine isn't read or canonicalized because that contacts the
         // machine, so the decisions that are forgotten are the ones for the path it was found at
         // (ex. what's needed to read it), like the config key of the failure for it.
-        Err(err) if find_config_file_on_another_machine(&err).is_some() => return Ok(get_path_config_file(&file_path)),
-        Err(err) => return Err(err),
+        Err(err) if err.as_config_file_on_another_machine().is_some() => return Ok(get_path_config_file(&file_path)),
+        Err(err) => return Err(err.into()),
       }
     };
     Ok(match config_file {
@@ -2623,13 +2672,13 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
   /// provided, whose path is remembered as the editor's path of it first, so
   /// the config file's problems are published to the editor's path of it (ex.
   /// through a workspace folder that's a symlink).
-  async fn resolve_editor_scope(self: &Rc<Self>, file_path: &Path, use_global_config: bool) -> Result<DocumentConfig<TEnvironment>> {
+  async fn resolve_editor_scope(self: &Rc<Self>, file_path: &Path, use_global_config: bool) -> Result<DocumentConfig<TEnvironment>, UnsupportedDocumentError> {
     self.canonicalize_editor_path(file_path);
     self.resolve_scope(file_path, use_global_config).await
   }
 
   /// Resolves the plugins of the config file used for the file.
-  async fn resolve_scope(self: &Rc<Self>, file_path: &Path, use_global_config: bool) -> Result<DocumentConfig<TEnvironment>> {
+  async fn resolve_scope(self: &Rc<Self>, file_path: &Path, use_global_config: bool) -> Result<DocumentConfig<TEnvironment>, UnsupportedDocumentError> {
     let Some(dir_path) = file_path.parent() else {
       return Err(UnsupportedDocumentError::unsupported(format!(
         "Cannot format non-file path: {}",
@@ -2643,7 +2692,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
       }
       Err(err) => {
         // not an error because it's found once the user allows reading it from the other machine
-        if let Some(err) = find_config_file_on_another_machine(&err) {
+        if let Some(err) = err.as_config_file_on_another_machine() {
           self.config_find_errors.borrow_mut().remove(dir_path);
           return Ok(DocumentConfig::Failed(self.new_config_file_on_another_machine_failure(err)));
         }
@@ -2654,7 +2703,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
     let Some(config_file) = config_file else {
       return Ok(DocumentConfig::NotFound);
     };
-    self.resolve_found_config(config_file).await
+    Ok(self.resolve_found_config(config_file).await)
   }
 
   /// Gets the failure of a config file that was found on another machine,
@@ -2696,7 +2745,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
     }
   }
 
-  async fn resolve_found_config(self: &Rc<Self>, config_file: ResolvedConfigPathWithText) -> Result<DocumentConfig<TEnvironment>> {
+  async fn resolve_found_config(self: &Rc<Self>, config_file: ResolvedConfigPathWithText) -> DocumentConfig<TEnvironment> {
     let key = get_config_file_key(&config_file);
     self.used_configs.borrow_mut().insert(key.clone(), config_file.clone());
     let failed = |reason: NotFormattedReason, message: String, downloads: Vec<String>| {
@@ -2723,15 +2772,11 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
       Err(err) => {
         set_failed();
         // not an error because it resolves once the user allows downloading what it extends
-        if let Some(err) = UntrustedDownloadError::find(&err) {
+        if let Some(err) = err.as_untrusted_download() {
           // ex. a file it extends that's on another machine now, whose directory isn't watched then
           self.register_watch_files();
           let downloads = vec![err.download.clone()];
-          return Ok(failed(
-            NotFormattedReason::ApprovalRequired,
-            self.get_untrusted_download_message(&downloads),
-            downloads,
-          ));
+          return failed(NotFormattedReason::ApprovalRequired, self.get_untrusted_download_message(&downloads), downloads);
         }
         self.show_config_error(key.clone(), &err);
         self.checked_scopes.borrow_mut().remove(&key);
@@ -2742,20 +2787,19 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
             vec![get_config_error_diagnostic(&config_file.content, &err)],
           );
         }
-        return Ok(failed(NotFormattedReason::ConfigError, format!("{:#}", err), Vec::new()));
+        return failed(NotFormattedReason::ConfigError, format!("{:#}", err), Vec::new());
       }
     };
     // one that was forgotten while it was resolved (ex. it was deleted) isn't known again, which
     // would publish its problems and watch what it extends
     if !self.used_configs.borrow().contains_key(&key) {
-      return Ok(match scope.ensure_no_global_config_diagnostics() {
+      return match scope.ensure_no_global_config_diagnostics() {
         Ok(()) => DocumentConfig::Resolved(scope),
-        Err(err) => failed(NotFormattedReason::ConfigError, format!("{:#}", anyhow::Error::from(err)), Vec::new()),
-      });
+        Err(err) => failed(NotFormattedReason::ConfigError, format!("{:#}", err), Vec::new()),
+      };
     }
     self.check_config_diagnostics(&key, &config_file, &scope);
     if let Err(err) = scope.ensure_no_global_config_diagnostics() {
-      let err = anyhow::Error::from(err);
       set_failed();
       self.show_config_error(key, &err);
       // what it extends is still watched, because the problem may be there
@@ -2764,12 +2808,12 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
       {
         self.register_watch_files();
       }
-      return Ok(failed(NotFormattedReason::ConfigError, format!("{:#}", err), Vec::new()));
+      return failed(NotFormattedReason::ConfigError, format!("{:#}", err), Vec::new());
     }
     self.config_errors.borrow_mut().remove(&key);
     let was_failing = self.failed_configs.borrow_mut().remove(&key);
     self.notify_if_config_changed(key, &config_file, &scope, was_failing);
-    Ok(DocumentConfig::Resolved(scope))
+    DocumentConfig::Resolved(scope)
   }
 
   /// Publishes the problems with the config file, which is done once for each
@@ -3373,7 +3417,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
         match self.load_config_file(file_path.as_ref(), None) {
           Ok(config_file) => config_file,
           Err(err) => {
-            if find_config_file_on_another_machine(&err).is_some() {
+            if err.as_config_file_on_another_machine().is_some() {
               self.forget_config_file(file_path.as_ref());
               self.send_file_config_changed(file_path.as_ref(), ConfigChange::Changed);
             }
@@ -3596,7 +3640,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
   /// `ConfigFileOnAnotherMachineError` before reading it when the user needs
   /// to allow reading it first, like when it's found for a file. The global
   /// config file is the user's own.
-  fn load_config_file(&self, file_path: &Path, dir_path: Option<&Path>) -> Result<Option<ResolvedConfigPathWithText>> {
+  fn load_config_file(&self, file_path: &Path, dir_path: Option<&Path>) -> Result<Option<ResolvedConfigPathWithText>, ScopeContainerError> {
     if self.get_global_config_path().as_deref() != Some(file_path) {
       ensure_allows_reading_config_file(&self.environment, file_path)?;
     }
@@ -3616,7 +3660,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
   /// Shows the user the error resolving the config file, which is only done
   /// once until it resolves because requests are made without the user doing
   /// anything (ex. when a file is opened).
-  fn show_config_error(&self, key: String, err: &anyhow::Error) {
+  fn show_config_error(&self, key: String, err: &impl std::fmt::Display) {
     let message = format!("{:#}", err);
     let previous_message = self.config_errors.borrow_mut().insert(key, message.clone());
     if previous_message.as_ref() != Some(&message) {
@@ -3626,7 +3670,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
 
   /// Shows the user the error finding a config file for the directory, which
   /// is only done when no other directory has the error.
-  fn show_config_find_error(&self, dir_path: &Path, err: &anyhow::Error) {
+  fn show_config_find_error(&self, dir_path: &Path, err: &impl std::fmt::Display) {
     let message = format!("{:#}", err);
     let mut config_find_errors = self.config_find_errors.borrow_mut();
     let was_shown = config_find_errors.values().any(|shown_message| *shown_message == message);
@@ -4057,7 +4101,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
     }
   }
 
-  fn get_document_file(&self, document: &DocumentInfo) -> Result<DocumentFile> {
+  fn get_document_file(&self, document: &DocumentInfo) -> Result<DocumentFile, UnsupportedDocumentError> {
     // the document is formatted as the file instead (ex. a document with another scheme)
     if let Some(file_uri) = &document.file_uri {
       let Some(file_path) = uri_to_file_path(file_uri).filter(|path| path.parent().is_some()) else {
@@ -4115,7 +4159,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
 
   /// Gets the path of a file for the uri, which is in the directory an
   /// untitled document is formatted in for an untitled uri.
-  fn get_uri_file_path(&self, uri: &Uri) -> Result<PathBuf> {
+  fn get_uri_file_path(&self, uri: &Uri) -> Result<PathBuf, UnsupportedDocumentError> {
     if is_untitled_uri(uri) {
       return Ok(self.get_untitled_dir_path(uri)?.join("Untitled"));
     }
@@ -4130,7 +4174,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
 
   /// Gets the directory that an untitled document is formatted in, which is
   /// the first workspace folder or otherwise the home directory.
-  fn get_untitled_dir_path(&self, uri: &Uri) -> Result<PathBuf> {
+  fn get_untitled_dir_path(&self, uri: &Uri) -> Result<PathBuf, UnsupportedDocumentError> {
     let workspace_folder = self.settings.borrow().workspace_folders.first().cloned();
     match workspace_folder.or_else(|| self.environment.get_home_dir().map(|dir| dir.into_path_buf())) {
       Some(dir_path) => Ok(dir_path),
@@ -4322,7 +4366,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
 
 /// Gets the information about the plugins of the scope, which sets them up
 /// when they aren't yet (ex. downloads them).
-async fn get_plugin_infos<TEnvironment: Environment>(scope: &PluginsScope<TEnvironment>) -> Result<Vec<PluginInfo>> {
+async fn get_plugin_infos<TEnvironment: Environment>(scope: &PluginsScope<TEnvironment>) -> Result<Vec<PluginInfo>, FormatError> {
   let mut plugins = Vec::new();
   for plugin in scope.plugins.values() {
     let file_matching = plugin.initialize().await?.file_matching_info().await?;
@@ -4689,12 +4733,6 @@ fn get_config_key(config: &ResolvedConfig) -> String {
   }
 }
 
-/// Finds the error for a config file that needs the user to allow reading it
-/// from another machine (see `ensure_allows_reading_config_file`).
-fn find_config_file_on_another_machine(err: &anyhow::Error) -> Option<&ConfigFileOnAnotherMachineError> {
-  err.chain().find_map(|err| err.downcast_ref::<ConfigFileOnAnotherMachineError>())
-}
-
 /// Gets the key of a config file that was found (see `get_config_key`) with
 /// the uri that identifies it (see `ResolvedConfig::file_path`).
 fn get_found_config_key(config_file: &ResolvedConfigPathWithText) -> Option<(String, Uri)> {
@@ -4979,15 +5017,12 @@ fn path_source_to_uri(source: &PathSource) -> Option<Uri> {
 
 /// Gets the paths to format a document that isn't a file as, which are in
 /// the directory and named by the document's language (ex. `Untitled.ts`).
-fn get_language_file_paths(dir_path: &Path, base_name: &str, document: &DocumentInfo) -> Result<Vec<PathBuf>> {
+fn get_language_file_paths(dir_path: &Path, base_name: &str, document: &DocumentInfo) -> Result<Vec<PathBuf>, UnsupportedDocumentError> {
   let Some(language) = &document.language else {
-    return Err(
-      UnsupportedDocumentError {
-        reason: NotFormattedReason::LanguageRequired,
-        message: format!("Provide the language of the document to format it: {}", document.uri.as_str()),
-      }
-      .into(),
-    );
+    return Err(UnsupportedDocumentError {
+      reason: NotFormattedReason::LanguageRequired,
+      message: format!("Provide the language of the document to format it: {}", document.uri.as_str()),
+    });
   };
   let file_names = get_language_file_names(base_name, language);
   if file_names.is_empty() {

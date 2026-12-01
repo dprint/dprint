@@ -1,19 +1,42 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use anyhow::Result;
 use dprint_core::async_runtime::async_trait;
+use dprint_core::plugins::FormatError;
 use url::Url;
 
 use crate::environment::DownloadOptions;
 use crate::environment::Environment;
 use crate::plugins::FormatConfig;
+use crate::plugins::ParsePluginSourceReferenceError;
 use crate::plugins::PluginResolver;
+use crate::plugins::ResolvePluginError;
 use crate::plugins::parse_plugin_source_reference;
+use crate::utils::DownloadError;
 use crate::utils::FileDownloader;
 use crate::utils::PathSource;
 use crate::utils::SettingsOption;
 use crate::utils::SettingsOptionKind;
+
+#[derive(Debug, thiserror::Error)]
+pub enum LoadInitPluginOptionsError {
+  #[error(transparent)]
+  ParsePluginSource(#[from] ParsePluginSourceReferenceError),
+  #[error(transparent)]
+  ResolvePlugin(#[from] ResolvePluginError),
+  #[error(transparent)]
+  Format(#[from] FormatError),
+}
+
+#[derive(Debug, thiserror::Error)]
+enum LoadSchemaError {
+  #[error(transparent)]
+  InvalidUrl(#[from] url::ParseError),
+  #[error(transparent)]
+  Download(#[from] DownloadError),
+  #[error(transparent)]
+  Json(#[from] serde_json::Error),
+}
 
 /// Loads the options a plugin can be configured with so `dprint init` can
 /// offer to edit them.
@@ -21,7 +44,7 @@ use crate::utils::SettingsOptionKind;
 pub trait InitPluginOptionsLoader {
   /// The options of the plugin that a config file's entry is for (ex. its
   /// url), each with its default value and nothing to write.
-  async fn load(&self, plugin_entry: &str) -> Result<Vec<SettingsOption>>;
+  async fn load(&self, plugin_entry: &str) -> Result<Vec<SettingsOption>, LoadInitPluginOptionsError>;
 }
 
 /// Loads a plugin's options by downloading the plugin, which is what knows
@@ -49,7 +72,7 @@ impl<TEnvironment: Environment> PluginResolverOptionsLoader<TEnvironment> {
         .downloader()
         .download_file_err_404(&url, DownloadOptions::default())
         .await?;
-      Ok::<_, anyhow::Error>(serde_json::from_slice::<serde_json::Value>(&file.content)?)
+      Ok::<_, LoadSchemaError>(serde_json::from_slice::<serde_json::Value>(&file.content)?)
     }
     .await;
     match result {
@@ -64,7 +87,7 @@ impl<TEnvironment: Environment> PluginResolverOptionsLoader<TEnvironment> {
 
 #[async_trait(?Send)]
 impl<TEnvironment: Environment> InitPluginOptionsLoader for PluginResolverOptionsLoader<TEnvironment> {
-  async fn load(&self, plugin_entry: &str) -> Result<Vec<SettingsOption>> {
+  async fn load(&self, plugin_entry: &str) -> Result<Vec<SettingsOption>, LoadInitPluginOptionsError> {
     let base = PathSource::new_local(self.environment.cwd());
     let plugin_reference = parse_plugin_source_reference(plugin_entry, &base, &self.environment)?;
     let plugin = self.plugin_resolver.resolve_plugin(plugin_reference).await?;

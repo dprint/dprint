@@ -1,10 +1,9 @@
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::bail;
 use deno_terminal::colors;
 use std::path::Path;
+use thiserror::Error;
 use url::Url;
 
+use super::DownloadError;
 use super::PathSource;
 use crate::cache::HttpCache;
 use crate::cache::HttpCacheSys;
@@ -14,16 +13,62 @@ use crate::environment::CacheValidators;
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::DownloadOptions;
 use crate::environment::Environment;
+use crate::plugins::AutoInstallError;
 use crate::plugins::config_file_not_installed_error;
 use crate::plugins::config_file_reload_error;
 use crate::utils::DownloadPolicy;
 use crate::utils::Downloader;
 use crate::utils::FileDownloader;
-use crate::utils::HostNotAllowedError;
 use crate::utils::RemotePathSource;
 use crate::utils::UntrustedDownloadError;
 
 const MAX_REDIRECTS: usize = 10;
+
+#[derive(Debug, Error)]
+pub enum ResolveUrlOrFilePathError {
+  #[error(transparent)]
+  Download(#[from] DownloadError),
+  #[error(transparent)]
+  UntrustedDownload(#[from] UntrustedDownloadError),
+  #[error(transparent)]
+  AutoInstall(#[from] AutoInstallError),
+  #[error(transparent)]
+  Io(#[from] std::io::Error),
+  #[error(transparent)]
+  UrlParse(#[from] url::ParseError),
+  #[error("Failed converting '{source_display}' to string: {err}")]
+  InvalidUtf8 { source_display: String, err: std::string::FromUtf8Error },
+  #[error("Cannot resolve npm specifier as a URL or file path")]
+  NpmSpecifierNotUrlOrFilePath,
+  #[error("Cannot fetch bytes directly for an npm specifier")]
+  CannotFetchNpmSpecifierBytes,
+  #[error("Error downloading {url} - 404 Not Found")]
+  NotFound { url: Url },
+  #[error("Too many redirects for {url}")]
+  TooManyRedirects { url: Url },
+  #[error("Error downloading {url} - 304 Not Modified without a cached response")]
+  NotModifiedWithoutCache { url: Url },
+  #[error("Problem converting file url `{0}` to file path.")]
+  FileUrlConversion(String),
+  #[error("Failed to get home directory path")]
+  NoHomeDir,
+  #[error("Cannot resolve a relative path against an npm specifier")]
+  RelativePathAgainstNpmSpecifier,
+}
+
+impl ResolveUrlOrFilePathError {
+  pub fn is_host_not_allowed(&self) -> bool {
+    matches!(self, Self::Download(err) if err.is_host_not_allowed())
+  }
+
+  pub fn as_untrusted_download(&self) -> Option<&UntrustedDownloadError> {
+    match self {
+      Self::UntrustedDownload(err) => Some(err),
+      Self::Download(err) => err.as_untrusted_download(),
+      _ => None,
+    }
+  }
+}
 
 #[derive(Debug, Clone)]
 pub struct ResolvedFilePathWithBytes {
@@ -33,8 +78,9 @@ pub struct ResolvedFilePathWithBytes {
 }
 
 impl ResolvedFilePathWithBytes {
-  pub fn into_text(self) -> Result<ResolvedFilePathWithText> {
-    let content = String::from_utf8(self.content).with_context(|| format!("Failed converting '{}' to string.", self.source.display()))?;
+  pub fn into_text(self) -> Result<ResolvedFilePathWithText, ResolveUrlOrFilePathError> {
+    let source_display = self.source.display().to_string();
+    let content = String::from_utf8(self.content).map_err(|err| ResolveUrlOrFilePathError::InvalidUtf8 { source_display, err })?;
     Ok(ResolvedFilePathWithText {
       source: self.source,
       content,
@@ -70,7 +116,7 @@ pub async fn resolve_url_or_file_path_to_file_with_cache<TEnvironment: Environme
   base: &PathSource,
   cache_mode: RemoteCacheMode,
   downloader: &Downloader<TEnvironment>,
-) -> Result<ResolvedFilePathWithBytes> {
+) -> Result<ResolvedFilePathWithBytes, ResolveUrlOrFilePathError> {
   let environment = downloader.environment();
   let path_source = resolve_url_or_file_path_to_path_source(url_or_file_path, base, environment)?;
 
@@ -84,7 +130,7 @@ pub async fn resolve_url_or_file_path_to_file_with_cache<TEnvironment: Environme
         content,
       })
     }
-    PathSource::Npm(_) => bail!("Cannot resolve npm specifier as a URL or file path"),
+    PathSource::Npm(_) => Err(ResolveUrlOrFilePathError::NpmSpecifierNotUrlOrFilePath),
   }
 }
 
@@ -103,7 +149,7 @@ async fn resolve_url_to_file_with_cache<TEnvironment: Environment>(
   url: &Url,
   cache_mode: RemoteCacheMode,
   downloader: &Downloader<TEnvironment>,
-) -> Result<ResolvedFilePathWithBytes> {
+) -> Result<ResolvedFilePathWithBytes, ResolveUrlOrFilePathError> {
   let environment = downloader.environment();
   let cache = HttpCache::new(environment.clone(), environment.get_cache_dir().join("remote"));
 
@@ -112,22 +158,25 @@ async fn resolve_url_to_file_with_cache<TEnvironment: Environment>(
   }
 
   if let RemoteCacheMode::CacheOnly { reload } = cache_mode {
-    return Err(if reload && is_url_cached(url, environment) {
-      config_file_reload_error(url.as_str())
-    } else {
-      config_file_not_installed_error(url.as_str())
-    });
+    return Err(
+      if reload && is_url_cached(url, environment) {
+        config_file_reload_error(url.as_str())
+      } else {
+        config_file_not_installed_error(url.as_str())
+      }
+      .into(),
+    );
   }
 
   match download_through_cache(&cache, url, cache_mode, downloader).await {
     Ok(Some(result)) => Ok(result),
-    Ok(None) => bail!("Error downloading {} - 404 Not Found", url),
+    Ok(None) => Err(ResolveUrlOrFilePathError::NotFound { url: url.clone() }),
     Err(err) => match read_cached_chain(&cache, url, |_| true) {
       // one that needs to be allowed (ex. in an editor) isn't a failure to reach the server, so
       // the next check isn't deferred, which would be for the cli too
-      Ok(Some(cached)) if UntrustedDownloadError::find(&err).is_some() => Ok(cached),
+      Ok(Some(cached)) if err.as_untrusted_download().is_some() => Ok(cached),
       // the user chose to not connect to it, so only say so when they ask to
-      Ok(Some(cached)) if HostNotAllowedError::is_in(&err) && cache_mode != RemoteCacheMode::Reload => Ok(cached),
+      Ok(Some(cached)) if err.is_host_not_allowed() && cache_mode != RemoteCacheMode::Reload => Ok(cached),
       Ok(Some(cached)) => {
         log_warn!(
           environment,
@@ -136,7 +185,7 @@ async fn resolve_url_to_file_with_cache<TEnvironment: Environment>(
           url,
           err
         );
-        if !HostNotAllowedError::is_in(&err) {
+        if !err.is_host_not_allowed() {
           defer_next_check(&cache, url);
         }
         Ok(cached)
@@ -157,7 +206,7 @@ fn read_cached_chain<Sys: HttpCacheSys>(
   cache: &HttpCache<Sys>,
   url: &Url,
   is_usable: impl Fn(&SerializedCachedUrlMetadata) -> bool,
-) -> Result<Option<ResolvedFilePathWithBytes>> {
+) -> Result<Option<ResolvedFilePathWithBytes>, ResolveUrlOrFilePathError> {
   let mut current_url = url.clone();
   for _ in 0..=MAX_REDIRECTS {
     let key = cache.cache_item_key(&current_url)?;
@@ -177,7 +226,7 @@ fn read_cached_chain<Sys: HttpCacheSys>(
       content: entry.content,
     }));
   }
-  bail!("Too many redirects for {}", url)
+  Err(ResolveUrlOrFilePathError::TooManyRedirects { url: url.clone() })
 }
 
 /// Refreshes the time of the stale cached responses in the url's chain so the
@@ -215,7 +264,7 @@ async fn download_through_cache<TEnvironment: Environment>(
   url: &Url,
   cache_mode: RemoteCacheMode,
   downloader: &Downloader<TEnvironment>,
-) -> Result<Option<ResolvedFilePathWithBytes>> {
+) -> Result<Option<ResolvedFilePathWithBytes>, ResolveUrlOrFilePathError> {
   let mut current_url = url.clone();
   for i in 0..=MAX_REDIRECTS {
     // a redirect may lead back to a part of the chain that the cache mode uses
@@ -253,7 +302,7 @@ async fn download_through_cache<TEnvironment: Environment>(
 
     if result.not_modified {
       let Some(entry) = cached else {
-        bail!("Error downloading {} - 304 Not Modified without a cached response", current_url);
+        return Err(ResolveUrlOrFilePathError::NotModifiedWithoutCache { url: current_url });
       };
       // the cached response stays current with the headers of the 304 response,
       // and the ones about when the original response was received don't apply
@@ -287,19 +336,23 @@ async fn download_through_cache<TEnvironment: Environment>(
     }));
   }
 
-  bail!("Too many redirects for {}", url)
+  Err(ResolveUrlOrFilePathError::TooManyRedirects { url: url.clone() })
 }
 
-pub async fn fetch_file_or_url_bytes(url_or_file_path: &PathSource, downloader: &Downloader<impl Environment>) -> Result<Vec<u8>> {
+pub async fn fetch_file_or_url_bytes(url_or_file_path: &PathSource, downloader: &Downloader<impl Environment>) -> Result<Vec<u8>, ResolveUrlOrFilePathError> {
   let environment = downloader.environment();
   match url_or_file_path {
     PathSource::Remote(path_source) => Ok(downloader.download_file_err_404(&path_source.url, DownloadOptions::default()).await?.1.content),
     PathSource::Local(path_source) => Ok(environment.read_file_bytes(&path_source.path)?),
-    PathSource::Npm(_) => bail!("Cannot fetch bytes directly for an npm specifier"),
+    PathSource::Npm(_) => Err(ResolveUrlOrFilePathError::CannotFetchNpmSpecifierBytes),
   }
 }
 
-pub fn resolve_url_or_file_path_to_path_source(url_or_file_path: &str, base: &PathSource, environment: &impl Environment) -> Result<PathSource> {
+pub fn resolve_url_or_file_path_to_path_source(
+  url_or_file_path: &str,
+  base: &PathSource,
+  environment: &impl Environment,
+) -> Result<PathSource, ResolveUrlOrFilePathError> {
   if let Some(url) = try_parse_url(url_or_file_path) {
     if url.cannot_be_a_base() {
       // relative url
@@ -312,7 +365,7 @@ pub fn resolve_url_or_file_path_to_path_source(url_or_file_path: &str, base: &Pa
       if url.scheme() == "file" {
         match url.to_file_path() {
           Ok(file_path) => return Ok(PathSource::new_local(canonicalize_allowed_path(&file_path, base, environment)?)),
-          Err(()) => bail!("Problem converting file url `{}` to file path.", url_or_file_path),
+          Err(()) => return Err(ResolveUrlOrFilePathError::FileUrlConversion(url_or_file_path.to_string())),
         }
       }
       return Ok(PathSource::new_remote(url));
@@ -329,7 +382,7 @@ pub fn resolve_url_or_file_path_to_path_source(url_or_file_path: &str, base: &Pa
         };
         return Ok(PathSource::new_local(path));
       }
-      None => bail!("Failed to get home directory path"),
+      None => return Err(ResolveUrlOrFilePathError::NoHomeDir),
     }
   }
 
@@ -339,7 +392,7 @@ pub fn resolve_url_or_file_path_to_path_source(url_or_file_path: &str, base: &Pa
       PathSource::new_remote(url)
     }
     PathSource::Local(local_base) => PathSource::new_local(canonicalize_allowed_path(&local_base.path.join(url_or_file_path), base, environment)?),
-    PathSource::Npm(_) => bail!("Cannot resolve a relative path against an npm specifier"),
+    PathSource::Npm(_) => return Err(ResolveUrlOrFilePathError::RelativePathAgainstNpmSpecifier),
   })
 }
 
@@ -348,7 +401,7 @@ pub fn resolve_url_or_file_path_to_path_source(url_or_file_path: &str, base: &Pa
 /// without asking the user.
 ///
 /// IMPORTANT: It's checked before it's canonicalized because that reads it.
-fn canonicalize_allowed_path(path: &Path, base: &PathSource, environment: &impl Environment) -> Result<CanonicalizedPathBuf> {
+fn canonicalize_allowed_path(path: &Path, base: &PathSource, environment: &impl Environment) -> Result<CanonicalizedPathBuf, ResolveUrlOrFilePathError> {
   // the path is shown to the user when it needs to be allowed, so it's without the current
   // directory components that don't change where it leads (ex. `/project/./plugin.wasm`)
   let path = path.components().collect::<std::path::PathBuf>();
@@ -1089,7 +1142,7 @@ mod tests {
       let Err(err) = resolve_url_or_file_path_to_path_source(specifier, &base, &environment) else {
         panic!("expected an error for {}", specifier);
       };
-      assert!(crate::utils::UntrustedDownloadError::find(&err).is_some(), "{}: {:#}", specifier, err);
+      assert!(err.as_untrusted_download().is_some(), "{}: {:#}", specifier, err);
     }
   }
 }

@@ -1,5 +1,3 @@
-use anyhow::Result;
-use anyhow::anyhow;
 use dprint_core::async_runtime::FutureExt;
 use dprint_core::async_runtime::LocalBoxFuture;
 use dprint_core::async_runtime::async_trait;
@@ -23,6 +21,7 @@ use dprint_core::configuration::ConfigKeyMap;
 use dprint_core::configuration::ConfigurationDiagnostic;
 
 use super::InitializedWasmPluginInstance;
+use super::WasmError;
 use super::WasmHostFormatSender;
 use super::WasmStackOverflowError;
 use super::create_pools_import_object;
@@ -50,7 +49,7 @@ pub struct ThreadWasmPlugin {
 }
 
 impl ThreadWasmPlugin {
-  pub(super) fn create_instance(&self, host_format_sender: WasmHostFormatSender) -> Result<Box<dyn InitializedWasmPluginInstance>> {
+  pub(super) fn create_instance(&self, host_format_sender: WasmHostFormatSender) -> Result<Box<dyn InitializedWasmPluginInstance>, WasmError> {
     let (store, instance) = (self.load_instance)(&self.module, host_format_sender)?;
     create_wasm_plugin_instance(store, instance)
   }
@@ -63,7 +62,7 @@ pub struct WasmPlugin<TEnvironment: Environment> {
 }
 
 impl<TEnvironment: Environment> WasmPlugin<TEnvironment> {
-  pub fn new(module: WasmModule, plugin_info: ReceivedPluginInfo, environment: TEnvironment) -> Result<Self> {
+  pub fn new(module: WasmModule, plugin_info: ReceivedPluginInfo, environment: TEnvironment) -> Self {
     let initializes_on_start = plugin_initializes_on_start(&plugin_info);
     if initializes_on_start {
       log_warn!(
@@ -84,11 +83,11 @@ impl<TEnvironment: Environment> WasmPlugin<TEnvironment> {
         Ok((store, instance))
       }
     });
-    Ok(WasmPlugin {
+    WasmPlugin {
       thread_plugin: Arc::new(ThreadWasmPlugin { module, load_instance }),
       environment,
       plugin_info,
-    })
+    }
   }
 }
 
@@ -106,7 +105,7 @@ impl<TEnvironment: Environment> Plugin for WasmPlugin<TEnvironment> {
     Some(self.thread_plugin.clone())
   }
 
-  async fn initialize(&self) -> Result<Rc<dyn InitializedPlugin>> {
+  async fn initialize(&self) -> Result<Rc<dyn InitializedPlugin>, FormatError> {
     let plugin: Rc<dyn InitializedPlugin> = Rc::new(InitializedWasmPlugin::new(
       self.info().name.clone(),
       self.thread_plugin.clone(),
@@ -137,13 +136,13 @@ struct WasmPluginJobMessage {
 type WasmResponseSender<T> = tokio::sync::oneshot::Sender<T>;
 
 enum WasmPluginMessage {
-  LicenseText(WasmResponseSender<Result<String>>),
-  ResolvedConfig(Arc<FormatConfig>, WasmResponseSender<Result<String>>),
-  CheckConfigUpdates(Arc<CheckConfigUpdatesMessage>, WasmResponseSender<Result<Vec<ConfigChange>>>),
-  FileMatchingInfo(Arc<FormatConfig>, WasmResponseSender<Result<FileMatchingInfo>>),
-  ConfigDiagnostics(Arc<FormatConfig>, WasmResponseSender<Result<Vec<ConfigurationDiagnostic>>>),
+  LicenseText(WasmResponseSender<Result<String, WasmError>>),
+  ResolvedConfig(Arc<FormatConfig>, WasmResponseSender<Result<String, WasmError>>),
+  CheckConfigUpdates(Arc<CheckConfigUpdatesMessage>, WasmResponseSender<Result<Vec<ConfigChange>, WasmError>>),
+  FileMatchingInfo(Arc<FormatConfig>, WasmResponseSender<Result<FileMatchingInfo, WasmError>>),
+  ConfigDiagnostics(Arc<FormatConfig>, WasmResponseSender<Result<Vec<ConfigurationDiagnostic>, WasmError>>),
   FormatRequest(Arc<WasmPluginFormatMessage>, WasmResponseSender<FormatResult>),
-  RunJob(Arc<WasmPluginJobMessage>, WasmResponseSender<Result<()>>),
+  RunJob(Arc<WasmPluginJobMessage>, WasmResponseSender<Result<(), FormatError>>),
 }
 
 type WasmPluginSender = std::sync::mpsc::Sender<WasmPluginMessage>;
@@ -158,7 +157,7 @@ struct WasmPluginSenderWithState {
   instance_state_cell: Rc<RefCell<Option<InstanceState>>>,
 }
 
-type LoadInstanceFn = dyn Fn(&WasmModule, WasmHostFormatSender) -> Result<(Store, WasmInstance)> + Send + Sync;
+type LoadInstanceFn = dyn Fn(&WasmModule, WasmHostFormatSender) -> Result<(Store, WasmInstance), WasmError> + Send + Sync;
 
 pub struct InitializedWasmPlugin<TEnvironment: Environment> {
   name: String,
@@ -201,11 +200,11 @@ impl<TEnvironment: Environment> InitializedWasmPlugin<TEnvironment> {
   async fn with_instance<T>(
     &self,
     instance_state: Option<InstanceState>,
-    action: impl Fn(Rc<WasmPluginSender>) -> LocalBoxFuture<'static, Result<T>>,
-  ) -> Result<T> {
+    action: impl Fn(Rc<WasmPluginSender>) -> LocalBoxFuture<'static, Result<T, FormatError>>,
+  ) -> Result<T, FormatError> {
     let plugin = match self.get_or_create_instance(instance_state.clone()).await {
       Ok(instance) => instance,
-      Err(err) => return Err(CriticalFormatError(FormatError::new(err)).into()),
+      Err(err) => return Err(CriticalFormatError(err).into()),
     };
     let result = action(plugin.sender.clone()).await;
     match result {
@@ -216,12 +215,15 @@ impl<TEnvironment: Environment> InitializedWasmPlugin<TEnvironment> {
       Err(original_err) if is_stack_overflow(&original_err) => {
         // the instance trapped, so it's dropped rather than released, and
         // formatting the file again would only run out of stack again
-        Err(FormatError::new(format!("{} ran out of stack, which happens when the code is nested too deeply.", self.name)).into())
+        Err(FormatError::new(format!(
+          "{} ran out of stack, which happens when the code is nested too deeply.",
+          self.name
+        )))
       }
-      Err(original_err) if crate::plugins::maybe_critical_format_error(&original_err).is_some() => {
+      Err(original_err) if original_err.downcast_ref::<CriticalFormatError>().is_some() => {
         let plugin = match self.get_or_create_instance(instance_state).await {
           Ok(plugin) => plugin,
-          Err(err) => return Err(CriticalFormatError(FormatError::new(err)).into()),
+          Err(err) => return Err(CriticalFormatError(err).into()),
         };
 
         // try again
@@ -231,16 +233,14 @@ impl<TEnvironment: Environment> InitializedWasmPlugin<TEnvironment> {
             self.release_instance(plugin);
             Ok(result)
           }
-          Err(reinitialize_err) if crate::plugins::maybe_critical_format_error(&reinitialize_err).is_some() => Err(
-            CriticalFormatError(FormatError::new(anyhow!(
+          Err(reinitialize_err) if reinitialize_err.downcast_ref::<CriticalFormatError>().is_some() => Err(
+            CriticalFormatError(FormatError::new(format!(
               concat!(
                 "Originally panicked in {}, then failed reinitialize. ",
                 "This may be a bug in the plugin, the dprint cli is out of date, or the ",
                 "plugin is out of date.\nOriginal error: {}\nReinitialize error: {}",
               ),
-              self.name,
-              original_err,
-              reinitialize_err,
+              self.name, original_err, reinitialize_err,
             )))
             .into(),
           ),
@@ -257,7 +257,7 @@ impl<TEnvironment: Environment> InitializedWasmPlugin<TEnvironment> {
     }
   }
 
-  async fn get_or_create_instance(&self, instance_state: Option<InstanceState>) -> Result<WasmPluginSenderWithState> {
+  async fn get_or_create_instance(&self, instance_state: Option<InstanceState>) -> Result<WasmPluginSenderWithState, FormatError> {
     let maybe_instance = self.pending_instances.borrow_mut().pop(); // needs to be on a separate line
     let plugin_sender = match maybe_instance {
       Some(instance) => instance,
@@ -272,7 +272,7 @@ impl<TEnvironment: Environment> InitializedWasmPlugin<TEnvironment> {
     self.pending_instances.borrow_mut().push(plugin_sender);
   }
 
-  async fn create_instance(&self) -> Result<WasmPluginSenderWithState> {
+  async fn create_instance(&self) -> Result<WasmPluginSenderWithState, FormatError> {
     let start_instant = Instant::now();
     log_debug!(self.environment, "Creating instance of {}", self.name);
 
@@ -302,7 +302,7 @@ impl<TEnvironment: Environment> InitializedWasmPlugin<TEnvironment> {
     });
 
     let (tx, rx) = std::sync::mpsc::channel::<WasmPluginMessage>();
-    let (initialize_tx, initialize_rx) = tokio::sync::oneshot::channel::<Result<(), anyhow::Error>>();
+    let (initialize_tx, initialize_rx) = tokio::sync::oneshot::channel::<Result<(), WasmError>>();
 
     // spawn the wasm instance on a dedicated blocking thread to reduce issues.
     // the runtime gives its blocking threads a large stack (see
@@ -388,7 +388,7 @@ impl<TEnvironment: Environment> InitializedWasmPlugin<TEnvironment> {
     });
 
     // wait for initialization
-    initialize_rx.await??;
+    initialize_rx.await?.map_err(FormatError::new)?;
 
     log_debug!(
       self.environment,
@@ -405,70 +405,72 @@ impl<TEnvironment: Environment> InitializedWasmPlugin<TEnvironment> {
 
 #[async_trait(?Send)]
 impl<TEnvironment: Environment> InitializedPlugin for InitializedWasmPlugin<TEnvironment> {
-  async fn license_text(&self) -> Result<String> {
+  async fn license_text(&self) -> Result<String, FormatError> {
     self
       .with_instance(None, move |plugin_sender| {
         async move {
           let (tx, rx) = tokio::sync::oneshot::channel();
-          plugin_sender.send(WasmPluginMessage::LicenseText(tx))?;
-          rx.await?
+          plugin_sender.send(WasmPluginMessage::LicenseText(tx)).map_err(FormatError::new)?;
+          rx.await?.map_err(FormatError::new)
         }
         .boxed_local()
       })
       .await
   }
 
-  async fn resolved_config(&self, config: Arc<FormatConfig>) -> Result<String> {
-    self
-      .with_instance(None, move |plugin_sender| {
-        let config = config.clone();
-        async move {
-          let (tx, rx) = tokio::sync::oneshot::channel();
-          plugin_sender.send(WasmPluginMessage::ResolvedConfig(config, tx))?;
-          rx.await?
-        }
-        .boxed_local()
-      })
-      .await
-  }
-
-  async fn file_matching_info(&self, config: Arc<FormatConfig>) -> Result<FileMatchingInfo> {
+  async fn resolved_config(&self, config: Arc<FormatConfig>) -> Result<String, FormatError> {
     self
       .with_instance(None, move |plugin_sender| {
         let config = config.clone();
         async move {
           let (tx, rx) = tokio::sync::oneshot::channel();
-          plugin_sender.send(WasmPluginMessage::FileMatchingInfo(config, tx))?;
-          rx.await?
+          plugin_sender.send(WasmPluginMessage::ResolvedConfig(config, tx)).map_err(FormatError::new)?;
+          rx.await?.map_err(FormatError::new)
         }
         .boxed_local()
       })
       .await
   }
 
-  async fn config_diagnostics(&self, config: Arc<FormatConfig>) -> Result<Vec<ConfigurationDiagnostic>> {
+  async fn file_matching_info(&self, config: Arc<FormatConfig>) -> Result<FileMatchingInfo, FormatError> {
     self
       .with_instance(None, move |plugin_sender| {
         let config = config.clone();
         async move {
           let (tx, rx) = tokio::sync::oneshot::channel();
-          plugin_sender.send(WasmPluginMessage::ConfigDiagnostics(config, tx))?;
-          rx.await?
+          plugin_sender.send(WasmPluginMessage::FileMatchingInfo(config, tx)).map_err(FormatError::new)?;
+          rx.await?.map_err(FormatError::new)
         }
         .boxed_local()
       })
       .await
   }
 
-  async fn check_config_updates(&self, message: CheckConfigUpdatesMessage) -> Result<Vec<ConfigChange>> {
+  async fn config_diagnostics(&self, config: Arc<FormatConfig>) -> Result<Vec<ConfigurationDiagnostic>, FormatError> {
+    self
+      .with_instance(None, move |plugin_sender| {
+        let config = config.clone();
+        async move {
+          let (tx, rx) = tokio::sync::oneshot::channel();
+          plugin_sender.send(WasmPluginMessage::ConfigDiagnostics(config, tx)).map_err(FormatError::new)?;
+          rx.await?.map_err(FormatError::new)
+        }
+        .boxed_local()
+      })
+      .await
+  }
+
+  async fn check_config_updates(&self, message: CheckConfigUpdatesMessage) -> Result<Vec<ConfigChange>, FormatError> {
     let message = Arc::new(message);
     self
       .with_instance(None, move |plugin_sender| {
         let message = message.clone();
         async move {
           let (tx, rx) = tokio::sync::oneshot::channel();
-          plugin_sender.send(WasmPluginMessage::CheckConfigUpdates(message, tx))?;
-          rx.await?
+          plugin_sender
+            .send(WasmPluginMessage::CheckConfigUpdates(message, tx))
+            .map_err(FormatError::new)?;
+          rx.await?.map_err(FormatError::new)
         }
         .boxed_local()
       })
@@ -495,20 +497,19 @@ impl<TEnvironment: Environment> InitializedPlugin for InitializedWasmPlugin<TEnv
         let message = message.clone();
         async move {
           let (tx, rx) = tokio::sync::oneshot::channel();
-          plugin_sender.send(WasmPluginMessage::FormatRequest(message, tx))?;
-          rx.await?.map_err(anyhow::Error::from)
+          plugin_sender.send(WasmPluginMessage::FormatRequest(message, tx)).map_err(FormatError::new)?;
+          rx.await?
         }
         .boxed_local()
       })
       .await
-      .map_err(crate::plugins::anyhow_to_format_error)
   }
 
   fn has_format_thread(&self) -> bool {
     true
   }
 
-  async fn run_on_format_thread(&self, request: FormatThreadRequest) -> Result<()> {
+  async fn run_on_format_thread(&self, request: FormatThreadRequest) -> Result<(), FormatError> {
     if request.token.is_cancelled() {
       return Ok(());
     }
@@ -526,7 +527,7 @@ impl<TEnvironment: Environment> InitializedPlugin for InitializedWasmPlugin<TEnv
         let message = message.clone();
         async move {
           let (tx, rx) = tokio::sync::oneshot::channel();
-          plugin_sender.send(WasmPluginMessage::RunJob(message, tx))?;
+          plugin_sender.send(WasmPluginMessage::RunJob(message, tx)).map_err(FormatError::new)?;
           rx.await?
         }
         .boxed_local()
@@ -539,6 +540,8 @@ impl<TEnvironment: Environment> InitializedPlugin for InitializedWasmPlugin<TEnv
   }
 }
 
-fn is_stack_overflow(err: &anyhow::Error) -> bool {
-  crate::plugins::maybe_critical_format_error(err).is_some_and(|critical| critical.0.downcast_ref::<WasmStackOverflowError>().is_some())
+fn is_stack_overflow(err: &FormatError) -> bool {
+  err
+    .downcast_ref::<CriticalFormatError>()
+    .is_some_and(|critical| critical.0.downcast_ref::<WasmStackOverflowError>().is_some())
 }

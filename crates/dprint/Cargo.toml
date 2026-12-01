@@ -14,7 +14,6 @@ description = "Binary for dprint code formatter—a pluggable and configurable c
 # all these deps are pinned because `cargo install dprint` doesn't lock deps
 # without the `--locked` flag so this helps reduce the chance of a dep being
 # released that breaks compiling dprint
-anyhow.workspace = true
 base64 = "=0.22.1"
 clap = "=4.6.7"
 clap_complete = "=4.6.11"
@@ -89,7 +88,6 @@ wasmtime = { version = "=50.0.0", default-features = false, features = [
   "parallel-compilation",
   "runtime",
   "std",
-  "anyhow",
   "demangle",
   "addr2line",
   "gc",
@@ -106,7 +104,6 @@ wasmtime = { version = "=50.0.0", default-features = false, features = [
   "parallel-compilation",
   "runtime",
   "std",
-  "anyhow",
   "demangle",
   "addr2line",
   "gc",

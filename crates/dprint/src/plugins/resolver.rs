@@ -1,6 +1,3 @@
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::bail;
 use dprint_core::async_runtime::future;
 use dprint_core::communication::IdGenerator;
 use dprint_core::plugins::FileMatchingInfo;
@@ -12,6 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::InitializedPlugin;
+use super::implementations::CreatePluginError;
 use super::implementations::WasmModuleCreator;
 use super::implementations::create_plugin;
 use crate::environment::Environment;
@@ -19,13 +17,49 @@ use crate::plugins::AUTO_INSTALL_ENV_VAR_NAME;
 use crate::plugins::AutoInstallPlugins;
 use crate::plugins::Plugin;
 use crate::plugins::PluginCache;
+use crate::plugins::PluginCacheError;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::ReceivedPluginInfo;
 use crate::plugins::ThreadWasmPlugin;
 use crate::utils::AsyncCell;
 use crate::utils::DownloadPolicy;
 use crate::utils::Downloader;
+use crate::utils::HostNotAllowedError;
 use crate::utils::PathSource;
+use crate::utils::UntrustedDownloadError;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ResolvePluginError {
+  #[error(transparent)]
+  Join(#[from] tokio::task::JoinError),
+  #[error(
+    "Cannot reload plugin {display} because {AUTO_INSTALL_ENV_VAR_NAME} prevents installing it automatically. Run `dprint install --reload` to reload it."
+  )]
+  CannotReloadAutoInstall { display: String },
+  #[error("Cannot reload plugin {display}: {err}")]
+  CannotReloadHostNotAllowed { display: String, err: HostNotAllowedError },
+  #[error("Error forgetting plugin {display} from the cache to reload it: {err}")]
+  ForgetForReload { display: String, err: Box<PluginCacheError> },
+  #[error("Error resolving plugin {display}: {err}")]
+  ResolvePlugin { display: String, err: Box<CreatePluginError> },
+  #[error("Error resolving plugin {display} and forgetting from cache: {err}\n{forget_err}")]
+  ResolveAndForget {
+    display: String,
+    err: Box<CreatePluginError>,
+    forget_err: Box<PluginCacheError>,
+  },
+}
+
+impl ResolvePluginError {
+  pub fn as_untrusted_download(&self) -> Option<&UntrustedDownloadError> {
+    match self {
+      Self::ForgetForReload { err, .. } => err.as_untrusted_download(),
+      Self::ResolvePlugin { err, .. } => err.as_untrusted_download(),
+      Self::ResolveAndForget { err, forget_err, .. } => err.as_untrusted_download().or_else(|| forget_err.as_untrusted_download()),
+      Self::Join(_) | Self::CannotReloadAutoInstall { .. } | Self::CannotReloadHostNotAllowed { .. } => None,
+    }
+  }
+}
 
 pub struct PluginWrapper {
   plugin: Box<dyn Plugin>,
@@ -60,7 +94,7 @@ impl PluginWrapper {
     self.plugin.thread_plugin()
   }
 
-  pub async fn initialize(&self) -> Result<Rc<dyn InitializedPlugin>> {
+  pub async fn initialize(&self) -> Result<Rc<dyn InitializedPlugin>, dprint_core::plugins::FormatError> {
     self.initialized_plugin.get_or_try_init(|| self.plugin.initialize()).await.cloned()
   }
 
@@ -147,7 +181,7 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
     FormatConfigId::from_raw(self.next_config_id.next() + 1)
   }
 
-  pub async fn resolve_plugins(self: &Rc<Self>, plugin_references: Vec<PluginSourceReference>) -> Result<Vec<Rc<PluginWrapper>>> {
+  pub async fn resolve_plugins(self: &Rc<Self>, plugin_references: Vec<PluginSourceReference>) -> Result<Vec<Rc<PluginWrapper>>, ResolvePluginError> {
     let handles = plugin_references
       .into_iter()
       .map(|plugin_ref| {
@@ -174,13 +208,13 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
     specifier: &crate::utils::NpmSpecifier,
     path_was_explicit: bool,
     base_dir: Option<&crate::environment::CanonicalizedPathBuf>,
-  ) -> Result<crate::plugins::NpmAddResolution> {
+  ) -> Result<crate::plugins::NpmAddResolution, PluginCacheError> {
     self.plugin_cache.resolve_npm_for_add(specifier, path_was_explicit, base_dir).await
   }
 
   /// Downloads a remote plugin for `dprint add`, computes its checksum, and
   /// warms the cache. See [`PluginCache::resolve_remote_for_add`].
-  pub async fn resolve_remote_for_add(&self, plugin_reference: &PluginSourceReference) -> Result<String> {
+  pub async fn resolve_remote_for_add(&self, plugin_reference: &PluginSourceReference) -> Result<String, PluginCacheError> {
     self.plugin_cache.resolve_remote_for_add(plugin_reference).await
   }
 
@@ -204,7 +238,12 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
     self.plugin_cache.get_last_file_matching_info(plugin_reference, config)
   }
 
-  pub async fn store_file_matching_info(&self, plugin_reference: &PluginSourceReference, config: &str, file_matching: &FileMatchingInfo) -> Result<()> {
+  pub async fn store_file_matching_info(
+    &self,
+    plugin_reference: &PluginSourceReference,
+    config: &str,
+    file_matching: &FileMatchingInfo,
+  ) -> Result<(), PluginCacheError> {
     self.plugin_cache.store_file_matching_info(plugin_reference, config, file_matching).await
   }
 
@@ -257,7 +296,7 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
     downloads
   }
 
-  pub async fn resolve_plugin(&self, plugin_reference: PluginSourceReference) -> Result<Rc<PluginWrapper>> {
+  pub async fn resolve_plugin(&self, plugin_reference: PluginSourceReference) -> Result<Rc<PluginWrapper>, ResolvePluginError> {
     let cell = {
       let mut mem_cache = self.memory_cache.borrow_mut();
       mem_cache
@@ -268,11 +307,9 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
     cell
       .get_or_try_init(|| async {
         if self.is_reloadable(&plugin_reference) && !self.options.auto_install.allows(&plugin_reference) {
-          bail!(
-            "Cannot reload plugin {} because {} prevents installing it automatically. Run `dprint install --reload` to reload it.",
-            plugin_reference.display(),
-            AUTO_INSTALL_ENV_VAR_NAME,
-          );
+          return Err(ResolvePluginError::CannotReloadAutoInstall {
+            display: plugin_reference.display(),
+          });
         }
         // don't forget what can't be downloaded again
         if self.is_reloadable(&plugin_reference)
@@ -282,14 +319,20 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
             .downloader()
             .allowed_hosts()
             .ensure_allows_url(&source.url)
-            .with_context(|| format!("Cannot reload plugin {}", plugin_reference.display()))?;
+            .map_err(|err| ResolvePluginError::CannotReloadHostNotAllowed {
+              display: plugin_reference.display(),
+              err,
+            })?;
         }
         if self.should_reload(&plugin_reference) {
           self
             .plugin_cache
             .forget(&plugin_reference)
             .await
-            .with_context(|| format!("Error forgetting plugin {} from the cache to reload it", plugin_reference.display()))?;
+            .map_err(|err| ResolvePluginError::ForgetForReload {
+              display: plugin_reference.display(),
+              err: Box::new(err),
+            })?;
         }
         match create_plugin(&self.plugin_cache, self.environment.clone(), &plugin_reference, &self.wasm_module_creator).await {
           Ok(created) => Ok(Rc::new(PluginWrapper {
@@ -299,20 +342,25 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
           Err(err) => {
             // keep what's in the cache when it couldn't be set up again
             if !self.options.auto_install.allows(&plugin_reference) {
-              return Err(err).with_context(|| format!("Error resolving plugin {}", plugin_reference.display()));
+              return Err(ResolvePluginError::ResolvePlugin {
+                display: plugin_reference.display(),
+                err: Box::new(err),
+              });
             }
             match self.plugin_cache.forget(&plugin_reference).await {
               Ok(()) => {}
               Err(inner_err) => {
-                bail!(
-                  "Error resolving plugin {} and forgetting from cache: {:#}\n{:#}",
-                  plugin_reference.display(),
-                  err,
-                  inner_err
-                )
+                return Err(ResolvePluginError::ResolveAndForget {
+                  display: plugin_reference.display(),
+                  err: Box::new(err),
+                  forget_err: Box::new(inner_err),
+                });
               }
             }
-            Err(err).with_context(|| format!("Error resolving plugin {}", plugin_reference.display()))
+            Err(ResolvePluginError::ResolvePlugin {
+              display: plugin_reference.display(),
+              err: Box::new(err),
+            })
           }
         }
       })

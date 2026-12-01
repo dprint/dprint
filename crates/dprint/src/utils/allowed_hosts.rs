@@ -1,6 +1,5 @@
 use std::ffi::OsString;
 
-use anyhow::Result;
 use url::Url;
 
 use super::HostPattern;
@@ -123,15 +122,9 @@ impl AllowedHosts {
 }
 
 /// The error for a request to a host that's not in `DPRINT_ALLOWED_HOSTS`.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct HostNotAllowedError(String);
-
-impl HostNotAllowedError {
-  pub fn is_in(err: &anyhow::Error) -> bool {
-    err.chain().any(|err| err.is::<HostNotAllowedError>())
-  }
-}
 
 /// Displays the url without what may be a secret (ex. the query of a signed url
 /// that was redirected to).
@@ -164,7 +157,6 @@ mod test {
   use crate::utils::Downloader;
   use crate::utils::FileDownloader;
   use crate::utils::NpmrcProxy;
-  use crate::utils::UntrustedDownloadError;
 
   const ENV_VAR: &str = ALLOWED_HOSTS_ENV_VAR_NAME;
   const WASM_URL: &str = "https://plugins.dprint.dev/test-plugin.wasm";
@@ -426,7 +418,7 @@ mod test {
         .await
         .err()
         .unwrap();
-      assert!(HostNotAllowedError::is_in(&err));
+      assert!(err.is_host_not_allowed());
       assert_eq!(environment.remote_file_request_count("https://other.com/a"), 0);
     });
   }
@@ -466,15 +458,15 @@ mod test {
       };
       assert!(download(npm_url).await.is_ok());
       // it's allowed, but isn't trusted
-      assert!(UntrustedDownloadError::find(&download(other_url).await.err().unwrap()).is_some());
+      assert!(download(other_url).await.err().unwrap().as_untrusted_download().is_some());
       // it's trusted, but isn't allowed
       environment.set_env_var(ENV_VAR, Some("example.com"));
-      assert!(HostNotAllowedError::is_in(&download(npm_url).await.err().unwrap()));
+      assert!(download(npm_url).await.err().unwrap().is_host_not_allowed());
       // what's neither isn't something to ask about
       environment.set_env_var(ENV_VAR, Some("registry.npmjs.org"));
       let err = download(other_url).await.err().unwrap();
-      assert!(HostNotAllowedError::is_in(&err));
-      assert!(UntrustedDownloadError::find(&err).is_none());
+      assert!(err.is_host_not_allowed());
+      assert!(err.as_untrusted_download().is_none());
     });
   }
 

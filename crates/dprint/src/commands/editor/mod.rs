@@ -1,16 +1,16 @@
-use anyhow::Result;
-use anyhow::anyhow;
 use dprint_core::communication::IdGenerator;
 use dprint_core::communication::MessageReader;
 use dprint_core::communication::MessageWriter;
 use dprint_core::communication::RcIdStore;
 use dprint_core::communication::SingleThreadMessageWriter;
+use dprint_core::plugins::FormatError;
 use dprint_core::plugins::HostFormatRequest;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use dprint_core::plugins::process::start_parent_process_checker_task;
@@ -19,12 +19,14 @@ mod messages;
 
 use crate::arg_parser::CliArgs;
 use crate::arg_parser::EditorServiceSubCommand;
+use crate::configuration::ResolveConfigError;
 use crate::configuration::ResolvedConfig;
 use crate::configuration::resolve_config_from_args;
 use crate::environment::Environment;
 use crate::format::EnsureStableFormat;
 use crate::plugins::PluginResolver;
 use crate::resolution::PluginsScope;
+use crate::resolution::ResolvePluginsError;
 use crate::resolution::get_plugins_scope_from_args;
 use crate::resolution::resolve_plugins_scope;
 use crate::utils::Semaphore;
@@ -33,11 +35,31 @@ use self::messages::EditorMessage;
 use self::messages::EditorMessageBody;
 use self::messages::FormatEditorMessageBody;
 
+#[derive(Debug, Error)]
+pub enum EditorInfoError {
+  #[error(transparent)]
+  ResolvePlugins(#[from] ResolvePluginsError),
+  #[error(transparent)]
+  ResolveConfig(#[from] ResolveConfigError),
+  #[error(transparent)]
+  Format(#[from] FormatError),
+  #[error(transparent)]
+  Serialize(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Error)]
+enum EditorServiceConfigError {
+  #[error(transparent)]
+  ResolveConfig(#[from] ResolveConfigError),
+  #[error(transparent)]
+  ResolvePlugins(#[from] ResolvePluginsError),
+}
+
 pub async fn output_editor_info<TEnvironment: Environment>(
   args: &CliArgs,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> Result<()> {
+) -> Result<(), EditorInfoError> {
   #[derive(serde::Serialize)]
   #[serde(rename_all = "camelCase")]
   struct EditorInfo {
@@ -101,7 +123,7 @@ pub async fn run_editor_service<TEnvironment: Environment>(
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
   editor_service_cmd: &EditorServiceSubCommand,
-) -> Result<()> {
+) {
   // poll for the existence of the parent process and terminate this process when that process no longer exists
   start_parent_process_checker_task(editor_service_cmd.parent_pid);
 
@@ -164,7 +186,7 @@ impl<'a, TEnvironment: Environment> EditorService<'a, TEnvironment> {
     }
   }
 
-  pub async fn run(&mut self) -> Result<()> {
+  pub async fn run(&mut self) {
     let environment = self.environment.clone();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<EditorMessage>();
     dprint_core::async_runtime::spawn_blocking(move || {
@@ -204,19 +226,19 @@ impl<'a, TEnvironment: Environment> EditorService<'a, TEnvironment> {
           EditorMessageBody::Success(_message_id) => {}
           EditorMessageBody::Error(_message_id, _data) => {}
           EditorMessageBody::Close => {
-            handle_message(&context, message.id, || Ok(EditorMessageBody::Success(message.id)));
+            send_response_body(&context, EditorMessageBody::Success(message.id));
             // the process exits once this returns
             context.writer.flush().await;
             return;
           }
           EditorMessageBody::IsAlive => {
-            handle_message(&context, message.id, || Ok(EditorMessageBody::Success(message.id)));
+            send_response_body(&context, EditorMessageBody::Success(message.id));
           }
           EditorMessageBody::CanFormat(path) => {
             let _ = config_message_tx.send(ConfigMessage::CanFormat(message.id, path));
           }
           EditorMessageBody::CanFormatResponse(_, _) => {
-            send_error_response(&context, message.id, anyhow!("CLI cannot handle a CanFormatResponse message."));
+            send_error_response(&context, message.id, "CLI cannot handle a CanFormatResponse message.");
           }
           EditorMessageBody::Format(body) => {
             // store this now so the format can be cancelled while it's waiting to be handled
@@ -225,7 +247,7 @@ impl<'a, TEnvironment: Environment> EditorService<'a, TEnvironment> {
             let _ = config_message_tx.send(ConfigMessage::Format(message.id, body, token));
           }
           EditorMessageBody::FormatResponse(_, _) => {
-            send_error_response(&context, message.id, anyhow!("CLI cannot handle a FormatResponse message."));
+            send_error_response(&context, message.id, "CLI cannot handle a FormatResponse message.");
           }
           EditorMessageBody::CancelFormat(message_id) => {
             if let Some(token) = context.cancellation_tokens.take(message_id) {
@@ -235,7 +257,7 @@ impl<'a, TEnvironment: Environment> EditorService<'a, TEnvironment> {
             }
           }
           EditorMessageBody::Unknown(message_kind, _) => {
-            send_error_response(&context, message.id, anyhow!("Unknown message with kind: {}", message_kind));
+            send_error_response(&context, message.id, format_args!("Unknown message with kind: {}", message_kind));
           }
         }
       }
@@ -264,7 +286,6 @@ impl<'a, TEnvironment: Environment> EditorService<'a, TEnvironment> {
       _ = receive_messages => {}
       _ = handle_config_messages => {}
     }
-    Ok(())
   }
 
   async fn format(&mut self, message_id: u32, body: FormatEditorMessageBody, token: Arc<CancellationToken>) {
@@ -290,7 +311,7 @@ impl<'a, TEnvironment: Environment> EditorService<'a, TEnvironment> {
         match serde_json::from_slice(&body.override_config) {
           Ok(config) => config,
           Err(err) => {
-            send_error_response(&self.context, message_id, anyhow!("Error deserializing override config. {:#}", err));
+            send_error_response(&self.context, message_id, format_args!("Error deserializing override config. {:#}", err));
             return;
           }
         }
@@ -324,7 +345,7 @@ impl<'a, TEnvironment: Environment> EditorService<'a, TEnvironment> {
     });
   }
 
-  async fn can_format(&mut self, file_path: &Path) -> Result<bool> {
+  async fn can_format(&mut self, file_path: &Path) -> Result<bool, EditorServiceConfigError> {
     self.ensure_latest_config().await?;
     // canonicalize the file path, then check if it's in the list of file paths.
     let file_path = self
@@ -338,7 +359,7 @@ impl<'a, TEnvironment: Environment> EditorService<'a, TEnvironment> {
     Ok(self.plugins_scope.as_ref().map(|s| s.can_format_for_editor(&file_path, None)).unwrap_or(false))
   }
 
-  async fn ensure_latest_config(&mut self) -> Result<Rc<ResolvedConfig>> {
+  async fn ensure_latest_config(&mut self) -> Result<Rc<ResolvedConfig>, EditorServiceConfigError> {
     let _update_permit = self.config_semaphore.acquire().await;
     let config = Rc::new(resolve_config_from_args(self.args, self.plugin_resolver.downloader()).await?);
 
@@ -352,11 +373,7 @@ impl<'a, TEnvironment: Environment> EditorService<'a, TEnvironment> {
         token.cancel();
         // the editor didn't ask for these to be cancelled, so respond in
         // order to not leave it waiting on them
-        send_error_response(
-          &self.context,
-          message_id,
-          anyhow!("Formatting was cancelled because the configuration changed."),
-        );
+        send_error_response(&self.context, message_id, "Formatting was cancelled because the configuration changed.");
       }
       self.plugin_resolver.clear_and_shutdown_initialized().await;
 
@@ -369,14 +386,14 @@ impl<'a, TEnvironment: Environment> EditorService<'a, TEnvironment> {
   }
 }
 
-fn handle_message(context: &EditorContext, original_message_id: u32, action: impl FnOnce() -> Result<EditorMessageBody>) {
+fn handle_message<E: std::fmt::Display>(context: &EditorContext, original_message_id: u32, action: impl FnOnce() -> Result<EditorMessageBody, E>) {
   match action() {
     Ok(body) => send_response_body(context, body),
     Err(err) => send_error_response(context, original_message_id, err),
   };
 }
 
-fn send_error_response(context: &EditorContext, original_message_id: u32, err: anyhow::Error) {
+fn send_error_response(context: &EditorContext, original_message_id: u32, err: impl std::fmt::Display) {
   let body = EditorMessageBody::Error(original_message_id, format!("{:#}", err).into_bytes());
   send_response_body(context, body)
 }
@@ -393,8 +410,6 @@ fn send_response_body(context: &EditorContext, body: EditorMessageBody) {
 
 #[cfg(test)]
 mod test {
-  use anyhow::Result;
-  use anyhow::anyhow;
   use dprint_core::async_runtime::DropGuardAction;
   use dprint_core::async_runtime::future;
   use dprint_core::communication::IdGenerator;
@@ -484,9 +499,9 @@ mod test {
   }
 
   enum MessageResponseChannel {
-    Success(oneshot::Sender<Result<()>>),
-    Format(oneshot::Sender<Result<Option<Vec<u8>>>>),
-    CanFormat(oneshot::Sender<Result<bool>>),
+    Success(oneshot::Sender<Result<(), String>>),
+    Format(oneshot::Sender<Result<Option<Vec<u8>>, String>>),
+    CanFormat(oneshot::Sender<Result<bool, String>>),
   }
 
   #[derive(Clone)]
@@ -521,17 +536,15 @@ mod test {
       let messages = communicator.messages.clone();
       dprint_core::async_runtime::spawn(async move {
         while let Some(Ok(message)) = rx.recv().await {
-          if let Err(_) = handle_stdout_message(message, &messages) {
-            break;
-          }
+          handle_stdout_message(message, &messages);
         }
       });
 
       communicator
     }
 
-    pub async fn is_alive(&self) -> Result<()> {
-      let (tx, rx) = oneshot::channel::<Result<()>>();
+    pub async fn is_alive(&self) -> Result<(), String> {
+      let (tx, rx) = oneshot::channel::<Result<(), String>>();
 
       self
         .send_message(
@@ -543,8 +556,8 @@ mod test {
         .await
     }
 
-    pub async fn check_file(&self, file_path: impl AsRef<Path>) -> Result<bool> {
-      let (tx, rx) = oneshot::channel::<Result<bool>>();
+    pub async fn check_file(&self, file_path: impl AsRef<Path>) -> Result<bool, String> {
+      let (tx, rx) = oneshot::channel::<Result<bool, String>>();
 
       self
         .send_message(
@@ -564,7 +577,7 @@ mod test {
       override_config: ConfigKeyMap,
       token: CancellationToken,
     ) -> FormatResult {
-      let (tx, rx) = oneshot::channel::<Result<Option<Vec<u8>>>>();
+      let (tx, rx) = oneshot::channel::<Result<Option<Vec<u8>>, String>>();
 
       self
         .send_message(
@@ -579,11 +592,11 @@ mod test {
           Arc::new(token),
         )
         .await
-        .map_err(FormatError::new)
+        .map_err(|err| FormatError::new(std::io::Error::other(err)))
     }
 
-    pub async fn exit(&self) -> Result<()> {
-      let (tx, rx) = oneshot::channel::<Result<()>>();
+    pub async fn exit(&self) -> Result<(), String> {
+      let (tx, rx) = oneshot::channel::<Result<(), String>>();
 
       self
         .send_message(
@@ -599,9 +612,9 @@ mod test {
       &self,
       body: EditorMessageBody,
       response_channel: MessageResponseChannel,
-      receiver: oneshot::Receiver<Result<T>>,
+      receiver: oneshot::Receiver<Result<T, String>>,
       token: Arc<CancellationToken>,
-    ) -> Result<T> {
+    ) -> Result<T, String> {
       let message_id = self.id_generator.next();
       let mut drop_guard = DropGuardAction::new(|| {
         let _ = self.writer.send(EditorMessage {
@@ -611,7 +624,7 @@ mod test {
         self.messages.take(message_id); // clear memory
       });
       self.messages.store(message_id, response_channel);
-      self.writer.send(EditorMessage { id: message_id, body })?;
+      self.writer.send(EditorMessage { id: message_id, body }).map_err(|err| err.to_string())?;
       tokio::select! {
         _ = token.cancelled() => {
           drop(drop_guard); // be explicit
@@ -628,7 +641,7 @@ mod test {
     }
   }
 
-  fn handle_stdout_message(message: EditorMessage, messages: &RcIdStore<MessageResponseChannel>) -> Result<()> {
+  fn handle_stdout_message(message: EditorMessage, messages: &RcIdStore<MessageResponseChannel>) {
     match message.body {
       EditorMessageBody::Success(message_id) => match messages.take(message_id) {
         Some(MessageResponseChannel::Success(channel)) => {
@@ -638,7 +651,7 @@ mod test {
         None => {}
       },
       EditorMessageBody::Error(message_id, data) => {
-        let err = anyhow!("{}", String::from_utf8_lossy(&data));
+        let err = String::from_utf8_lossy(&data).into_owned();
         match messages.take(message_id) {
           Some(MessageResponseChannel::Success(channel)) => {
             let _ignore = channel.send(Err(err));
@@ -668,8 +681,6 @@ mod test {
       },
       _ => unreachable!(),
     }
-
-    Ok(())
   }
 
   #[test]

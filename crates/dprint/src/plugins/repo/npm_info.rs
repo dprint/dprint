@@ -1,21 +1,46 @@
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::bail;
 use jsonc_parser::JsonObject;
 
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
 use crate::plugins::FetchNpmLatestInfo;
+use crate::plugins::MinimumDependencyAgeError;
+use crate::plugins::NpmResolutionError;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::fetch_npm_latest_info;
 use crate::utils::DependencyAgeCutoff;
 use crate::utils::Downloader;
 use crate::utils::NpmSpecifier;
+use crate::utils::ParseNpmSpecifierError;
 use crate::utils::PathSource;
 use crate::utils::PluginKind;
 use crate::utils::parse_npm_specifier;
 use crate::utils::validate_plugin_extension;
 use crate::utils::validate_safe_version;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ResolveNpmPluginError {
+  #[error("Invalid npm package for plugin: {text}: {err}")]
+  InvalidPackage { text: String, err: ParseNpmSpecifierError },
+  #[error("Invalid npm package name for plugin: '{name}'")]
+  InvalidPackageName { name: String },
+  #[error(transparent)]
+  ParseNpmSpecifier(#[from] ParseNpmSpecifierError),
+  #[error(transparent)]
+  NpmResolution(#[from] NpmResolutionError),
+}
+
+impl ResolveNpmPluginError {
+  pub fn as_minimum_dependency_age(&self) -> Option<&MinimumDependencyAgeError> {
+    match self {
+      Self::NpmResolution(err) => err.as_minimum_dependency_age(),
+      _ => None,
+    }
+  }
+
+  pub fn is_minimum_dependency_age(&self) -> bool {
+    self.as_minimum_dependency_age().is_some()
+  }
+}
 
 /// The file within an npm package that holds a process plugin's manifest.
 const NPM_PROCESS_PLUGIN_FILE: &str = "plugin.json";
@@ -77,7 +102,7 @@ impl PluginNpmInfo {
     downloader: &Downloader<impl Environment>,
     plugin_kind: PluginKind,
     options: ResolveNpmLatestOptions,
-  ) -> Result<ResolvedNpmPlugin> {
+  ) -> Result<ResolvedNpmPlugin, ResolveNpmPluginError> {
     let ResolveNpmLatestOptions {
       force_checksum,
       base_dir,
@@ -122,7 +147,7 @@ impl PluginNpmInfo {
   /// same parsing a user-written `npm:` specifier does: it rejects a path that
   /// would escape the package directory and one that doesn't name a plugin
   /// file, so neither reaches the filesystem or a config file unchecked.
-  fn unversioned_specifier(&self, plugin_kind: PluginKind) -> Result<NpmSpecifier> {
+  fn unversioned_specifier(&self, plugin_kind: PluginKind) -> Result<NpmSpecifier, ResolveNpmPluginError> {
     let path = self.path.clone().unwrap_or_else(|| {
       match plugin_kind {
         PluginKind::Wasm => NPM_WASM_PLUGIN_FILE,
@@ -131,11 +156,11 @@ impl PluginNpmInfo {
       .to_string()
     });
     let text = format!("npm:{}/{}", self.name, path);
-    let parsed = parse_npm_specifier(&text).with_context(|| format!("Invalid npm package for plugin: {}", text))?;
+    let parsed = parse_npm_specifier(&text).map_err(|err| ResolveNpmPluginError::InvalidPackage { text: text.clone(), err })?;
     // the name has to survive parsing intact, otherwise it isn't a package name
     // at all (ex. one holding an '@' parses as a version)
     if parsed.specifier.name != self.name || parsed.specifier.version.is_some() {
-      bail!("Invalid npm package name for plugin: '{}'", self.name);
+      return Err(ResolveNpmPluginError::InvalidPackageName { name: self.name.clone() });
     }
     validate_plugin_extension(&parsed.specifier, &text)?;
     Ok(parsed.specifier)

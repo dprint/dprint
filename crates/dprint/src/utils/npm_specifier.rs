@@ -1,7 +1,16 @@
-use anyhow::Result;
-use anyhow::bail;
+use thiserror::Error;
 
 use super::PluginKind;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{0}")]
+pub struct ParseNpmSpecifierError(String);
+
+impl ParseNpmSpecifierError {
+  fn new(message: String) -> Self {
+    Self(message)
+  }
+}
 
 /// The filename within the npm package that contains the plugin.
 const DEFAULT_NPM_PLUGIN_FILE: &str = "plugin.wasm";
@@ -68,13 +77,13 @@ impl NpmSpecifier {
 /// - `npm:@scope/name@version/plugin.json` (registry, process)
 /// - `npm:@scope/name@version/plugin.json@checksum` (registry, process, with checksum)
 /// - `npm:@scope/name@version/plugin.wasm` (registry, explicit wasm)
-pub fn parse_npm_specifier(text: &str) -> Result<ParsedNpmSpecifier> {
+pub fn parse_npm_specifier(text: &str) -> Result<ParsedNpmSpecifier, ParseNpmSpecifierError> {
   let Some(rest) = text.strip_prefix("npm:") else {
-    bail!("Expected npm specifier to start with 'npm:': {}", text);
+    return Err(ParseNpmSpecifierError::new(format!("Expected npm specifier to start with 'npm:': {}", text)));
   };
 
   if rest.is_empty() {
-    bail!("Expected a package name after 'npm:': {}", text);
+    return Err(ParseNpmSpecifierError::new(format!("Expected a package name after 'npm:': {}", text)));
   }
 
   let (name, after_name) = parse_package_name(rest, text)?;
@@ -109,7 +118,7 @@ pub fn parse_npm_specifier(text: &str) -> Result<ParsedNpmSpecifier> {
   // split version from the rest — version ends at '/' (path) or '@' (checksum) or end
   let (version, remainder) = split_version(after_at);
   if version.is_empty() {
-    bail!("Expected a version after '@' in npm specifier: {}", text);
+    return Err(ParseNpmSpecifierError::new(format!("Expected a version after '@' in npm specifier: {}", text)));
   }
   validate_safe_version(version, text)?;
 
@@ -142,7 +151,7 @@ pub fn parse_npm_specifier(text: &str) -> Result<ParsedNpmSpecifier> {
   if let Some(checksum) = remainder.strip_prefix('@') {
     // version followed by checksum (no path): npm:@scope/name@version@checksum
     if checksum.is_empty() {
-      bail!("Expected a checksum after '@' in npm specifier: {}", text);
+      return Err(ParseNpmSpecifierError::new(format!("Expected a checksum after '@' in npm specifier: {}", text)));
     }
     return Ok(ParsedNpmSpecifier {
       specifier: NpmSpecifier {
@@ -155,7 +164,10 @@ pub fn parse_npm_specifier(text: &str) -> Result<ParsedNpmSpecifier> {
     });
   }
 
-  bail!("Unexpected characters after version in npm specifier: {}", text);
+  Err(ParseNpmSpecifierError::new(format!(
+    "Unexpected characters after version in npm specifier: {}",
+    text
+  )))
 }
 
 /// Splits a version string from the remainder. Version ends at '/' or '@'.
@@ -174,18 +186,27 @@ fn split_version(s: &str) -> (&str, &str) {
 /// file in a per-platform npm package — typically a bare binary name).
 /// Callers that need a plugin file specifically validate the extension
 /// themselves via `validate_plugin_extension`.
-fn parse_path_and_checksum(s: &str, original: &str) -> Result<(String, Option<String>)> {
+fn parse_path_and_checksum(s: &str, original: &str) -> Result<(String, Option<String>), ParseNpmSpecifierError> {
   if s.is_empty() {
-    bail!("Expected a plugin filename after '/' in npm specifier: {}", original);
+    return Err(ParseNpmSpecifierError::new(format!(
+      "Expected a plugin filename after '/' in npm specifier: {}",
+      original
+    )));
   }
   let (path, checksum) = if let Some(at_idx) = s.find('@') {
     let path = &s[..at_idx];
     let checksum = &s[at_idx + 1..];
     if path.is_empty() {
-      bail!("Expected a plugin filename after '/' in npm specifier: {}", original);
+      return Err(ParseNpmSpecifierError::new(format!(
+        "Expected a plugin filename after '/' in npm specifier: {}",
+        original
+      )));
     }
     if checksum.is_empty() {
-      bail!("Expected a checksum after '@' in npm specifier: {}", original);
+      return Err(ParseNpmSpecifierError::new(format!(
+        "Expected a checksum after '@' in npm specifier: {}",
+        original
+      )));
     }
     (path, Some(checksum.to_string()))
   } else {
@@ -202,27 +223,38 @@ fn parse_path_and_checksum(s: &str, original: &str) -> Result<(String, Option<St
 /// execute files outside that base. Backslashes are rejected outright since
 /// they're path separators on Windows but not on POSIX, so a `/`-only
 /// component check would miss them there.
-fn validate_safe_sub_path(path: &str, original: &str) -> Result<()> {
+fn validate_safe_sub_path(path: &str, original: &str) -> Result<(), ParseNpmSpecifierError> {
   if path.starts_with('/') {
-    bail!("Plugin path in npm specifier must be relative (got '{}'): {}", path, original);
+    return Err(ParseNpmSpecifierError::new(format!(
+      "Plugin path in npm specifier must be relative (got '{}'): {}",
+      path, original
+    )));
   }
   if path.contains('\\') {
-    bail!("Plugin path in npm specifier must not contain backslashes (got '{}'): {}", path, original);
+    return Err(ParseNpmSpecifierError::new(format!(
+      "Plugin path in npm specifier must not contain backslashes (got '{}'): {}",
+      path, original
+    )));
   }
   // a drive letter (ex. `C:/dir/file.json`) replaces the base path when joined on Windows
   if path.contains(':') {
-    bail!("Plugin path in npm specifier must not contain colons (got '{}'): {}", path, original);
+    return Err(ParseNpmSpecifierError::new(format!(
+      "Plugin path in npm specifier must not contain colons (got '{}'): {}",
+      path, original
+    )));
   }
   for segment in path.split('/') {
     if segment.is_empty() {
-      bail!("Plugin path in npm specifier must not contain empty segments (got '{}'): {}", path, original);
+      return Err(ParseNpmSpecifierError::new(format!(
+        "Plugin path in npm specifier must not contain empty segments (got '{}'): {}",
+        path, original
+      )));
     }
     if segment == "." || segment == ".." {
-      bail!(
+      return Err(ParseNpmSpecifierError::new(format!(
         "Plugin path in npm specifier must not contain '.' or '..' segments (got '{}'): {}",
-        path,
-        original
-      );
+        path, original
+      )));
     }
   }
   Ok(())
@@ -239,17 +271,26 @@ fn validate_safe_sub_path(path: &str, original: &str) -> Result<()> {
 /// been through the parser at all, so it has to be checked before it's put in
 /// a [`NpmSpecifier`] — a `/` there would re-parse as a path and change the
 /// plugin's kind.
-pub fn validate_safe_version(version: &str, original: &str) -> Result<()> {
+pub fn validate_safe_version(version: &str, original: &str) -> Result<(), ParseNpmSpecifierError> {
   if version == "." || version == ".." {
-    bail!("Version in npm specifier must not be '.' or '..' (got '{}'): {}", version, original);
+    return Err(ParseNpmSpecifierError::new(format!(
+      "Version in npm specifier must not be '.' or '..' (got '{}'): {}",
+      version, original
+    )));
   }
   // Windows ignores trailing dots in a directory name, so this would be the
   // directory of another version
   if version.ends_with('.') {
-    bail!("Version in npm specifier must not end with '.' (got '{}'): {}", version, original);
+    return Err(ParseNpmSpecifierError::new(format!(
+      "Version in npm specifier must not end with '.' (got '{}'): {}",
+      version, original
+    )));
   }
   if !version.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_' | '~')) {
-    bail!("Version in npm specifier contains invalid characters (got '{}'): {}", version, original);
+    return Err(ParseNpmSpecifierError::new(format!(
+      "Version in npm specifier contains invalid characters (got '{}'): {}",
+      version, original
+    )));
   }
   Ok(())
 }
@@ -267,40 +308,42 @@ const MAX_PACKAGE_NAME_LENGTH: usize = 214;
 /// token to another path of the registry's host, and a `.` at the end of a
 /// directory name is ignored on Windows, which would have it share the cache
 /// directory of another package.
-fn validate_package_name(name: &str, original: &str) -> Result<()> {
+fn validate_package_name(name: &str, original: &str) -> Result<(), ParseNpmSpecifierError> {
   if name.len() > MAX_PACKAGE_NAME_LENGTH {
-    bail!(
+    return Err(ParseNpmSpecifierError::new(format!(
       "Package name in npm specifier must not be longer than {} characters (got '{}'): {}",
-      MAX_PACKAGE_NAME_LENGTH,
-      name,
-      original
-    );
+      MAX_PACKAGE_NAME_LENGTH, name, original
+    )));
   }
   // the parser ends the name at a second `/`, so this is the scope and name
   // of a scoped package or the name of an unscoped one
   for part in name.strip_prefix('@').unwrap_or(name).split('/') {
     if part.is_empty() {
-      bail!(
+      return Err(ParseNpmSpecifierError::new(format!(
         "Package name in npm specifier must not have an empty scope or name (got '{}'): {}",
-        name,
-        original
-      );
+        name, original
+      )));
     }
     if !part
       .chars()
       .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.' | '_'))
     {
-      bail!(
+      return Err(ParseNpmSpecifierError::new(format!(
         "Package name in npm specifier must only contain lowercase letters, digits, '-', '.' and '_' (got '{}'): {}",
-        name,
-        original
-      );
+        name, original
+      )));
     }
     if part.starts_with(['.', '_']) {
-      bail!("Package name in npm specifier must not start with '.' or '_' (got '{}'): {}", name, original);
+      return Err(ParseNpmSpecifierError::new(format!(
+        "Package name in npm specifier must not start with '.' or '_' (got '{}'): {}",
+        name, original
+      )));
     }
     if part.ends_with('.') {
-      bail!("Package name in npm specifier must not end with '.' (got '{}'): {}", name, original);
+      return Err(ParseNpmSpecifierError::new(format!(
+        "Package name in npm specifier must not end with '.' (got '{}'): {}",
+        name, original
+      )));
     }
   }
   Ok(())
@@ -310,13 +353,12 @@ fn validate_package_name(name: &str, original: &str) -> Result<()> {
 /// (case-insensitive). Call this on a parsed `NpmSpecifier` when the
 /// specifier is supposed to identify a top-level plugin (as opposed to an
 /// embedded executable-binary reference inside a process plugin manifest).
-pub fn validate_plugin_extension(specifier: &NpmSpecifier, original: &str) -> Result<()> {
+pub fn validate_plugin_extension(specifier: &NpmSpecifier, original: &str) -> Result<(), ParseNpmSpecifierError> {
   if plugin_kind_from_extension(&specifier.path).is_none() {
-    bail!(
+    return Err(ParseNpmSpecifierError::new(format!(
       "Unsupported plugin file extension in npm specifier '{}': '{}'. Expected '.wasm' or '.json'.",
-      original,
-      specifier.path,
-    );
+      original, specifier.path,
+    )));
   }
   Ok(())
 }
@@ -337,15 +379,18 @@ fn plugin_kind_from_extension(path: &str) -> Option<PluginKind> {
 
 /// Parses the package name from the remainder after `npm:`.
 /// Returns (name, rest_after_name) where rest_after_name starts with '@', '/', or is empty.
-fn parse_package_name<'a>(rest: &'a str, original: &str) -> Result<(String, &'a str)> {
+fn parse_package_name<'a>(rest: &'a str, original: &str) -> Result<(String, &'a str), ParseNpmSpecifierError> {
   if rest.starts_with('@') {
     // scoped package: @scope/name
     let Some(slash_idx) = rest.find('/') else {
-      bail!("Expected '/' after scope in npm specifier: {}", original);
+      return Err(ParseNpmSpecifierError::new(format!("Expected '/' after scope in npm specifier: {}", original)));
     };
     let after_slash = &rest[slash_idx + 1..];
     if after_slash.is_empty() {
-      bail!("Expected a package name after '/' in npm specifier: {}", original);
+      return Err(ParseNpmSpecifierError::new(format!(
+        "Expected a package name after '/' in npm specifier: {}",
+        original
+      )));
     }
     // the name ends at the next '@' or '/' or end of string
     // for scoped packages, the second '/' is the path separator

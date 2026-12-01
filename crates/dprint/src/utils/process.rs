@@ -1,11 +1,21 @@
-use anyhow::Result;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ProcessError {
+  #[error(transparent)]
+  Io(#[from] std::io::Error),
+  #[error(transparent)]
+  Utf8(#[from] std::string::FromUtf8Error),
+  #[error("Error getting process names: {0}")]
+  GetProcessNames(String),
+  #[error("Error: {0}")]
+  CommandFailed(String),
+}
 
 #[cfg(windows)]
-pub fn get_running_pids_by_name(searching_name: &str) -> Result<Vec<u32>> {
+pub fn get_running_pids_by_name(searching_name: &str) -> Result<Vec<u32>, ProcessError> {
   use std::process::Command;
   use std::process::Stdio;
-
-  use anyhow::bail;
 
   let filter = format!("IMAGENAME eq {}.exe", searching_name);
   let output = Command::new("tasklist")
@@ -23,7 +33,7 @@ pub fn get_running_pids_by_name(searching_name: &str) -> Result<Vec<u32>> {
     .stderr(Stdio::piped())
     .output()?;
   if !output.status.success() {
-    bail!("Error getting process names: {}", String::from_utf8(output.stderr)?);
+    return Err(ProcessError::GetProcessNames(String::from_utf8(output.stderr)?));
   }
   let stdout = String::from_utf8(output.stdout)?;
   let lines = stdout.lines();
@@ -36,11 +46,9 @@ pub fn get_running_pids_by_name(searching_name: &str) -> Result<Vec<u32>> {
 }
 
 #[cfg(not(windows))]
-pub fn get_running_pids_by_name(searching_name: &str) -> Result<Vec<u32>> {
+pub fn get_running_pids_by_name(searching_name: &str) -> Result<Vec<u32>, ProcessError> {
   use std::process::Command;
   use std::process::Stdio;
-
-  use anyhow::bail;
 
   let output = Command::new("ps")
     .args([
@@ -51,7 +59,7 @@ pub fn get_running_pids_by_name(searching_name: &str) -> Result<Vec<u32>> {
     .stderr(Stdio::piped())
     .output()?;
   if !output.status.success() {
-    bail!("Error getting process names: {}", String::from_utf8(output.stderr)?);
+    return Err(ProcessError::GetProcessNames(String::from_utf8(output.stderr)?));
   }
   let stdout = String::from_utf8(output.stdout)?;
   let lines = stdout.lines();
@@ -74,22 +82,20 @@ pub fn get_running_pids_by_name(searching_name: &str) -> Result<Vec<u32>> {
 }
 
 #[cfg(windows)]
-pub fn kill_process_by_id(pid: u32) -> Result<()> {
+pub fn kill_process_by_id(pid: u32) -> Result<(), ProcessError> {
   let pid_string = pid.to_string();
   run_command(vec!["taskkill", "/F", "/PID", pid_string.as_str()])
 }
 
 #[cfg(not(windows))]
-pub fn kill_process_by_id(pid: u32) -> Result<()> {
+pub fn kill_process_by_id(pid: u32) -> Result<(), ProcessError> {
   let pid_string = pid.to_string();
   run_command(vec!["kill", pid_string.as_str()])
 }
 
-fn run_command(mut command: Vec<&str>) -> Result<()> {
+fn run_command(mut command: Vec<&str>) -> Result<(), ProcessError> {
   use std::process::Command;
   use std::process::Stdio;
-
-  use anyhow::bail;
 
   let output = Command::new(command.remove(0))
     .args(command)
@@ -97,7 +103,7 @@ fn run_command(mut command: Vec<&str>) -> Result<()> {
     .stderr(Stdio::piped())
     .output()?;
   if !output.status.success() {
-    bail!("Error: {}", String::from_utf8(output.stderr)?);
+    return Err(ProcessError::CommandFailed(String::from_utf8(output.stderr)?));
   }
 
   Ok(())

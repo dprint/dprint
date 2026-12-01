@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use anyhow::Result;
 use dprint_core::async_runtime::async_trait;
 use dprint_core::configuration::ConfigKeyMap;
 use dprint_core::configuration::ConfigurationDiagnostic;
@@ -11,7 +10,6 @@ use dprint_core::configuration::GlobalConfiguration;
 use dprint_core::plugins::CancellationToken;
 use dprint_core::plugins::CheckConfigUpdatesMessage;
 use dprint_core::plugins::ConfigChange;
-use dprint_core::plugins::CriticalFormatError;
 use dprint_core::plugins::FileMatchingInfo;
 use dprint_core::plugins::FormatConfigId;
 use dprint_core::plugins::FormatError;
@@ -23,34 +21,12 @@ use dprint_core::plugins::process::HostFormatCallback;
 use crate::plugins::ReceivedPluginInfo;
 use crate::plugins::ThreadWasmPlugin;
 
-/// Looks for a [`CriticalFormatError`] in an `anyhow::Error`, whether it was
-/// stored directly or wrapped in a [`FormatError`].
-pub fn maybe_critical_format_error(err: &anyhow::Error) -> Option<&CriticalFormatError> {
-  if let Some(critical) = err.downcast_ref::<CriticalFormatError>() {
-    Some(critical)
-  } else {
-    err.downcast_ref::<FormatError>().and_then(|err| err.downcast_ref::<CriticalFormatError>())
-  }
-}
-
-/// Converts an `anyhow::Error` into a [`FormatError`] while preserving a
-/// possible [`CriticalFormatError`] so it can still be detected later.
-pub fn anyhow_to_format_error(err: anyhow::Error) -> FormatError {
-  match err.downcast::<FormatError>() {
-    Ok(err) => err,
-    Err(err) => match err.downcast::<CriticalFormatError>() {
-      Ok(critical) => FormatError::from(critical),
-      Err(err) => FormatError::new(err),
-    },
-  }
-}
-
 #[async_trait(?Send)]
 pub trait Plugin: Send + Sync {
   fn info(&self) -> &ReceivedPluginInfo;
 
   /// Initializes the plugin.
-  async fn initialize(&self) -> Result<Rc<dyn InitializedPlugin>>;
+  async fn initialize(&self) -> Result<Rc<dyn InitializedPlugin>, FormatError>;
 
   /// Gets if this is a process plugin.
   fn is_process_plugin(&self) -> bool;
@@ -102,7 +78,7 @@ pub type FormatThreadFormatter<'a> = dyn FnMut(&Path, &[u8], &ConfigKeyMap) -> F
 /// Work to do on the thread the plugin formats on, which is given a way to
 /// format text there. This can be run again when the plugin has to be
 /// restarted (ex. after it panicked).
-pub type FormatThreadJob = Arc<dyn Fn(&mut FormatThreadFormatter) -> Result<()> + Send + Sync>;
+pub type FormatThreadJob = Arc<dyn Fn(&mut FormatThreadFormatter) -> Result<(), FormatError> + Send + Sync>;
 
 pub struct FormatThreadRequest {
   pub config: Arc<FormatConfig>,
@@ -116,23 +92,23 @@ pub struct FormatThreadRequest {
 #[async_trait(?Send)]
 pub trait InitializedPlugin {
   /// Gets the license text
-  async fn license_text(&self) -> Result<String>;
+  async fn license_text(&self) -> Result<String, FormatError>;
   /// Gets the configuration as a collection of key value pairs.
-  async fn resolved_config(&self, config: Arc<FormatConfig>) -> Result<String>;
+  async fn resolved_config(&self, config: Arc<FormatConfig>) -> Result<String, FormatError>;
   /// Gets the configuration's file matching info.
-  async fn file_matching_info(&self, config: Arc<FormatConfig>) -> Result<FileMatchingInfo>;
+  async fn file_matching_info(&self, config: Arc<FormatConfig>) -> Result<FileMatchingInfo, FormatError>;
   /// Gets the configuration diagnostics.
-  async fn config_diagnostics(&self, config: Arc<FormatConfig>) -> Result<Vec<ConfigurationDiagnostic>>;
+  async fn config_diagnostics(&self, config: Arc<FormatConfig>) -> Result<Vec<ConfigurationDiagnostic>, FormatError>;
   /// Checks for any configuration changes based on the provided plugin config.
-  async fn check_config_updates(&self, message: CheckConfigUpdatesMessage) -> Result<Vec<ConfigChange>>;
+  async fn check_config_updates(&self, message: CheckConfigUpdatesMessage) -> Result<Vec<ConfigChange>, FormatError>;
   /// Formats the text in memory based on the file path and file text.
   async fn format_text(&self, format_request: InitializedPluginFormatRequest) -> FormatResult;
   /// Runs the job on the thread the plugin formats on, which saves going to
   /// that thread and back for each step when the job does more than format
   /// (ex. reading the file). This errors when the plugin doesn't have a thread
   /// like that (see `has_format_thread`).
-  async fn run_on_format_thread(&self, _request: FormatThreadRequest) -> Result<()> {
-    anyhow::bail!("The plugin doesn't format on a thread of its own.")
+  async fn run_on_format_thread(&self, _request: FormatThreadRequest) -> Result<(), FormatError> {
+    Err(FormatError::new("The plugin doesn't format on a thread of its own."))
   }
   /// Whether the plugin formats on a thread of its own, which jobs can be run on
   /// (see `run_on_format_thread`).
@@ -207,7 +183,7 @@ impl Plugin for TestPlugin {
     self.is_process_plugin
   }
 
-  async fn initialize(&self) -> Result<Rc<dyn InitializedPlugin>> {
+  async fn initialize(&self) -> Result<Rc<dyn InitializedPlugin>, FormatError> {
     let test_plugin: Rc<dyn InitializedPlugin> = Rc::new(self.initialized_test_plugin.clone());
     Ok(test_plugin)
   }
@@ -220,23 +196,23 @@ pub struct InitializedTestPlugin(FileMatchingInfo);
 #[cfg(test)]
 #[async_trait(?Send)]
 impl InitializedPlugin for InitializedTestPlugin {
-  async fn license_text(&self) -> Result<String> {
+  async fn license_text(&self) -> Result<String, FormatError> {
     Ok(String::from("License Text"))
   }
 
-  async fn resolved_config(&self, _config: Arc<FormatConfig>) -> Result<String> {
+  async fn resolved_config(&self, _config: Arc<FormatConfig>) -> Result<String, FormatError> {
     Ok(String::from("{}"))
   }
 
-  async fn file_matching_info(&self, _config: Arc<FormatConfig>) -> Result<FileMatchingInfo> {
+  async fn file_matching_info(&self, _config: Arc<FormatConfig>) -> Result<FileMatchingInfo, FormatError> {
     Ok(self.0.clone())
   }
 
-  async fn config_diagnostics(&self, _config: Arc<FormatConfig>) -> Result<Vec<ConfigurationDiagnostic>> {
+  async fn config_diagnostics(&self, _config: Arc<FormatConfig>) -> Result<Vec<ConfigurationDiagnostic>, FormatError> {
     Ok(vec![])
   }
 
-  async fn check_config_updates(&self, _message: CheckConfigUpdatesMessage) -> Result<Vec<ConfigChange>> {
+  async fn check_config_updates(&self, _message: CheckConfigUpdatesMessage) -> Result<Vec<ConfigChange>, FormatError> {
     Ok(Vec::new())
   }
 

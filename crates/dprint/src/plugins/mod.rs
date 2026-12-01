@@ -24,13 +24,16 @@ pub use types::*;
 
 pub use implementations::ThreadWasmPlugin;
 pub use implementations::WASM_PLUGIN_THREAD_STACK_SIZE;
+pub use implementations::WasmError;
 pub use implementations::compile_wasm;
 pub use implementations::wasm_precompile_compatibility_hash;
 pub use name_resolution::PluginNameResolutionMaps;
 pub use name_resolution::ResolvedPluginNames;
+pub use npm_executable::NpmExecutableError;
 pub use npm_executable::NpmExecutablePackage;
 pub use npm_resolution::FetchNpmLatestInfo;
 pub use npm_resolution::MinimumDependencyAgeError;
+pub use npm_resolution::NpmResolutionError;
 pub use npm_resolution::NpmrcChain;
 pub use npm_resolution::detect_npm_plugin_kind_in_node_modules;
 pub use npm_resolution::ensure_npm_package_extracted;

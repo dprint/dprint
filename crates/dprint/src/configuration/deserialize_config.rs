@@ -1,5 +1,3 @@
-use anyhow::Result;
-use anyhow::bail;
 use dprint_core::configuration::ConfigKeyMap;
 use dprint_core::configuration::ConfigKeyValue;
 use jsonc_parser::JsonArray;
@@ -11,7 +9,58 @@ use super::ConfigMapValue;
 use super::RawPluginConfig;
 use super::RawPluginConfigOverride;
 
-pub fn deserialize_config(config_file_text: &str) -> Result<ConfigMap> {
+#[derive(Debug, thiserror::Error)]
+pub enum DeserializeConfigError {
+  #[error(transparent)]
+  JsonParse(#[from] jsonc_parser::errors::ParseError),
+  #[error(transparent)]
+  ParseInt(#[from] std::num::ParseIntError),
+  #[error("Expected property '{property_name}' with value '{value}' to be convertible to a signed integer. {err}")]
+  InvalidRootInt {
+    property_name: String,
+    value: String,
+    err: std::num::ParseIntError,
+  },
+  #[error("Unexpected null value in root object property '{property_name}'")]
+  UnexpectedRootNull { property_name: String },
+  #[error("The 'locked' property in a plugin configuration must be a boolean.")]
+  InvalidLockedProperty,
+  #[error("The 'associations' array in a plugin configuration must contain only strings.")]
+  InvalidAssociationsArrayItem,
+  #[error("The 'associations' property in a plugin configuration must be a string or an array of strings.")]
+  InvalidAssociationsProperty,
+  #[error("The 'overrides' property in a plugin configuration must be an object or an array of objects.")]
+  InvalidOverridesProperty,
+  #[error("{err} in object property '{parent_prop_name} -> {property_name}'")]
+  PluginObjectProperty {
+    err: Box<DeserializeConfigError>,
+    parent_prop_name: String,
+    property_name: String,
+  },
+  #[error("The 'files' array in a plugin configuration override must contain only strings.")]
+  InvalidOverrideFilesArrayItem,
+  #[error("The 'files' property in a plugin configuration override must be a string or an array of strings.")]
+  InvalidOverrideFilesProperty,
+  #[error("{err} in plugin configuration override property '{key}'")]
+  OverrideProperty { err: Box<DeserializeConfigError>, key: String },
+  #[error("A plugin configuration override must specify a 'files' property.")]
+  MissingOverrideFiles,
+  #[error("A plugin configuration override must specify at least one file pattern.")]
+  EmptyOverrideFiles,
+  #[error("A plugin configuration override must specify at least one configuration property.")]
+  EmptyOverrideProperties,
+  #[error("{err} in array '{parent_prop_name}'")]
+  ArrayItem {
+    err: Box<DeserializeConfigError>,
+    parent_prop_name: String,
+  },
+  #[error("Expected a string")]
+  ExpectedString,
+  #[error("{err} in object property '{key}'")]
+  ObjectProperty { err: Box<DeserializeConfigError>, key: String },
+}
+
+pub fn deserialize_config(config_file_text: &str) -> Result<ConfigMap, DeserializeConfigError> {
   let value = jsonc_parser::parse_to_value(config_file_text, &Default::default())?;
 
   let root_object_node = match value {
@@ -31,15 +80,14 @@ pub fn deserialize_config(config_file_text: &str) -> Result<ConfigMap> {
       JsonValue::Number(value) => ConfigMapValue::from_i32(match value.parse::<i32>() {
         Ok(value) => value,
         Err(err) => {
-          bail!(
-            "Expected property '{}' with value '{}' to be convertible to a signed integer. {}",
+          return Err(DeserializeConfigError::InvalidRootInt {
             property_name,
-            value,
-            err
-          )
+            value: value.to_string(),
+            err,
+          });
         }
       }),
-      JsonValue::Null => bail!("Unexpected null value in root object property '{}'", property_name), // ignore
+      JsonValue::Null => return Err(DeserializeConfigError::UnexpectedRootNull { property_name }), // ignore
     };
     properties.insert(property_name, property_value);
   }
@@ -47,7 +95,7 @@ pub fn deserialize_config(config_file_text: &str) -> Result<ConfigMap> {
   Ok(properties)
 }
 
-pub fn deserialize_config_raw(config_file_text: &str) -> Result<ConfigKeyMap> {
+pub fn deserialize_config_raw(config_file_text: &str) -> Result<ConfigKeyMap, DeserializeConfigError> {
   let value = jsonc_parser::parse_to_value(config_file_text, &Default::default())?;
   let root_object_node = match value {
     Some(JsonValue::Object(obj)) => obj,
@@ -57,7 +105,7 @@ pub fn deserialize_config_raw(config_file_text: &str) -> Result<ConfigKeyMap> {
   object_to_config_key_map(root_object_node)
 }
 
-fn json_obj_to_raw_plugin_config(parent_prop_name: &str, obj: JsonObject) -> Result<RawPluginConfig> {
+fn json_obj_to_raw_plugin_config(parent_prop_name: &str, obj: JsonObject) -> Result<RawPluginConfig, DeserializeConfigError> {
   let mut properties = ConfigKeyMap::new();
   let mut locked = false;
   let mut associations = None;
@@ -71,7 +119,7 @@ fn json_obj_to_raw_plugin_config(parent_prop_name: &str, obj: JsonObject) -> Res
           locked = value;
           continue;
         }
-        _ => bail!("The 'locked' property in a plugin configuration must be a boolean."),
+        _ => return Err(DeserializeConfigError::InvalidLockedProperty),
       }
     }
 
@@ -82,7 +130,7 @@ fn json_obj_to_raw_plugin_config(parent_prop_name: &str, obj: JsonObject) -> Res
           for value in value.into_iter() {
             match value {
               JsonValue::String(value) => items.push(value.into_owned()),
-              _ => bail!("The 'associations' array in a plugin configuration must contain only strings."),
+              _ => return Err(DeserializeConfigError::InvalidAssociationsArrayItem),
             }
           }
           associations = Some(items);
@@ -92,7 +140,7 @@ fn json_obj_to_raw_plugin_config(parent_prop_name: &str, obj: JsonObject) -> Res
           associations = Some(vec![value.into_owned()]);
           continue;
         }
-        _ => bail!("The 'associations' property in a plugin configuration must be a string or an array of strings."),
+        _ => return Err(DeserializeConfigError::InvalidAssociationsProperty),
       }
     }
 
@@ -104,19 +152,25 @@ fn json_obj_to_raw_plugin_config(parent_prop_name: &str, obj: JsonObject) -> Res
           for value in value.into_iter() {
             match value {
               JsonValue::Object(value) => items.push(json_obj_to_raw_plugin_config_override(value)?),
-              _ => bail!("The 'overrides' property in a plugin configuration must be an object or an array of objects."),
+              _ => return Err(DeserializeConfigError::InvalidOverridesProperty),
             }
           }
           items
         }
-        _ => bail!("The 'overrides' property in a plugin configuration must be an object or an array of objects."),
+        _ => return Err(DeserializeConfigError::InvalidOverridesProperty),
       };
       continue;
     }
 
     let property_value = match value_to_plugin_config_key_value(value) {
       Ok(result) => result,
-      Err(err) => bail!("{} in object property '{} -> {}'", err, parent_prop_name, property_name),
+      Err(err) => {
+        return Err(DeserializeConfigError::PluginObjectProperty {
+          err: Box::new(err),
+          parent_prop_name: parent_prop_name.to_string(),
+          property_name,
+        });
+      }
     };
     properties.insert(property_name, property_value);
   }
@@ -129,7 +183,7 @@ fn json_obj_to_raw_plugin_config(parent_prop_name: &str, obj: JsonObject) -> Res
   })
 }
 
-fn json_obj_to_raw_plugin_config_override(obj: JsonObject) -> Result<RawPluginConfigOverride> {
+fn json_obj_to_raw_plugin_config_override(obj: JsonObject) -> Result<RawPluginConfigOverride, DeserializeConfigError> {
   let mut files = None;
   let mut properties = ConfigKeyMap::new();
 
@@ -141,18 +195,18 @@ fn json_obj_to_raw_plugin_config_override(obj: JsonObject) -> Result<RawPluginCo
           for value in value.into_iter() {
             match value {
               JsonValue::String(value) => items.push(value.into_owned()),
-              _ => bail!("The 'files' array in a plugin configuration override must contain only strings."),
+              _ => return Err(DeserializeConfigError::InvalidOverrideFilesArrayItem),
             }
           }
           items
         }
         JsonValue::String(value) => vec![value.into_owned()],
-        _ => bail!("The 'files' property in a plugin configuration override must be a string or an array of strings."),
+        _ => return Err(DeserializeConfigError::InvalidOverrideFilesProperty),
       });
     } else {
       let property_value = match value_to_plugin_config_key_value(value) {
         Ok(result) => result,
-        Err(err) => bail!("{} in plugin configuration override property '{}'", err, key),
+        Err(err) => return Err(DeserializeConfigError::OverrideProperty { err: Box::new(err), key }),
       };
       properties.insert(key, property_value);
     }
@@ -160,25 +214,30 @@ fn json_obj_to_raw_plugin_config_override(obj: JsonObject) -> Result<RawPluginCo
 
   let files = match files {
     Some(files) => files,
-    None => bail!("A plugin configuration override must specify a 'files' property."),
+    None => return Err(DeserializeConfigError::MissingOverrideFiles),
   };
   if files.is_empty() {
-    bail!("A plugin configuration override must specify at least one file pattern.");
+    return Err(DeserializeConfigError::EmptyOverrideFiles);
   }
   if properties.is_empty() {
-    bail!("A plugin configuration override must specify at least one configuration property.");
+    return Err(DeserializeConfigError::EmptyOverrideProperties);
   }
 
   Ok(RawPluginConfigOverride { files, properties })
 }
 
-fn json_array_to_vec(parent_prop_name: &str, array: JsonArray) -> Result<Vec<String>> {
+fn json_array_to_vec(parent_prop_name: &str, array: JsonArray) -> Result<Vec<String>, DeserializeConfigError> {
   let mut elements = Vec::new();
 
   for element in array.into_iter() {
     let value = match value_to_string(element) {
       Ok(result) => result,
-      Err(err) => bail!("{} in array '{}'", err, parent_prop_name),
+      Err(err) => {
+        return Err(DeserializeConfigError::ArrayItem {
+          err: Box::new(err),
+          parent_prop_name: parent_prop_name.to_string(),
+        });
+      }
     };
     elements.push(value);
   }
@@ -186,14 +245,14 @@ fn json_array_to_vec(parent_prop_name: &str, array: JsonArray) -> Result<Vec<Str
   Ok(elements)
 }
 
-fn value_to_string(value: JsonValue) -> Result<String> {
+fn value_to_string(value: JsonValue) -> Result<String, DeserializeConfigError> {
   match value {
     JsonValue::String(value) => Ok(value.into_owned()),
-    _ => bail!("Expected a string"),
+    _ => Err(DeserializeConfigError::ExpectedString),
   }
 }
 
-fn value_to_plugin_config_key_value(value: JsonValue) -> Result<ConfigKeyValue> {
+fn value_to_plugin_config_key_value(value: JsonValue) -> Result<ConfigKeyValue, DeserializeConfigError> {
   Ok(match value {
     JsonValue::Boolean(value) => ConfigKeyValue::Bool(value),
     JsonValue::String(value) => ConfigKeyValue::String(value.into_owned()),
@@ -210,12 +269,12 @@ fn value_to_plugin_config_key_value(value: JsonValue) -> Result<ConfigKeyValue> 
   })
 }
 
-fn object_to_config_key_map(obj: JsonObject) -> Result<ConfigKeyMap> {
+fn object_to_config_key_map(obj: JsonObject) -> Result<ConfigKeyMap, DeserializeConfigError> {
   let mut properties = ConfigKeyMap::new();
   for (key, value) in obj.into_iter() {
     let value = match value_to_plugin_config_key_value(value) {
       Ok(result) => result,
-      Err(err) => bail!("{} in object property '{}'", err, key),
+      Err(err) => return Err(DeserializeConfigError::ObjectProperty { err: Box::new(err), key }),
     };
     properties.insert(key, value);
   }

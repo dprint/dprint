@@ -8,8 +8,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
-use anyhow::bail;
 use deno_tower_lsp::CancellationToken;
 use deno_tower_lsp::LanguageServer;
 use deno_tower_lsp::LspService;
@@ -103,6 +101,7 @@ use self::config_completion::ConfigCompletions;
 use self::config_completion::get_config_file_capabilities;
 use self::config_completion::is_config_uri;
 use self::documents::Documents;
+use self::documents::MissingDocumentError;
 use self::notebook::get_notebook_cell_format_registrations;
 use self::notebook::get_notebook_document_sync_options;
 use self::settings::LspSettings;
@@ -110,7 +109,6 @@ use self::text::LineIndex;
 use self::text::to_lsp_edits;
 use self::untitled::get_untitled_registrations;
 use self::untitled::is_untitled_uri;
-use self::workspace::ApprovalChangedError;
 use self::workspace::ClientKind;
 use self::workspace::ConfigFileChange;
 use self::workspace::ConfigTarget;
@@ -118,9 +116,9 @@ use self::workspace::DocumentInfo;
 use self::workspace::FormatOutcome;
 use self::workspace::FormatRequest;
 use self::workspace::InvalidParamsError;
-use self::workspace::UnsupportedDocumentError;
 use self::workspace::WatchedFileChange;
 use self::workspace::Workspace;
+use self::workspace::WorkspaceError;
 use self::workspace::WorkspaceSettings;
 use self::workspace::is_config_file_path;
 use self::workspace::messages::APPROVAL_CHANGED_ERROR_CODE;
@@ -244,11 +242,37 @@ enum ChannelMessage<TEnvironment: Environment> {
   HasPending(oneshot::Sender<bool>),
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum RunLanguageServerError {
+  #[error("Could not find the home directory for --config {0}")]
+  HomeDirNotFound(String),
+  #[error("Could not convert the file url --config {0} to a path on this system.")]
+  InvalidFileUrl(String),
+  #[error(
+    "dprint lsp --config only supports a local configuration file (a path or a file: url), not {0}. Extend it from a local configuration file instead (ex. \"extends\": \"{0}\")."
+  )]
+  UnsupportedConfigOverride(String),
+  #[error(transparent)]
+  Join(#[from] tokio::task::JoinError),
+}
+
+#[derive(Debug, thiserror::Error)]
+enum GetDocumentError {
+  #[error(transparent)]
+  MissingDocument(#[from] MissingDocumentError),
+  #[error("Cannot format cell of a notebook that is not on the file system: {0}")]
+  NotebookNotOnFileSystem(String),
+  #[error("Cannot format non-file path: {}", .0.display())]
+  NonFilePath(PathBuf),
+  #[error("Cannot format document that is not a file, an untitled document or a cell of an open notebook: {0}")]
+  UnsupportedDocument(String),
+}
+
 pub async fn run_language_server<TEnvironment: Environment>(
   args: &CliArgs,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> anyhow::Result<()> {
+) -> Result<(), RunLanguageServerError> {
   let stdin = tokio::io::stdin();
   let stdout = tokio::io::stdout();
   let (tx, rx) = mpsc::unbounded_channel();
@@ -555,9 +579,9 @@ impl<TEnvironment: Environment> Backend<TEnvironment> {
   /// handler stopped.
   async fn run_method<T: Send + 'static>(
     &self,
-    task: impl FnOnce(Rc<Workspace<TEnvironment>>) -> LocalBoxFuture<'static, Result<T>> + Send + 'static,
+    task: impl FnOnce(Rc<Workspace<TEnvironment>>) -> LocalBoxFuture<'static, Result<T, WorkspaceError>> + Send + 'static,
   ) -> LspResult<T> {
-    self.run(task).await.unwrap_or_else(|| Err(new_server_stopped_error())).map_err(to_lsp_error)
+    self.run(task).await.unwrap_or_else(|| Err(WorkspaceError::ServerStopped)).map_err(to_lsp_error)
   }
 
   fn spawn(&self, task: impl FnOnce(Rc<Workspace<TEnvironment>>) -> LocalBoxFuture<'static, ()> + Send + 'static) {
@@ -663,7 +687,7 @@ impl<TEnvironment: Environment> Backend<TEnvironment> {
     let ranges = match range {
       Some(range) => {
         if let Err(err) = line_index.get_text_range(range) {
-          self.ok_or_log_format_warning::<()>(Err(anyhow::anyhow!("Invalid range for '{}'. {:#}", uri.as_str(), err)));
+          self.ok_or_log_format_warning::<(), _>(Err(format!("Invalid range for '{}'. {:#}", uri.as_str(), err)));
           return None;
         }
         let range = line_index.offset_utf16(range.start)..line_index.offset_utf16(range.end);
@@ -689,7 +713,7 @@ impl<TEnvironment: Environment> Backend<TEnvironment> {
     }
   }
 
-  async fn format_request(&self, request: FormatRequest, token: CancellationToken) -> Result<(FormatOutcome, Option<ConfigFileInfo>)> {
+  async fn format_request(&self, request: FormatRequest, token: CancellationToken) -> Result<(FormatOutcome, Option<ConfigFileInfo>), WorkspaceError> {
     let start_time = std::time::Instant::now();
     let uri = request.document.uri.clone();
     log_debug!(self.environment, "Received format request for {}", uri.as_str());
@@ -698,7 +722,7 @@ impl<TEnvironment: Environment> Backend<TEnvironment> {
     let result = self
       .run(move |workspace| async move { workspace.format(request, &token).await }.boxed_local())
       .await
-      .unwrap_or_else(|| Err(new_server_stopped_error()));
+      .unwrap_or_else(|| Err(WorkspaceError::ServerStopped));
     drop_token.completed();
     log_debug!(
       self.environment,
@@ -721,24 +745,21 @@ impl<TEnvironment: Environment> Backend<TEnvironment> {
 
   /// Gets the document of a language client along with its text and line
   /// index, which fails with the message to log when it can't be formatted.
-  fn get_document(&self, uri: &Uri) -> Result<(DocumentInfo, Arc<String>, Arc<LineIndex>)> {
+  fn get_document(&self, uri: &Uri) -> Result<(DocumentInfo, Arc<String>, Arc<LineIndex>), GetDocumentError> {
     let mut state = self.state.lock();
     let notebook_cell = state.documents.get_notebook_cell(uri);
     if !is_untitled_uri(uri) {
       match &notebook_cell {
         // the cli only formats notebooks on the file system
         Some((notebook_uri, _)) if uri_to_file_path(notebook_uri).is_none() => {
-          bail!("Cannot format cell of a notebook that is not on the file system: {}", uri.as_str());
+          return Err(GetDocumentError::NotebookNotOnFileSystem(uri.as_str().to_string()));
         }
         Some(_) => {}
         None => match uri_to_file_path(uri) {
           // the document is formatted with the config file for its directory
-          Some(file_path) if file_path.parent().is_none() => bail!("Cannot format non-file path: {}", file_path.display()),
+          Some(file_path) if file_path.parent().is_none() => return Err(GetDocumentError::NonFilePath(file_path)),
           Some(_) => {}
-          None => bail!(
-            "Cannot format document that is not a file, an untitled document or a cell of an open notebook: {}",
-            uri.as_str()
-          ),
+          None => return Err(GetDocumentError::UnsupportedDocument(uri.as_str().to_string())),
         },
       }
     }
@@ -762,7 +783,7 @@ impl<TEnvironment: Environment> Backend<TEnvironment> {
 
   /// Gets the value or otherwise logs to stderr and the client why the format
   /// request does nothing, which the client can't tell from the response.
-  fn ok_or_log_format_warning<T>(&self, result: Result<T>) -> Option<T> {
+  fn ok_or_log_format_warning<T, E: std::fmt::Display>(&self, result: Result<T, E>) -> Option<T> {
     match result {
       Ok(value) => Some(value),
       Err(err) => {
@@ -1667,16 +1688,16 @@ pub fn file_path_to_uri(file_path: &Path) -> Option<Uri> {
   url.as_str().parse().ok()
 }
 
-fn to_lsp_error(err: anyhow::Error) -> LspError {
+fn to_lsp_error(err: WorkspaceError) -> LspError {
   let mut data = None;
-  let code = if err.downcast_ref::<InvalidParamsError>().is_some() || err.downcast_ref::<UnsupportedDocumentError>().is_some() {
-    ErrorCode::InvalidParams
-  } else if let Some(err) = err.downcast_ref::<ApprovalChangedError>() {
-    // what needs to be approved changed, which is provided when it's known
-    data = serde_json::to_value(ErrorData::ApprovalChanged { current: err.current.clone() }).ok();
-    ErrorCode::ServerError(APPROVAL_CHANGED_ERROR_CODE)
-  } else {
-    ErrorCode::InternalError
+  let code = match &err {
+    WorkspaceError::InvalidParams(_) | WorkspaceError::UnsupportedDocument(_) => ErrorCode::InvalidParams,
+    WorkspaceError::ApprovalChanged(err) => {
+      // what needs to be approved changed, which is provided when it's known
+      data = serde_json::to_value(ErrorData::ApprovalChanged { current: err.current.clone() }).ok();
+      ErrorCode::ServerError(APPROVAL_CHANGED_ERROR_CODE)
+    }
+    _ => ErrorCode::InternalError,
   };
   LspError {
     code,
@@ -1736,10 +1757,6 @@ fn get_dprint_files(environment: &impl Environment) -> DprintFiles {
     global_config_uri: global_config.and_then(|path: PathBuf| file_path_to_uri(&path)),
     global_config_file_names: GLOBAL_CONFIG_FILE_NAMES.iter().map(|name| name.to_string()).collect(),
   }
-}
-
-fn new_server_stopped_error() -> anyhow::Error {
-  anyhow::anyhow!("The language server stopped.")
 }
 
 fn has_use_global_config_option(options: &FormattingOptions) -> bool {
@@ -1843,16 +1860,12 @@ fn get_workspace_folder_paths(folders: &[WorkspaceFolder]) -> Vec<PathBuf> {
 /// directory), apart from a remote or npm config file not being supported,
 /// because the server watches the config file it was started with and
 /// provides it by its path.
-fn get_config_override_path(environment: &impl Environment, config: &str) -> Result<PathBuf> {
+fn get_config_override_path(environment: &impl Environment, config: &str) -> Result<PathBuf, RunLanguageServerError> {
   match crate::configuration::get_specified_config_path(environment, config) {
     Some(path) => Ok(path),
-    None if config.starts_with("~/") => bail!("Could not find the home directory for --config {}", config),
-    None if crate::configuration::is_file_url(config) => bail!("Could not convert the file url --config {} to a path on this system.", config),
-    None => bail!(
-      "dprint lsp --config only supports a local configuration file (a path or a file: url), not {}. Extend it from a local configuration file instead (ex. \"extends\": \"{}\").",
-      config,
-      config
-    ),
+    None if config.starts_with("~/") => Err(RunLanguageServerError::HomeDirNotFound(config.to_string())),
+    None if crate::configuration::is_file_url(config) => Err(RunLanguageServerError::InvalidFileUrl(config.to_string())),
+    None => Err(RunLanguageServerError::UnsupportedConfigOverride(config.to_string())),
   }
 }
 
@@ -5575,7 +5588,7 @@ mod test {
       async move { selection }.boxed_local()
     }
 
-    fn apply_edit(&self, edit: WorkspaceEdit) -> LocalBoxFuture<'static, Result<()>> {
+    fn apply_edit(&self, edit: WorkspaceEdit) -> LocalBoxFuture<'static, Result<(), client::ApplyEditError>> {
       self.applied_edits.lock().push(edit);
       async move { Ok(()) }.boxed_local()
     }

@@ -1,4 +1,3 @@
-use anyhow::Result;
 use deno_terminal::colors;
 use std::ffi::OsString;
 use std::path::Path;
@@ -12,9 +11,47 @@ use crate::environment::Environment;
 use crate::utils::AncestorPaths;
 use crate::utils::Downloader;
 use crate::utils::PathSource;
+use crate::utils::ResolveUrlOrFilePathError;
 use crate::utils::ResolvedFilePathWithTextRef;
 use crate::utils::UntrustedDownloadError;
 use crate::utils::resolve_url_or_file_path_to_file_with_cache;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ResolveMainConfigPathError {
+  #[error(transparent)]
+  ConfigFileOnAnotherMachine(#[from] ConfigFileOnAnotherMachineError),
+  #[error(transparent)]
+  ResolvePath(#[from] ResolveUrlOrFilePathError),
+  #[error(transparent)]
+  Utf8(#[from] std::string::FromUtf8Error),
+  #[error(transparent)]
+  Io(#[from] std::io::Error),
+  #[error("Could not find global dprint.json file. Create one with `dprint init --global`")]
+  GlobalConfigNotFound,
+  #[error(
+    "Could not find system config directory. \
+    Maybe specify the DPRINT_CONFIG_DIR environment \
+    variable to say where to store the global dprint configuration file: {0}"
+  )]
+  MissingSystemConfigDir(std::io::Error),
+}
+
+impl ResolveMainConfigPathError {
+  pub fn as_config_file_on_another_machine(&self) -> Option<&ConfigFileOnAnotherMachineError> {
+    match self {
+      Self::ConfigFileOnAnotherMachine(err) => Some(err),
+      _ => None,
+    }
+  }
+
+  pub fn as_untrusted_download(&self) -> Option<&UntrustedDownloadError> {
+    match self {
+      Self::ConfigFileOnAnotherMachine(err) => Some(&err.download),
+      Self::ResolvePath(err) => err.as_untrusted_download(),
+      _ => None,
+    }
+  }
+}
 
 pub static POSSIBLE_CONFIG_FILE_NAMES: [&str; 4] = ["dprint.json", "dprint.jsonc", ".dprint.json", ".dprint.jsonc"];
 /// The directory a config file may be put in instead of the directory it
@@ -95,9 +132,9 @@ impl std::error::Error for ConfigFileOnAnotherMachineError {}
 pub async fn resolve_main_config_path_and_bytes<TEnvironment: Environment>(
   args: &CliArgs,
   downloader: &Downloader<TEnvironment>,
-) -> Result<Option<ResolvedConfigPathWithText>> {
+) -> Result<Option<ResolvedConfigPathWithText>, ResolveMainConfigPathError> {
   let environment = downloader.environment();
-  fn get_default_paths(args: &CliArgs, environment: &impl Environment) -> Result<Option<ResolvedConfigPathWithText>> {
+  fn get_default_paths(args: &CliArgs, environment: &impl Environment) -> Result<Option<ResolvedConfigPathWithText>, ResolveMainConfigPathError> {
     let start_search_dir = get_start_search_directory(args, environment)?;
     // a `.config` directory is searched as part of its parent directory
     let start_search_dir = match start_search_dir.parent() {
@@ -188,15 +225,11 @@ pub async fn resolve_main_config_path_and_bytes<TEnvironment: Environment>(
   }
 }
 
-fn resolve_global_config_path_or_error(environment: &impl Environment) -> Result<ResolvedConfigPathWithText> {
+fn resolve_global_config_path_or_error(environment: &impl Environment) -> Result<ResolvedConfigPathWithText, ResolveMainConfigPathError> {
   match resolve_global_config_path_and_text_detail(environment)? {
     ResolveGlobalConfigPathResult::Found(resolved_config_path) => Ok(*resolved_config_path),
-    ResolveGlobalConfigPathResult::NotFound => anyhow::bail!("Could not find global dprint.json file. Create one with `dprint init --global`"),
-    ResolveGlobalConfigPathResult::FailedResolvingSystemDir(err) => Err(anyhow::Error::from(err).context(concat!(
-      "Could not find system config directory. ",
-      "Maybe specify the DPRINT_CONFIG_DIR environment ",
-      "variable to say where to store the global dprint configuration file."
-    ))),
+    ResolveGlobalConfigPathResult::NotFound => Err(ResolveMainConfigPathError::GlobalConfigNotFound),
+    ResolveGlobalConfigPathResult::FailedResolvingSystemDir(err) => Err(ResolveMainConfigPathError::MissingSystemConfigDir(err)),
   }
 }
 
@@ -374,7 +407,10 @@ fn resolve_or_create_folder(environment: &impl Environment, path: impl AsRef<Pat
 /// before it's read because reading it contacts the machine. One on the same
 /// share as the directory is read. It isn't skipped though, because that would
 /// use another config file than the CLI would.
-pub fn get_default_config_file_in_ancestor_directories(environment: &impl Environment, start_dir: &Path) -> Result<Option<ResolvedConfigPathWithText>> {
+pub fn get_default_config_file_in_ancestor_directories(
+  environment: &impl Environment,
+  start_dir: &Path,
+) -> Result<Option<ResolvedConfigPathWithText>, ResolveMainConfigPathError> {
   let ancestor_paths = environment.download_policy().ancestor_paths(start_dir);
   // a `.config` directory is searched as part of its parent directory, which is next, and what's
   // above the root of a share isn't on it (ex. `/net/dprint.json` is a host named `dprint.json`)
@@ -616,7 +652,12 @@ pub fn get_dot_config_file_paths(environment: &impl Environment, dir: &Path) -> 
 /// Gets the config file in the directory, which is the base directory or one
 /// of its ancestors that a config file is looked for in (see
 /// `get_default_config_file_in_ancestor_directories`).
-fn get_config_file_in_dir(dir: &Path, environment: &impl Environment, ancestor_paths: &AncestorPaths, base: &Path) -> Result<Option<(PathBuf, String)>> {
+fn get_config_file_in_dir(
+  dir: &Path,
+  environment: &impl Environment,
+  ancestor_paths: &AncestorPaths,
+  base: &Path,
+) -> Result<Option<(PathBuf, String)>, ResolveMainConfigPathError> {
   // IMPORTANT: Each path is checked before it's looked up because that may contact another machine.
   // Checking it looks it up, so it's only read when that didn't find that it doesn't exist.
   let ensure_allows = |path: &Path, config_path: &Path| {
@@ -932,7 +973,7 @@ mod tests {
     // the test environment can't read what's on another machine, so this is what's asked about
     let find_asked = |dir: &str| {
       let err = find(dir).err()?;
-      let err = err.downcast_ref::<ConfigFileOnAnotherMachineError>()?;
+      let err = err.as_config_file_on_another_machine()?;
       Some((err.config_path.clone(), err.dir.clone(), err.download.download.clone()))
     };
     // the cli reads it

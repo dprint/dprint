@@ -1,9 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 
-use anyhow::Result;
-use anyhow::anyhow;
-use anyhow::bail;
 use jsonc_parser::JsonValue;
 use jsonc_parser::parse_to_value;
 use url::Url;
@@ -13,7 +10,9 @@ use crate::environment::Environment;
 use crate::plugins::PluginNpmInfo;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::ResolveNpmLatestOptions;
+use crate::plugins::ResolveNpmPluginError;
 use crate::plugins::ResolvedNpmPlugin;
+use crate::utils::DownloadError;
 use crate::utils::Downloader;
 use crate::utils::FileDownloader;
 use crate::utils::PathSource;
@@ -21,6 +20,41 @@ use crate::utils::PluginKind;
 use crate::utils::replace_control_chars;
 
 const SCHEMA_VERSION: u8 = 1;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReadUpdateUrlError {
+  #[error(transparent)]
+  Download(#[from] DownloadError),
+  #[error(transparent)]
+  Utf8(#[from] std::string::FromUtf8Error),
+  #[error(transparent)]
+  JsonParse(#[from] jsonc_parser::errors::ParseError),
+  #[error(transparent)]
+  ParseInt(#[from] std::num::ParseIntError),
+  #[error("Expected object in root element.")]
+  ExpectedRootObject,
+  #[error("Could not find schema version.")]
+  MissingSchemaVersion,
+  #[error(
+    "Cannot handle schema version {actual}. Expected {expected}. This might mean your dprint CLI \
+    version is old and isn't able to get the latest information or the registry \
+    needs to update its schema version."
+  )]
+  UnsupportedSchemaVersion { actual: u32, expected: u8 },
+  #[error("Expected to find a version property in the data.")]
+  MissingVersion,
+  #[error("Expected to find a url property in the data.")]
+  MissingUrl,
+}
+
+impl ReadUpdateUrlError {
+  pub fn is_host_not_allowed(&self) -> bool {
+    match self {
+      Self::Download(err) => err.is_host_not_allowed(),
+      _ => false,
+    }
+  }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginUpdateUrlInfo {
@@ -39,12 +73,16 @@ impl PluginUpdateUrlInfo {
   /// Resolves this plugin's npm package from the registry, when it's
   /// distributed on npm. `None` means it isn't, so its url is what belongs in
   /// a config file.
-  pub async fn resolve_npm(&self, downloader: &Downloader<impl Environment>, options: ResolveNpmLatestOptions) -> Option<Result<ResolvedNpmPlugin>> {
+  pub async fn resolve_npm(
+    &self,
+    downloader: &Downloader<impl Environment>,
+    options: ResolveNpmLatestOptions,
+  ) -> Option<Result<ResolvedNpmPlugin, ResolveNpmPluginError>> {
     Some(self.npm.as_ref()?.resolve_latest(downloader, self.plugin_kind(), options).await)
   }
 
   /// The plugin's url as a source reference.
-  pub fn as_source_reference(&self) -> Result<PluginSourceReference> {
+  pub fn as_source_reference(&self) -> Result<PluginSourceReference, url::ParseError> {
     Ok(PluginSourceReference {
       path_source: PathSource::new_remote(Url::parse(&self.url)?),
       checksum: self.checksum.clone(),
@@ -90,7 +128,7 @@ thread_local! {
   static WARNED_DEPRECATED_PLUGINS: RefCell<HashSet<String>> = Default::default();
 }
 
-pub async fn read_update_url(downloader: &impl FileDownloader, url: &Url) -> Result<Option<PluginUpdateUrlInfo>> {
+pub async fn read_update_url(downloader: &impl FileDownloader, url: &Url) -> Result<Option<PluginUpdateUrlInfo>, ReadUpdateUrlError> {
   let info_bytes = match downloader.download_file(url, DownloadOptions::default()).await?.1 {
     Some(result) => result.content,
     None => return Ok(None),
@@ -99,30 +137,23 @@ pub async fn read_update_url(downloader: &impl FileDownloader, url: &Url) -> Res
   let json_value = parse_to_value(&info_text, &Default::default())?;
   let mut obj = match json_value {
     Some(JsonValue::Object(obj)) => obj,
-    _ => bail!("Expected object in root element."),
+    _ => return Err(ReadUpdateUrlError::ExpectedRootObject),
   };
 
   // check schema version
   let schema_version = match obj.take_number("schemaVersion") {
     Some(value) => value.parse::<u32>()?,
-    _ => bail!("Could not find schema version."),
+    _ => return Err(ReadUpdateUrlError::MissingSchemaVersion),
   };
   if schema_version != SCHEMA_VERSION as u32 {
-    bail!(
-      concat!(
-        "Cannot handle schema version {}. Expected {}. This might mean your dprint CLI ",
-        "version is old and isn't able to get the latest information or the registry ",
-        "needs to update its schema version.",
-      ),
-      schema_version,
-      SCHEMA_VERSION
-    );
+    return Err(ReadUpdateUrlError::UnsupportedSchemaVersion {
+      actual: schema_version,
+      expected: SCHEMA_VERSION,
+    });
   }
 
-  let version = obj
-    .take_string("version")
-    .ok_or_else(|| anyhow!("Expected to find a version property in the data."))?;
-  let url = obj.take_string("url").ok_or_else(|| anyhow!("Expected to find a url property in the data."))?;
+  let version = obj.take_string("version").ok_or(ReadUpdateUrlError::MissingVersion)?;
+  let url = obj.take_string("url").ok_or(ReadUpdateUrlError::MissingUrl)?;
   let checksum = obj.take_string("checksum");
   // a malformed `npm` property is ignored (keeping the url) rather than
   // failing the update lookup

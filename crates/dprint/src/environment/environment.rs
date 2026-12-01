@@ -1,4 +1,3 @@
-use anyhow::Result;
 use std::ffi::OsString;
 use std::io;
 use std::io::Read;
@@ -23,14 +22,17 @@ use sys_traits::SystemTimeNow;
 use sys_traits::ThreadSleep;
 
 use crate::plugins::CompilationResult;
+use crate::plugins::WasmError;
 use crate::utils::AllowedRequest;
 use crate::utils::BasicShowConfirmStrategy;
+use crate::utils::DownloadError;
 use crate::utils::DownloadPolicy;
 use crate::utils::FileStat;
 use crate::utils::LogLevel;
 use crate::utils::NpmrcProxy;
 use crate::utils::OutputSink;
 use crate::utils::ProgressBars;
+use crate::utils::PromptError;
 use crate::utils::PromptTerminal;
 use crate::utils::ShowConfirmStrategy;
 
@@ -152,7 +154,7 @@ pub trait UrlDownloader {
   /// A redirect response has a `location` header and empty content.
   ///
   /// This is for `Downloader` to use, which is what decides if it's allowed.
-  async fn send_request(&self, request: &AllowedRequest<'_>) -> Result<Option<DownloadedFile>>;
+  async fn send_request(&self, request: &AllowedRequest<'_>) -> Result<Option<DownloadedFile>, DownloadError>;
 }
 
 // use a macro here so the expression provided is only evaluated when in debug mode
@@ -254,10 +256,10 @@ pub trait Environment:
 
   fn env_var(&self, name: &str) -> Option<OsString>;
 
-  fn get_staged_files(&self) -> Result<Vec<PathBuf>>;
+  fn get_staged_files(&self) -> io::Result<Vec<PathBuf>>;
   /// Resolves the files that have uncommitted changes in the git working
   /// directory: staged, unstaged, and untracked (but not gitignored) files.
-  fn get_dirty_files(&self) -> Result<Vec<PathBuf>>;
+  fn get_dirty_files(&self) -> io::Result<Vec<PathBuf>>;
   /// Resolves the path to git's global excludes file (the `core.excludesFile`
   /// config value, falling back to `$XDG_CONFIG_HOME/git/ignore`). Used only when
   /// global gitignore support is opted into via `DPRINT_GLOBAL_GITIGNORE`. The
@@ -453,24 +455,24 @@ pub trait Environment:
   /// Gets the CLI version
   fn cli_version(&self) -> String;
   fn get_time_secs(&self) -> u64;
-  fn get_selection(&self, prompt_message: &str, item_indent_width: u16, items: &[String]) -> Result<usize>;
+  fn get_selection(&self, prompt_message: &str, item_indent_width: u16, items: &[String]) -> Result<usize, PromptError>;
   /// The terminal that an interactive prompt draws itself on and reads keys
   /// from, which is all a prompt uses of the terminal (ex. see
   /// `show_multi_select`).
   fn prompt_terminal(&self) -> Box<dyn PromptTerminal + '_>;
-  fn confirm(&self, prompt_message: &str, default_value: bool) -> Result<bool> {
+  fn confirm(&self, prompt_message: &str, default_value: bool) -> Result<bool, PromptError> {
     self.confirm_with_strategy(&BasicShowConfirmStrategy {
       prompt: prompt_message,
       default_value,
     })
   }
-  fn confirm_with_strategy(&self, strategy: &dyn ShowConfirmStrategy) -> Result<bool>;
+  fn confirm_with_strategy(&self, strategy: &dyn ShowConfirmStrategy) -> Result<bool, PromptError>;
   fn run_command_get_status(&self, args: Vec<OsString>) -> io::Result<Option<i32>>;
   fn is_ci(&self) -> bool;
   fn is_terminal_interactive(&self) -> bool;
   fn log_level(&self) -> LogLevel;
   fn set_log_level(&self, log_level: LogLevel);
-  fn compile_wasm(&self, wasm_bytes: &[u8]) -> Result<CompilationResult>;
+  fn compile_wasm(&self, wasm_bytes: &[u8]) -> Result<CompilationResult, WasmError>;
   fn wasm_cache_key(&self) -> String;
   /// Returns the current CPU usage as a value from 0-100.
   async fn cpu_usage(&self) -> u8;

@@ -3,8 +3,6 @@
 // The following code is lifted from Deno's codebase.
 // https://github.com/denoland/deno/blob/35f028daf27bb40e86829e7b7cc19aa72a62c0a0/cli/lsp/text.rs
 
-use anyhow::Result;
-use anyhow::bail;
 use deno_tower_lsp::lsp_types as lsp;
 use deno_tower_lsp::lsp_types::TextEdit;
 use dprint_core::plugins::FormatRange;
@@ -15,6 +13,11 @@ use std::time::Duration;
 use std::time::Instant;
 use text_size::TextRange;
 use text_size::TextSize;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+#[error("The start of the range was after its end.")]
+pub struct InvalidRangeError;
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct Utf16Char {
@@ -103,11 +106,11 @@ impl LineIndex {
   }
 
   /// Convert a u16 based range to a u8 TextRange.
-  pub fn get_text_range(&self, range: lsp::Range) -> Result<TextRange> {
+  pub fn get_text_range(&self, range: lsp::Range) -> Result<TextRange, InvalidRangeError> {
     let start = self.offset(range.start);
     let end = self.offset(range.end);
     if start > end {
-      bail!("The start of the range was after its end.")
+      return Err(InvalidRangeError);
     }
     Ok(TextRange::new(start, end))
   }
@@ -600,7 +603,7 @@ mod tests {
 
   #[test]
   fn test_get_text_range_out_of_range() {
-    fn range(index: &LineIndex, start: (u32, u32), end: (u32, u32)) -> Result<(u32, u32)> {
+    fn range(index: &LineIndex, start: (u32, u32), end: (u32, u32)) -> Result<(u32, u32), InvalidRangeError> {
       let range = index.get_text_range(lsp::Range {
         start: lsp::Position {
           line: start.0,

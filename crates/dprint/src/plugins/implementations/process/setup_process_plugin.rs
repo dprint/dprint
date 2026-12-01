@@ -1,5 +1,4 @@
-use anyhow::Result;
-use anyhow::bail;
+use dprint_core::plugins::FormatError;
 use dprint_core::plugins::process::ProcessPluginCommunicator;
 use serde::Deserialize;
 use serde::Serialize;
@@ -7,17 +6,73 @@ use serde_json::Value;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str;
+use thiserror::Error;
 
 use crate::environment::Environment;
 use crate::plugins::implementations::SetupPluginResult;
 use crate::utils::Downloader;
+use crate::utils::ExtractZipError;
 use crate::utils::LogLevel;
 use crate::utils::PathSource;
+use crate::utils::ResolveUrlOrFilePathError;
+use crate::utils::UntrustedDownloadError;
+use crate::utils::VerifyChecksumError;
 use crate::utils::extract_zip;
 use crate::utils::fetch_file_or_url_bytes;
 use crate::utils::fs::get_atomic_path;
 use crate::utils::resolve_url_or_file_path_to_path_source;
 use crate::utils::verify_sha256_checksum;
+
+#[derive(Debug, Error)]
+pub enum ParseProcessPluginFileError {
+  #[error("Error deserializing plugin file: {0}\n\nThis might mean you're using an old version of dprint.")]
+  Deserialize(serde_json::Error),
+  #[error("Expected schema version 2, but found {0}. This may indicate you need to upgrade your CLI version or plugin.")]
+  InvalidSchemaVersion(String),
+  #[error("Unsupported plugin kind: {0}\nOnly process plugins are supported by this version of dprint. Please upgrade your CLI.")]
+  UnsupportedKind(String),
+  #[error(transparent)]
+  Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Error)]
+pub enum GetOsPathError {
+  #[error("Unsupported operating system: {0}")]
+  UnsupportedOs(String),
+  #[error("Unsupported CPU architecture: {arch} ({os})")]
+  UnsupportedArch { arch: String, os: String },
+}
+
+#[derive(Debug, Error)]
+pub enum SetupProcessPluginError {
+  #[error(transparent)]
+  ParsePluginFile(#[from] ParseProcessPluginFileError),
+  #[error(transparent)]
+  GetOsPath(#[from] GetOsPathError),
+  #[error(transparent)]
+  ResolvePath(#[from] ResolveUrlOrFilePathError),
+  #[error(transparent)]
+  ExtractZip(#[from] ExtractZipError),
+  #[error(transparent)]
+  Io(#[from] std::io::Error),
+  #[error(transparent)]
+  Communicator(#[from] FormatError),
+  #[error("Plugin zip file did not contain required executable at: {}", .0.display())]
+  MissingExecutable(PathBuf),
+  #[error(
+    "Invalid checksum found within process plugin's manifest file for '{reference}'. This is likely a bug in the process plugin. Please report it.\n\n{err}"
+  )]
+  InvalidChecksum { reference: String, err: VerifyChecksumError },
+}
+
+impl SetupProcessPluginError {
+  pub fn as_untrusted_download(&self) -> Option<&UntrustedDownloadError> {
+    match self {
+      Self::ResolvePath(err) => err.as_untrusted_download(),
+      _ => None,
+    }
+  }
+}
 
 fn get_plugin_executable_file_name(plugin_name: &str) -> String {
   if cfg!(target_os = "windows") {
@@ -40,7 +95,7 @@ pub async fn setup_process_plugin<TEnvironment: Environment>(
   pre_resolved_executable: Option<crate::plugins::npm_resolution::PreResolvedProcessPluginExecutable>,
   dest_dir_path: &Path,
   downloader: &Downloader<TEnvironment>,
-) -> Result<SetupPluginResult> {
+) -> Result<SetupPluginResult, SetupProcessPluginError> {
   let environment = downloader.environment();
   if let Some(executable) = pre_resolved_executable {
     return start_communicator_and_collect_info(executable.executable_path, None, executable.version, executable.name, environment).await;
@@ -74,7 +129,7 @@ async fn setup_from_zip<TEnvironment: Environment>(
   plugin_version: String,
   zip_bytes: &[u8],
   environment: &TEnvironment,
-) -> Result<SetupPluginResult> {
+) -> Result<SetupPluginResult, SetupProcessPluginError> {
   // stage the extract in a sibling temp dir so a crash mid-extract can't
   // leave the destination half-populated for a future run to mistake as
   // "already set up". Caller's fs_lock prevents a competing setup against
@@ -83,13 +138,13 @@ async fn setup_from_zip<TEnvironment: Environment>(
   environment.mk_dir_all(&temp_dir)?;
   if let Err(err) = extract_zip(&format!("Extracting zip for {}", plugin_name), zip_bytes, &temp_dir, environment) {
     environment.try_remove_dir_all(&temp_dir);
-    return Err(err);
+    return Err(err.into());
   }
   let executable_sub_path = get_plugin_executable_file_name(&plugin_name);
   let temp_executable = temp_dir.join(&executable_sub_path);
   if !environment.path_exists(&temp_executable) {
     environment.try_remove_dir_all(&temp_dir);
-    bail!("Plugin zip file did not contain required executable at: {}", temp_executable.display(),);
+    return Err(SetupProcessPluginError::MissingExecutable(temp_executable));
   }
   // remove any existing directory before moving the staged extract into place.
   // surface a removal failure directly — otherwise the rename below fails with
@@ -113,7 +168,7 @@ async fn start_communicator_and_collect_info<TEnvironment: Environment>(
   plugin_version: String,
   plugin_name: String,
   environment: &TEnvironment,
-) -> Result<SetupPluginResult> {
+) -> Result<SetupPluginResult, SetupProcessPluginError> {
   let executable_path = super::get_test_safe_executable_path(&plugin_version, plugin_executable_file_path.clone(), environment);
   let communicator = ProcessPluginCommunicator::new_with_init(&executable_path, {
     let environment = environment.clone();
@@ -198,21 +253,17 @@ async fn get_plugin_zip_bytes<TEnvironment: Environment>(
   url_or_file_path: &PathSource,
   plugin_file_bytes: &[u8],
   downloader: &Downloader<TEnvironment>,
-) -> Result<ProcessPluginZipBytes> {
+) -> Result<ProcessPluginZipBytes, SetupProcessPluginError> {
   let environment = downloader.environment();
   let plugin_file = parse_process_plugin_file(plugin_file_bytes)?;
   let plugin_path = get_os_path(&plugin_file, environment)?;
   let plugin_zip_path = resolve_url_or_file_path_to_path_source(&plugin_path.reference, &url_or_file_path.parent(), environment)?;
   let plugin_zip_bytes = fetch_file_or_url_bytes(&plugin_zip_path, downloader).await?;
   if let Err(err) = verify_sha256_checksum(&plugin_zip_bytes, &plugin_path.checksum) {
-    bail!(
-      concat!(
-        "Invalid checksum found within process plugin's manifest file for '{}'. This is likely a ",
-        "bug in the process plugin. Please report it.\n\n{:#}",
-      ),
-      plugin_path.reference,
+    return Err(SetupProcessPluginError::InvalidChecksum {
+      reference: plugin_path.reference.clone(),
       err,
-    )
+    });
   }
 
   Ok(ProcessPluginZipBytes {
@@ -222,27 +273,20 @@ async fn get_plugin_zip_bytes<TEnvironment: Environment>(
   })
 }
 
-pub fn parse_process_plugin_file(bytes: &[u8]) -> Result<ProcessPluginFile> {
-  let plugin_file: Value = match serde_json::from_slice(bytes) {
-    Ok(plugin_file) => plugin_file,
-    Err(err) => bail!(
-      "Error deserializing plugin file: {}\n\nThis might mean you're using an old version of dprint.",
-      err
-    ),
-  };
+pub fn parse_process_plugin_file(bytes: &[u8]) -> Result<ProcessPluginFile, ParseProcessPluginFileError> {
+  let plugin_file: Value = serde_json::from_slice(bytes).map_err(ParseProcessPluginFileError::Deserialize)?;
 
   verify_plugin_file(&plugin_file)?;
 
   Ok(serde_json::value::from_value(plugin_file)?)
 }
 
-fn verify_plugin_file(plugin_file: &Value) -> Result<()> {
+fn verify_plugin_file(plugin_file: &Value) -> Result<(), ParseProcessPluginFileError> {
   let schema_version = plugin_file.as_object().and_then(|o| o.get("schemaVersion")).and_then(|v| v.as_u64());
   if schema_version != Some(2) {
-    bail!(
-      "Expected schema version 2, but found {}. This may indicate you need to upgrade your CLI version or plugin.",
-      schema_version.map(|v| v.to_string()).unwrap_or_else(|| "no property".to_string())
-    );
+    return Err(ParseProcessPluginFileError::InvalidSchemaVersion(
+      schema_version.map(|v| v.to_string()).unwrap_or_else(|| "no property".to_string()),
+    ));
   }
 
   let kind = plugin_file.as_object().and_then(|o| o.get("kind")).and_then(|v| v.as_str());
@@ -250,13 +294,13 @@ fn verify_plugin_file(plugin_file: &Value) -> Result<()> {
   if let Some(kind) = kind
     && kind != "process"
   {
-    bail!("Unsupported plugin kind: {kind}\nOnly process plugins are supported by this version of dprint. Please upgrade your CLI.");
+    return Err(ParseProcessPluginFileError::UnsupportedKind(kind.to_string()));
   }
 
   Ok(())
 }
 
-pub fn get_os_path<'a>(plugin_file: &'a ProcessPluginFile, environment: &impl Environment) -> Result<&'a ProcessPluginPath> {
+pub fn get_os_path<'a>(plugin_file: &'a ProcessPluginFile, environment: &impl Environment) -> Result<&'a ProcessPluginPath, GetOsPathError> {
   let arch = environment.cpu_arch();
   let os = environment.os();
   let path = match os.as_str() {
@@ -298,14 +342,14 @@ pub fn get_os_path<'a>(plugin_file: &'a ProcessPluginFile, environment: &impl En
       "aarch64" => plugin_file.windows_aarch64.as_ref().or(plugin_file.windows_x64_64.as_ref()),
       _ => None,
     },
-    _ => bail!("Unsupported operating system: {}", os),
+    _ => return Err(GetOsPathError::UnsupportedOs(os)),
   };
 
   match path {
     Some(path) => Ok(path),
     None => {
       log_debug!(environment, "Plugin File -- {:#?}", plugin_file);
-      bail!("Unsupported CPU architecture: {} ({})", arch, os)
+      Err(GetOsPathError::UnsupportedArch { arch, os })
     }
   }
 }

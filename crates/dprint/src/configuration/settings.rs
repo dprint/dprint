@@ -1,8 +1,5 @@
 use std::path::PathBuf;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::bail;
 use jsonc_parser::cst::CstRootNode;
 use serde::Deserialize;
 
@@ -11,6 +8,24 @@ use crate::utils::HostPattern;
 
 use super::get_init_config_file_text::to_cst_input;
 use super::resolve_global_config_dir_path;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SettingsError {
+  #[error("Could not find the global config directory.")]
+  MissingGlobalConfigDir,
+  #[error("Failed reading {}: {err}", path.display())]
+  Read { path: PathBuf, err: std::io::Error },
+  #[error("Failed parsing {}: {err}", path.display())]
+  Parse { path: PathBuf, err: jsonc_parser::errors::ParseError },
+  #[error("Failed parsing {}: expected an object.", path.display())]
+  ExpectedObject { path: PathBuf },
+  #[error("Failed parsing \"editor\" in {}: expected an object.", path.display())]
+  ExpectedEditorObject { path: PathBuf },
+  #[error("Failed parsing \"editor\" in {}: {err}", path.display())]
+  ParseEditor { path: PathBuf, err: serde_json::Error },
+  #[error("Failed writing {}: {err}", path.display())]
+  Write { path: PathBuf, err: std::io::Error },
+}
 
 /// Name of the file in the global config directory, next to the global config
 /// file, that has the user's settings that aren't formatting configuration.
@@ -116,7 +131,7 @@ pub fn get_settings_file_path(environment: &impl Environment) -> Option<PathBuf>
 /// fails when the file can't be read, isn't an object, or `editor` doesn't
 /// parse (ex. it's `null` or a value has another type), and a property
 /// outside of `editor` is only parsed when it's used (see `Settings`).
-pub fn read_settings(environment: &impl Environment) -> Result<Option<Settings>> {
+pub fn read_settings(environment: &impl Environment) -> Result<Option<Settings>, SettingsError> {
   // nothing is created just to find out there's nothing in it
   let Some(file_path) = get_settings_file_path(environment) else {
     return Ok(None);
@@ -126,23 +141,23 @@ pub fn read_settings(environment: &impl Environment) -> Result<Option<Settings>>
   }
   let text = environment
     .read_file(&file_path)
-    .with_context(|| format!("Failed reading {}", file_path.display()))?;
+    .map_err(|err| SettingsError::Read { path: file_path.clone(), err })?;
   let Some(value) = jsonc_parser::parse_to_serde_value::<Option<serde_json::Value>>(&text, &Default::default())
-    .with_context(|| format!("Failed parsing {}", file_path.display()))?
+    .map_err(|err| SettingsError::Parse { path: file_path.clone(), err })?
   else {
     return Ok(None);
   };
   let unknown_properties = get_unknown_properties(&value);
   let serde_json::Value::Object(mut obj) = value else {
-    bail!("Failed parsing {}: expected an object.", file_path.display());
+    return Err(SettingsError::ExpectedObject { path: file_path });
   };
   // IMPORTANT: Only `editor` is parsed strictly, so a property outside of it that
   // changed its shape in another version of dprint doesn't keep the editors from
   // using it, while a value in it that this version can't parse is never ignored.
   let editor = match obj.remove("editor") {
     // serde would parse an array as the values of the properties in order
-    Some(editor) if !editor.is_object() => bail!("Failed parsing \"editor\" in {}: expected an object.", file_path.display()),
-    Some(editor) => serde_json::from_value::<EditorSettings>(editor).with_context(|| format!("Failed parsing \"editor\" in {}", file_path.display()))?,
+    Some(editor) if !editor.is_object() => return Err(SettingsError::ExpectedEditorObject { path: file_path }),
+    Some(editor) => serde_json::from_value::<EditorSettings>(editor).map_err(|err| SettingsError::ParseEditor { path: file_path, err })?,
     None => Default::default(),
   };
   Ok(Some(Settings {
@@ -155,20 +170,20 @@ pub fn read_settings(environment: &impl Environment) -> Result<Option<Settings>>
 /// Sets a property of the settings at the path of property names, keeping the
 /// rest of the file as it is (ex. its comments) because people edit it too.
 /// Provides the path of the file.
-pub(super) fn set_setting(environment: &impl Environment, property_path: &[&str], value: serde_json::Value) -> Result<PathBuf> {
+pub(super) fn set_setting(environment: &impl Environment, property_path: &[&str], value: serde_json::Value) -> Result<PathBuf, SettingsError> {
   // it's written where every version reads it (see `Settings`)
-  let file_path = get_settings_file_path(environment).context("Could not find the global config directory.")?;
+  let file_path = get_settings_file_path(environment).ok_or(SettingsError::MissingGlobalConfigDir)?;
   if let Some(dir) = file_path.parent() {
     _ = environment.mk_dir_all(dir);
   }
   let text = if environment.path_exists(&file_path) {
     environment
       .read_file(&file_path)
-      .with_context(|| format!("Failed reading {}", file_path.display()))?
+      .map_err(|err| SettingsError::Read { path: file_path.clone(), err })?
   } else {
     String::new()
   };
-  let root = CstRootNode::parse(&text, &Default::default()).with_context(|| format!("Failed parsing {}", file_path.display()))?;
+  let root = CstRootNode::parse(&text, &Default::default()).map_err(|err| SettingsError::Parse { path: file_path.clone(), err })?;
   let (name, parent_names) = property_path.split_last().expect("property path should not be empty");
   let mut obj = root.object_value_or_set();
   for parent_name in parent_names {
@@ -190,7 +205,7 @@ pub(super) fn set_setting(environment: &impl Environment, property_path: &[&str]
   // kept
   environment
     .atomic_write_file_bytes_through_symlinks(&file_path, text.as_bytes())
-    .with_context(|| format!("Failed writing {}", file_path.display()))?;
+    .map_err(|err| SettingsError::Write { path: file_path.clone(), err })?;
   Ok(file_path)
 }
 

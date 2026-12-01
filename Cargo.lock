@@ -864,7 +864,6 @@ dependencies = [
 name = "dprint"
 version = "0.66.1"
 dependencies = [
- "anyhow",
  "base64 0.22.1",
  "clap",
  "clap_complete",
@@ -3604,7 +3603,6 @@ version = "50.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "83d4ac46034b149aed44335595402503094a04e3b70d0cff8c169d83437318b8"
 dependencies = [
- "anyhow",
  "hashbrown 0.17.1",
  "libm",
  "serde",

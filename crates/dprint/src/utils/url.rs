@@ -3,16 +3,18 @@ use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
-use anyhow::bail;
 use deno_terminal::colors;
 use parking_lot::Mutex;
+use thiserror::Error;
 use url::Url;
 
 use self::unsafe_certs::NoCertificateVerification;
 
 use super::AllowedRequest;
+use super::HostNotAllowedError;
 use super::Logger;
+use super::UntrustedDownloadError;
+use super::certs::RootCertStoreLoadError;
 use super::certs::get_root_cert_store;
 use super::logging::ProgressBarStyle;
 use super::logging::ProgressBarsCell;
@@ -35,8 +37,8 @@ pub struct RealUrlDownloader {
 }
 
 impl RealUrlDownloader {
-  pub fn new(progress_bars: ProgressBarsCell, logger: Arc<Logger>, unsafely_ignore_certificates: Option<UnsafelyIgnoreCertificates>) -> Result<Self> {
-    Ok(Self {
+  pub fn new(progress_bars: ProgressBarsCell, logger: Arc<Logger>, unsafely_ignore_certificates: Option<UnsafelyIgnoreCertificates>) -> Self {
+    Self {
       progress_bars,
       client_store: Arc::new(ClientStore {
         clients: Default::default(),
@@ -44,10 +46,10 @@ impl RealUrlDownloader {
         unsafely_ignore_certificates,
       }),
       logger,
-    })
+    }
   }
 
-  pub async fn download(&self, request: &AllowedRequest<'_>) -> Result<Option<DownloadedFile>> {
+  pub async fn download(&self, request: &AllowedRequest<'_>) -> Result<Option<DownloadedFile>, DownloadError> {
     let url = request.url();
     let options = request.options();
     let client = self.get_client(url, request.proxy()).await?;
@@ -57,7 +59,7 @@ impl RealUrlDownloader {
       match self.inner_download(url, options, retry_count, &client).await {
         Ok(result) => return Ok(result),
         // it would be too large again
-        Err(err) if err.is::<DownloadTooLargeError>() => return Err(err),
+        Err(err) if err.is_too_large() => return Err(err),
         Err(err) => {
           if retry_count < max_retries {
             log_debug!(self.logger, "Error downloading {} ({}/{}): {:#}", url, retry_count, max_retries, err);
@@ -70,7 +72,7 @@ impl RealUrlDownloader {
   }
 
   #[cfg(test)]
-  pub fn download_no_retries_for_testing(&self, url: &str) -> Result<Option<Vec<u8>>> {
+  pub fn download_no_retries_for_testing(&self, url: &str) -> Result<Option<Vec<u8>>, DownloadError> {
     let url = Url::parse(url)?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
@@ -79,9 +81,9 @@ impl RealUrlDownloader {
     })
   }
 
-  async fn get_client(&self, url: &Url, proxy: Option<&str>) -> Result<ClientWithProxy> {
+  async fn get_client(&self, url: &Url, proxy: Option<&str>) -> Result<ClientWithProxy, DownloadError> {
     if !matches!(url.scheme(), "https" | "http") {
-      bail!("Not implemented url scheme: {}", url);
+      return Err(DownloadError::NotImplementedScheme { url: url.clone() });
     }
     let proxy = proxy.map(|proxy| proxy.to_string());
     // creating a client is expensive because it loads the certificates
@@ -89,7 +91,13 @@ impl RealUrlDownloader {
     dprint_core::async_runtime::spawn_blocking(move || client_store.get(proxy)).await?
   }
 
-  async fn inner_download(&self, url: &Url, options: DownloadOptions<'_>, retry_count: u8, client: &ClientWithProxy) -> Result<Option<DownloadedFile>> {
+  async fn inner_download(
+    &self,
+    url: &Url,
+    options: DownloadOptions<'_>,
+    retry_count: u8,
+    client: &ClientWithProxy,
+  ) -> Result<Option<DownloadedFile>, DownloadError> {
     let mut request = client.client.get(url.clone()).build()?;
     if options.fail_fast {
       *request.timeout_mut() = Some(FAIL_FAST_TIMEOUT);
@@ -113,7 +121,10 @@ impl RealUrlDownloader {
     let mut resp = match client.client.execute(request).await {
       Ok(resp) => resp,
       Err(err) => {
-        bail!("Error downloading {} - {}", url, get_request_error_message(url, &err, client.proxy.as_deref()))
+        return Err(DownloadError::RequestFailed {
+          url: url.clone(),
+          message: get_request_error_message(url, &err, client.proxy.as_deref()),
+        });
       }
     };
 
@@ -148,7 +159,10 @@ impl RealUrlDownloader {
     }
     if status.is_redirection() {
       if !headers.contains_key("location") {
-        bail!("Error downloading {} - {} without a location to redirect to", url, status.as_u16());
+        return Err(DownloadError::RedirectMissingLocation {
+          url: url.clone(),
+          status: status.as_u16(),
+        });
       }
       return Ok(Some(DownloadedFile {
         headers,
@@ -157,10 +171,11 @@ impl RealUrlDownloader {
       }));
     }
     if !status.is_success() {
-      match status.canonical_reason() {
-        Some(reason) => bail!("Error downloading {} - {} {}", url, status.as_u16(), reason),
-        None => bail!("Error downloading {} - {}", url, status.as_u16()),
-      }
+      return Err(DownloadError::HttpStatus {
+        url: url.clone(),
+        status: status.as_u16(),
+        reason: status.canonical_reason(),
+      });
     }
 
     let total_size = headers.get("content-length").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
@@ -193,7 +208,10 @@ impl RealUrlDownloader {
         }
         Ok(None) => break,
         Err(err) => {
-          bail!("Error downloading {} - {}", url, get_request_error_message(url, &err, client.proxy.as_deref()))
+          return Err(DownloadError::RequestFailed {
+            url: url.clone(),
+            message: get_request_error_message(url, &err, client.proxy.as_deref()),
+          });
         }
       }
     }
@@ -209,7 +227,12 @@ impl RealUrlDownloader {
       content = match decompress_gzip(&content, max_size) {
         Ok(Some(content)) => content,
         Ok(None) => return Err(too_large_error().into()),
-        Err(err) => bail!("Error downloading {} - Could not decompress the gzip content: {}", url, err),
+        Err(err) => {
+          return Err(DownloadError::GzipDecompress {
+            url: url.clone(),
+            message: err.to_string(),
+          });
+        }
       };
       // these described the compressed content
       headers.remove("content-encoding");
@@ -223,11 +246,116 @@ impl RealUrlDownloader {
   }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ProxyParseError {
+  #[error("Invalid proxy {0}.")]
+  Invalid(String),
+  #[error("Invalid proxy {0}. Its scheme is not supported.")]
+  UnsupportedScheme(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("Error downloading {url} - It is larger than the maximum of {max_size} bytes.")]
 pub struct DownloadTooLargeError {
   pub url: Url,
   pub max_size: usize,
+}
+
+#[derive(Debug, Clone, Error)]
+pub enum DownloadError {
+  #[error(transparent)]
+  HostNotAllowed(#[from] HostNotAllowedError),
+  #[error(transparent)]
+  UntrustedDownload(#[from] UntrustedDownloadError),
+  #[error(transparent)]
+  TooLarge(#[from] DownloadTooLargeError),
+  #[error("Error downloading {url} - 404 Not Found")]
+  NotFound { url: Url },
+  #[error("Too many redirects for {url}")]
+  TooManyRedirects { url: Url },
+  #[error(transparent)]
+  UrlParse(#[from] url::ParseError),
+  #[error("Not implemented url scheme: {url}")]
+  NotImplementedScheme { url: Url },
+  #[error("Error downloading {url} - {message}")]
+  RequestFailed { url: Url, message: String },
+  #[error("Error downloading {url} - {status} without a location to redirect to")]
+  RedirectMissingLocation { url: Url, status: u16 },
+  #[error("{}", format_http_status_error(.url, *.status, *.reason))]
+  HttpStatus { url: Url, status: u16, reason: Option<&'static str> },
+  #[error("Error downloading {url} - Could not decompress the gzip content: {message}")]
+  GzipDecompress { url: Url, message: String },
+  #[error(transparent)]
+  InvalidProxy(#[from] ProxyParseError),
+  #[error(transparent)]
+  RootCertStore(#[from] RootCertStoreLoadError),
+  #[error(transparent)]
+  TlsVerifier(Arc<rustls::server::VerifierBuilderError>),
+  #[error(transparent)]
+  Reqwest(Arc<reqwest::Error>),
+  #[error(transparent)]
+  InvalidHeaderValue(Arc<reqwest::header::InvalidHeaderValue>),
+  #[error(transparent)]
+  TryReserve(Arc<std::collections::TryReserveError>),
+  #[error(transparent)]
+  Join(Arc<tokio::task::JoinError>),
+  #[cfg(test)]
+  #[error("{0}")]
+  Test(String),
+}
+
+impl DownloadError {
+  pub fn is_host_not_allowed(&self) -> bool {
+    matches!(self, DownloadError::HostNotAllowed(_))
+  }
+
+  pub fn as_untrusted_download(&self) -> Option<&UntrustedDownloadError> {
+    match self {
+      DownloadError::UntrustedDownload(err) => Some(err),
+      _ => None,
+    }
+  }
+
+  pub fn is_too_large(&self) -> bool {
+    matches!(self, DownloadError::TooLarge(_))
+  }
+}
+
+impl From<rustls::server::VerifierBuilderError> for DownloadError {
+  fn from(err: rustls::server::VerifierBuilderError) -> Self {
+    DownloadError::TlsVerifier(Arc::new(err))
+  }
+}
+
+impl From<reqwest::Error> for DownloadError {
+  fn from(err: reqwest::Error) -> Self {
+    DownloadError::Reqwest(Arc::new(err))
+  }
+}
+
+impl From<reqwest::header::InvalidHeaderValue> for DownloadError {
+  fn from(err: reqwest::header::InvalidHeaderValue) -> Self {
+    DownloadError::InvalidHeaderValue(Arc::new(err))
+  }
+}
+
+impl From<std::collections::TryReserveError> for DownloadError {
+  fn from(err: std::collections::TryReserveError) -> Self {
+    DownloadError::TryReserve(Arc::new(err))
+  }
+}
+
+impl From<tokio::task::JoinError> for DownloadError {
+  fn from(err: tokio::task::JoinError) -> Self {
+    DownloadError::Join(Arc::new(err))
+  }
+}
+
+fn format_http_status_error(url: &Url, status: u16, reason: Option<&str>) -> String {
+  match reason {
+    Some(reason) => format!("Error downloading {} - {} {}", url, status, reason),
+    None => format!("Error downloading {} - {}", url, status),
+  }
 }
 
 #[derive(Clone)]
@@ -245,7 +373,7 @@ struct ClientStore {
 
 impl ClientStore {
   /// Gets the client that sends its requests through the proxy.
-  pub fn get(&self, proxy: Option<String>) -> Result<ClientWithProxy> {
+  pub fn get(&self, proxy: Option<String>) -> Result<ClientWithProxy, DownloadError> {
     let mut clients = self.clients.lock();
     let client = match clients.get(&proxy) {
       Some(client) => client.clone(),
@@ -260,7 +388,7 @@ impl ClientStore {
     Ok(ClientWithProxy { client, proxy })
   }
 
-  fn build_client(&self, proxy: Option<&str>) -> Result<reqwest::Client> {
+  fn build_client(&self, proxy: Option<&str>) -> Result<reqwest::Client, DownloadError> {
     let builder = reqwest::Client::builder()
       .user_agent(concat!("dprint/", env!("CARGO_PKG_VERSION")))
       // redirects are handled by the downloader
@@ -278,7 +406,7 @@ impl ClientStore {
     Ok(builder.build()?)
   }
 
-  fn build_tls_config(&self) -> Result<rustls::ClientConfig> {
+  fn build_tls_config(&self) -> Result<rustls::ClientConfig, DownloadError> {
     static INSTALLED_PROVIDER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     INSTALLED_PROVIDER.get_or_init(|| {
       if let Some(ignored) = &self.unsafely_ignore_certificates {
@@ -309,20 +437,20 @@ impl ClientStore {
 
 /// Gets the url of the proxy that's connected to without its credentials from
 /// the text of a proxy setting (see `parse_proxy`).
-pub fn get_proxy_url(text: &str) -> Result<Url> {
+pub fn get_proxy_url(text: &str) -> Result<Url, ProxyParseError> {
   let (url, _) = split_proxy_credentials(text)?;
-  Url::parse(&url).map_err(|_| anyhow::anyhow!("Invalid proxy {}.", display_proxy(text)))
+  Url::parse(&url).map_err(|_| ProxyParseError::Invalid(display_proxy(text)))
 }
 
 /// Creates a proxy from the text of a proxy setting, which has the
 /// form `<protocol>://<user>:<password>@<host>:<port>` where everything
 /// but the host is optional.
-fn parse_proxy(text: &str) -> Result<reqwest::Proxy> {
+fn parse_proxy(text: &str) -> Result<reqwest::Proxy, ProxyParseError> {
   let (_, credentials) = split_proxy_credentials(text)?;
   // IMPORTANT: Use the parsed url so that what's connected to is what's checked
   // by `AllowedHosts`.
   let Ok(proxy) = reqwest::Proxy::all(get_proxy_url(text)?) else {
-    bail!("Invalid proxy {}.", display_proxy(text));
+    return Err(ProxyParseError::Invalid(display_proxy(text)));
   };
   Ok(match credentials {
     Some(credentials) => {
@@ -336,7 +464,7 @@ fn parse_proxy(text: &str) -> Result<reqwest::Proxy> {
 }
 
 /// Splits the text of a proxy setting into the text of its url and its credentials.
-fn split_proxy_credentials(text: &str) -> Result<(String, Option<&str>)> {
+fn split_proxy_credentials(text: &str) -> Result<(String, Option<&str>), ProxyParseError> {
   let (scheme, rest) = match split_proxy_scheme(text) {
     (Some(scheme), rest) => (scheme.to_ascii_lowercase(), rest),
     (None, rest) => ("http".to_string(), rest),
@@ -346,7 +474,7 @@ fn split_proxy_credentials(text: &str) -> Result<(String, Option<&str>)> {
     // is what a socks5 proxy has always been used for here
     "socks" | "socks5" => "socks5h",
     "http" | "https" | "socks4" | "socks4a" | "socks5h" => scheme.as_str(),
-    _ => bail!("Invalid proxy {}. Its scheme is not supported.", display_proxy(text)),
+    _ => return Err(ProxyParseError::UnsupportedScheme(display_proxy(text))),
   };
   // the credentials are provided separately from the url so that
   // they may contain characters that aren't allowed in one
@@ -355,7 +483,7 @@ fn split_proxy_credentials(text: &str) -> Result<(String, Option<&str>)> {
     None => (None, rest),
   };
   if address.is_empty() {
-    bail!("Invalid proxy {}.", display_proxy(text));
+    return Err(ProxyParseError::Invalid(display_proxy(text)));
   }
   Ok((format!("{}://{}", scheme, address), credentials))
 }
@@ -1029,7 +1157,6 @@ mod test {
       })),
       None,
     )
-    .unwrap()
   }
 
   #[test]
@@ -1045,7 +1172,6 @@ mod test {
         })),
         ignore_option.map(|value| super::UnsafelyIgnoreCertificates(Arc::new(value))),
       )
-      .unwrap()
     }
 
     let Some(_server) = start_deno_server() else {

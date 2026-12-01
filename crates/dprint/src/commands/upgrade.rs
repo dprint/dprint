@@ -1,14 +1,14 @@
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::bail;
 use deno_semver::Version;
+use thiserror::Error;
 
 use crate::arg_parser::UpgradeSubCommand;
 use crate::environment::Environment;
+use crate::plugins::NpmExecutableError;
 use crate::plugins::NpmExecutablePackage;
 use crate::plugins::resolve_dependency_age_cutoff;
 use crate::utils::DependencyAgeCutoff;
@@ -16,22 +16,59 @@ use crate::utils::Downloader;
 use crate::utils::get_running_pids_by_name;
 use crate::utils::kill_process_by_id;
 
+use super::replace_executable::ReplaceExecutableError;
 use super::replace_executable::replace_executable;
+
+#[derive(Debug, Error)]
+pub enum UpgradeError {
+  #[error("Cannot upgrade when DPRINT_IGNORE_CERTS is set because what's downloaded could be from anyone. Unset it and try again.")]
+  IgnoreCertsSet,
+  #[error("dprint is not released for {target}. Please open an issue.")]
+  UnsupportedTarget { target: &'static str },
+  #[error("Error fetching latest CLI version: {0}")]
+  FetchLatestVersion(NpmExecutableError),
+  #[error(transparent)]
+  NpmExecutable(#[from] NpmExecutableError),
+  #[error(transparent)]
+  ParseVersion(#[from] deno_semver::VersionParseError),
+  #[error(transparent)]
+  Io(#[from] std::io::Error),
+  #[error("You do not have write permission to {}", .0.display())]
+  ReadonlyExecutable(PathBuf),
+  #[error("Cannot upgrade with `dprint upgrade` when the dprint executable is within a node_modules folder. Upgrade with npm instead.")]
+  ManagedByNodeModules,
+  #[error("It looks like you might have installed dprint with cargo install. Upgrade with cargo instead.")]
+  ManagedByCargo,
+  #[error("It looks like you might have installed dprint with Deno. Upgrade by running the following instead: deno install -A -f npm:dprint")]
+  ManagedByDeno,
+  #[error("Cannot upgrade with `dprint upgrade` when the dprint executable is installed via Homebrew. Run `brew upgrade dprint` instead.")]
+  ManagedByHomebrew,
+  #[error("Upgrade error: {0}")]
+  ReplaceExecutable(ReplaceExecutableError<ValidateExecutableError>),
+}
+
+#[derive(Debug, Error)]
+pub enum ValidateExecutableError {
+  #[error(transparent)]
+  Io(#[from] std::io::Error),
+  #[error("Status was not success.")]
+  NotSuccess,
+}
 
 // Note: To test `dprint upgrade`, you must do so manually at the moment.
 // Update ./crates/dprint/Cargo.toml to have a version below the current
 // released one, then run `./target/debug/dprint upgrade --log-level=debug`.
 
-pub async fn upgrade<TEnvironment: Environment>(cmd: &UpgradeSubCommand, downloader: &Downloader<TEnvironment>) -> Result<()> {
+pub async fn upgrade<TEnvironment: Environment>(cmd: &UpgradeSubCommand, downloader: &Downloader<TEnvironment>) -> Result<(), UpgradeError> {
   let environment = downloader.environment();
   if environment.env_var("DPRINT_IGNORE_CERTS").is_some_and(|value| !value.is_empty()) {
-    bail!("Cannot upgrade when DPRINT_IGNORE_CERTS is set because what's downloaded could be from anyone. Unset it and try again.");
+    return Err(UpgradeError::IgnoreCertsSet);
   }
 
-  let package_name = npm_package_name(env!("TARGET")).with_context(|| format!("dprint is not released for {}. Please open an issue.", env!("TARGET")))?;
+  let package_name = npm_package_name(env!("TARGET")).ok_or(UpgradeError::UnsupportedTarget { target: env!("TARGET") })?;
   let package = NpmExecutablePackage::resolve_latest(package_name, downloader)
     .await
-    .context("Error fetching latest CLI version.")?;
+    .map_err(UpgradeError::FetchLatestVersion)?;
   let current_version = environment.cli_version();
   let package = match &cmd.version {
     // it was explicitly asked for, so it may be older than the
@@ -68,7 +105,7 @@ pub async fn upgrade<TEnvironment: Environment>(cmd: &UpgradeSubCommand, downloa
   let permissions = environment.file_permissions(&exe_path)?;
 
   if permissions.readonly() {
-    bail!("You do not have write permission to {}", exe_path.display());
+    return Err(UpgradeError::ReadonlyExecutable(exe_path));
   }
 
   let exe_path_in_package = if cfg!(windows) { "package/dprint.exe" } else { "package/dprint" };
@@ -85,7 +122,7 @@ pub async fn upgrade<TEnvironment: Environment>(cmd: &UpgradeSubCommand, downloa
     try_kill_other_dprint_processes(environment);
     Ok(())
   })
-  .context("Upgrade error")?;
+  .map_err(UpgradeError::ReplaceExecutable)?;
 
   let action = if is_upgrade { "Upgraded" } else { "Downgraded" };
   log_stdout_info!(environment, "{} to dprint {}", action, new_version);
@@ -98,7 +135,7 @@ fn select_newer_version(
   package: NpmExecutablePackage,
   age_cutoff: Option<&DependencyAgeCutoff>,
   environment: &impl Environment,
-) -> Result<Option<NpmExecutablePackage>> {
+) -> Result<Option<NpmExecutablePackage>, UpgradeError> {
   let latest_version = package.version().to_string();
   let current_version = environment.cli_version();
   if current_version == latest_version {
@@ -144,29 +181,29 @@ fn select_newer_version(
 }
 
 /// Errors when the executable should be upgraded by what installed it.
-fn ensure_not_managed(exe_path: &Path) -> Result<()> {
+fn ensure_not_managed(exe_path: &Path) -> Result<(), UpgradeError> {
   let mut components = exe_path.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).peekable();
   while let Some(component) = components.next() {
     let next_component = components.peek().map(|c| c.as_str());
     if component == "node_modules" {
-      bail!("Cannot upgrade with `dprint upgrade` when the dprint executable is within a node_modules folder. Upgrade with npm instead.");
+      return Err(UpgradeError::ManagedByNodeModules);
     } else if component == ".cargo" {
-      bail!("It looks like you might have installed dprint with cargo install. Upgrade with cargo instead.");
+      return Err(UpgradeError::ManagedByCargo);
     } else if component == "deno" && next_component == Some("npm") {
-      bail!("It looks like you might have installed dprint with Deno. Upgrade by running the following instead: deno install -A -f npm:dprint");
+      return Err(UpgradeError::ManagedByDeno);
     } else if component == "cellar" && next_component == Some("dprint") {
       // the directory this is in depends on the platform (ex. /usr/local,
       // /opt/homebrew, /home/linuxbrew/.linuxbrew) and can be changed
-      bail!("Cannot upgrade with `dprint upgrade` when the dprint executable is installed via Homebrew. Run `brew upgrade dprint` instead.");
+      return Err(UpgradeError::ManagedByHomebrew);
     }
   }
   Ok(())
 }
 
-fn validate_executable(path: &Path) -> Result<()> {
+fn validate_executable(path: &Path) -> Result<(), ValidateExecutableError> {
   let status = Command::new(path).stderr(Stdio::null()).stdout(Stdio::null()).arg("-v").status()?;
   if !status.success() {
-    bail!("Status was not success.");
+    return Err(ValidateExecutableError::NotSuccess);
   }
   Ok(())
 }
@@ -191,7 +228,7 @@ fn try_kill_other_dprint_processes(environment: &impl Environment) {
   }
 }
 
-fn is_newer_version(version: &str, current_version: &str) -> Result<bool> {
+fn is_newer_version(version: &str, current_version: &str) -> Result<bool, deno_semver::VersionParseError> {
   Ok(Version::parse_standard(version)? > Version::parse_standard(current_version)?)
 }
 

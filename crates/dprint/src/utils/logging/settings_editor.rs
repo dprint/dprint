@@ -1,4 +1,3 @@
-use anyhow::Result;
 use crossterm::event::Event;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
@@ -12,6 +11,7 @@ use crate::environment::Environment;
 use crate::utils::terminal::TerminalSize;
 
 use super::LoggerTextItem;
+use super::PromptError;
 use super::PromptTerminal;
 use super::fits_terminal_height;
 use super::terminal_too_small_text_items;
@@ -114,10 +114,10 @@ impl SettingsEditorState {
   }
 
   /// Sets the result of loading the options.
-  pub fn set_load_result(&mut self, result: Result<Vec<SettingsOption>>) {
+  pub fn set_load_result(&mut self, result: Result<Vec<SettingsOption>, String>) {
     self.options = match result {
       Ok(options) => SettingsOptions::Loaded(options),
-      Err(err) => SettingsOptions::Unavailable(format!("Could not load the options: {:#}", err)),
+      Err(err) => SettingsOptions::Unavailable(format!("Could not load the options: {}", err)),
     };
   }
 }
@@ -141,8 +141,8 @@ impl SettingsOption {
 pub async fn show_settings_editor(
   environment: &impl Environment,
   state: &mut SettingsEditorState,
-  pending_options: Option<LocalBoxFuture<'_, Result<Vec<SettingsOption>>>>,
-) -> Result<()> {
+  pending_options: Option<LocalBoxFuture<'_, Result<Vec<SettingsOption>, String>>>,
+) -> Result<(), PromptError> {
   let terminal = environment.prompt_terminal();
   let terminal = terminal.as_ref();
   let result = run_settings_editor(terminal, state, pending_options).await;
@@ -156,8 +156,8 @@ pub async fn show_settings_editor(
 async fn run_settings_editor(
   terminal: &dyn PromptTerminal,
   state: &mut SettingsEditorState,
-  mut pending_options: Option<LocalBoxFuture<'_, Result<Vec<SettingsOption>>>>,
-) -> Result<()> {
+  mut pending_options: Option<LocalBoxFuture<'_, Result<Vec<SettingsOption>, String>>>,
+) -> Result<(), PromptError> {
   // the options load while a key is waited on, and the same read is waited
   // on again once they have
   let mut pending_key = None;
@@ -747,7 +747,7 @@ mod test {
       rendered_lines(&mut state)[4..],
       ["  Options:".to_string(), format!("    {}", colors::gray("Downloading... (esc to cancel)"))]
     );
-    state.set_load_result(Err(anyhow::anyhow!("failed")));
+    state.set_load_result(Err("failed".to_string()));
     assert_eq!(
       rendered_lines(&mut state)[5],
       format!("    {}", colors::gray("Could not load the options: failed"))

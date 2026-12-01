@@ -77,7 +77,7 @@ pub fn get_config_diagnostics(
 
 /// Gets the diagnostic of a config file that failed to resolve, which is
 /// where the text doesn't parse when that's why.
-pub fn get_config_error_diagnostic(config_text: &str, err: &anyhow::Error) -> ConfigDiagnostic {
+pub fn get_config_error_diagnostic(config_text: &str, err: &impl std::fmt::Display) -> ConfigDiagnostic {
   let parse_error_range = parse(config_text)
     .err()
     .map(|err| to_lsp_range(config_text, &LineIndex::new(config_text), err.range()));
@@ -235,7 +235,7 @@ mod test {
 
   #[test]
   fn should_get_where_a_config_file_does_not_parse() {
-    let err = anyhow::anyhow!("Failed parsing.");
+    let err = "Failed parsing.";
     let diagnostic = get_config_error_diagnostic("{\n  \"a\": }", &err);
     assert_eq!(diagnostic.message, "Failed parsing.");
     assert_eq!(diagnostic.range, range((1, 7), (1, 8)));

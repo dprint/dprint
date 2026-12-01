@@ -1,5 +1,3 @@
-use anyhow::Result;
-use anyhow::bail;
 use once_cell::sync::Lazy;
 use once_cell::sync::OnceCell;
 use parking_lot::Mutex;
@@ -91,7 +89,7 @@ pub struct RealEnvironment {
 }
 
 impl RealEnvironment {
-  pub fn new(options: RealEnvironmentOptions) -> Result<RealEnvironment> {
+  pub fn new(options: RealEnvironmentOptions) -> io::Result<RealEnvironment> {
     let logger = Arc::new(Logger::new(&LoggerOptions {
       initial_context_name: "dprint".to_string(),
       is_stdout_machine_readable: options.is_stdout_machine_readable,
@@ -103,7 +101,7 @@ impl RealEnvironment {
       progress_bars.clone(),
       logger.clone(),
       UnsafelyIgnoreCertificates::from_env(),
-    )?);
+    ));
     let environment = RealEnvironment {
       url_downloader,
       logger,
@@ -117,7 +115,7 @@ impl RealEnvironment {
     match (*CACHE_DIR).as_ref() {
       Ok(cache_dir) => cache_dir,
       Err(err) => {
-        bail!("Error creating cache directory: {:#}", err);
+        return Err(io::Error::new(err.kind(), format!("Error creating cache directory: {:#}", err)));
       }
     };
 
@@ -275,7 +273,7 @@ impl SystemTimeNow for RealEnvironment {
 
 #[async_trait(?Send)]
 impl UrlDownloader for RealEnvironment {
-  async fn send_request(&self, request: &AllowedRequest<'_>) -> Result<Option<DownloadedFile>> {
+  async fn send_request(&self, request: &AllowedRequest<'_>) -> std::result::Result<Option<DownloadedFile>, crate::utils::DownloadError> {
     log_debug!(self, "Downloading url: {}", request.url());
     self.url_downloader.download(request).await
   }
@@ -313,7 +311,7 @@ impl Environment for RealEnvironment {
     }
   }
 
-  fn get_staged_files(&self) -> Result<Vec<PathBuf>> {
+  fn get_staged_files(&self) -> io::Result<Vec<PathBuf>> {
     let output = Command::new("git")
       .arg("diff")
       .arg("--name-only")
@@ -325,13 +323,13 @@ impl Environment for RealEnvironment {
     Ok(String::from_utf8_lossy(&output.stdout).lines().map(PathBuf::from).collect())
   }
 
-  fn get_dirty_files(&self) -> Result<Vec<PathBuf>> {
+  fn get_dirty_files(&self) -> io::Result<Vec<PathBuf>> {
     // collect every file with uncommitted changes in the working directory:
     // unstaged tracked changes, staged tracked changes, and untracked files
     // that aren't gitignored. each is gathered the same way `get_staged_files`
     // gathers staged files so the behaviour (e.g. renamed files yielding their
     // new path, deletions being skipped) stays consistent.
-    fn git_lines(args: &[&str]) -> Result<Vec<PathBuf>> {
+    fn git_lines(args: &[&str]) -> io::Result<Vec<PathBuf>> {
       let output = Command::new("git").args(args).output()?;
       Ok(String::from_utf8_lossy(&output.stdout).lines().map(PathBuf::from).collect())
     }
@@ -709,7 +707,7 @@ impl Environment for RealEnvironment {
     SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap().as_secs()
   }
 
-  fn get_selection(&self, prompt_message: &str, item_indent_width: u16, items: &[String]) -> Result<usize> {
+  fn get_selection(&self, prompt_message: &str, item_indent_width: u16, items: &[String]) -> std::result::Result<usize, crate::utils::PromptError> {
     show_select(&self.logger, "dprint", prompt_message, item_indent_width, items)
   }
 
@@ -717,7 +715,7 @@ impl Environment for RealEnvironment {
     Box::new(LoggerPromptTerminal::new(&self.logger))
   }
 
-  fn confirm_with_strategy(&self, strategy: &dyn ShowConfirmStrategy) -> Result<bool> {
+  fn confirm_with_strategy(&self, strategy: &dyn ShowConfirmStrategy) -> std::result::Result<bool, crate::utils::PromptError> {
     show_confirm(&self.logger, "dprint", strategy)
   }
 
@@ -750,7 +748,7 @@ impl Environment for RealEnvironment {
     self.logger.set_log_level(log_level);
   }
 
-  fn compile_wasm(&self, wasm_bytes: &[u8]) -> Result<CompilationResult> {
+  fn compile_wasm(&self, wasm_bytes: &[u8]) -> Result<CompilationResult, crate::plugins::WasmError> {
     crate::plugins::compile_wasm(wasm_bytes, self.max_threads())
   }
 

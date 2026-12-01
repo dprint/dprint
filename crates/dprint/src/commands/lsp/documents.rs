@@ -2,15 +2,18 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use anyhow::Result;
-use anyhow::bail;
 use deno_tower_lsp::lsp_types::DidChangeTextDocumentParams;
 use deno_tower_lsp::lsp_types::TextDocumentItem;
 use deno_tower_lsp::lsp_types::Uri;
+use thiserror::Error;
 
 use crate::environment::Environment;
 
 use super::text::LineIndex;
+
+#[derive(Debug, Error)]
+#[error("Missing document: {0}")]
+pub struct MissingDocumentError(pub String);
 
 #[derive(Debug, PartialEq, Eq)]
 enum IndexValid {
@@ -61,9 +64,9 @@ impl<TEnvironment: Environment> Documents<TEnvironment> {
 
   /// Gets the text of the document, which fails with the message to log when
   /// the document isn't open.
-  pub fn get_content(&self, uri: &Uri) -> Result<(Arc<String>, Option<Arc<LineIndex>>)> {
+  pub fn get_content(&self, uri: &Uri) -> Result<(Arc<String>, Option<Arc<LineIndex>>), MissingDocumentError> {
     let Some(entry) = self.docs.get(uri) else {
-      bail!("Missing document: {}", uri.as_str());
+      return Err(MissingDocumentError(uri.as_str().to_string()));
     };
     Ok((entry.text.clone(), entry.line_index.clone()))
   }
@@ -86,9 +89,9 @@ impl<TEnvironment: Environment> Documents<TEnvironment> {
   /// Gets the text of the document and its line index, which is kept until
   /// the document changes. It fails with the message to log when the document
   /// isn't open.
-  pub fn get_content_with_line_index(&mut self, uri: &Uri) -> Result<(Arc<String>, Arc<LineIndex>)> {
+  pub fn get_content_with_line_index(&mut self, uri: &Uri) -> Result<(Arc<String>, Arc<LineIndex>), MissingDocumentError> {
     let Some(entry) = self.docs.get_mut(uri) else {
-      bail!("Missing document: {}", uri.as_str());
+      return Err(MissingDocumentError(uri.as_str().to_string()));
     };
     let line_index = entry.line_index.get_or_insert_with(|| Arc::new(LineIndex::new(&entry.text)));
     Ok((entry.text.clone(), line_index.clone()))

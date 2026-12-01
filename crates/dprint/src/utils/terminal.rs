@@ -2,7 +2,6 @@ use std::io;
 use std::io::IsTerminal;
 use std::time::Duration;
 
-use anyhow::Result;
 use crossterm::event::Event;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
@@ -11,6 +10,19 @@ use crossterm::event::KeyModifiers;
 use crossterm::event::poll;
 use crossterm::event::read;
 use crossterm::terminal;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum TerminalReadError {
+  #[error(transparent)]
+  Io(#[from] io::Error),
+  #[cfg(unix)]
+  #[error("The terminal was closed.")]
+  Closed,
+  #[cfg(unix)]
+  #[error("Panicked reading the terminal.")]
+  Panicked,
+}
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct TerminalSize {
@@ -47,7 +59,7 @@ const RESIZE_SETTLE_TIME: Duration = Duration::from_millis(75);
 
 /// Waits for a key to be pressed. This also returns once the terminal was
 /// resized, so what's shown can be drawn again for its new size.
-pub(crate) fn read_terminal_key_press() -> Result<Event> {
+pub(crate) fn read_terminal_key_press() -> Result<Event, TerminalReadError> {
   // https://github.com/crossterm-rs/crossterm/issues/521
   let was_raw_mode_enabled = terminal::is_raw_mode_enabled()?;
   if !was_raw_mode_enabled {
@@ -79,7 +91,7 @@ pub(crate) fn read_terminal_key_press() -> Result<Event> {
 }
 
 #[cfg(not(unix))]
-fn read_unless_terminal_closed(read: impl FnOnce() -> Result<Event>) -> Result<Event> {
+fn read_unless_terminal_closed(read: impl FnOnce() -> Result<Event, TerminalReadError>) -> Result<Event, TerminalReadError> {
   read()
 }
 
@@ -90,7 +102,7 @@ fn read_unless_terminal_closed(read: impl FnOnce() -> Result<Event>) -> Result<E
 /// SIGHUP ends the process then, but that can be ignored (ex. `nohup`) or not
 /// be sent because it's not the process' controlling terminal.
 #[cfg(unix)]
-fn read_unless_terminal_closed(read: impl FnOnce() -> Result<Event> + Send + 'static) -> Result<Event> {
+fn read_unless_terminal_closed(read: impl FnOnce() -> Result<Event, TerminalReadError> + Send + 'static) -> Result<Event, TerminalReadError> {
   use std::os::fd::AsFd;
 
   let stdin = io::stdin();
@@ -111,16 +123,17 @@ mod unix {
   use std::os::fd::AsRawFd;
   use std::os::fd::BorrowedFd;
 
-  use anyhow::Result;
-  use anyhow::anyhow;
-  use anyhow::bail;
+  use super::TerminalReadError;
 
   /// Runs the read on another thread, which is abandoned when the terminal is
   /// closed before it's done because there's no way to interrupt it.
-  pub fn read_unless_closed<T: Send + 'static>(terminal: BorrowedFd, read: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+  pub fn read_unless_closed<T: Send + 'static>(
+    terminal: BorrowedFd,
+    read: impl FnOnce() -> Result<T, TerminalReadError> + Send + 'static,
+  ) -> Result<T, TerminalReadError> {
     // don't start a read that would never finish
     if is_closed(poll(&mut [poll_fd(terminal.as_raw_fd(), libc::POLLHUP)], 0)?[0]) {
-      bail!("The terminal was closed.");
+      return Err(TerminalReadError::Closed);
     }
 
     let (done_reader, mut done_writer) = io::pipe()?;
@@ -135,10 +148,10 @@ mod unix {
     loop {
       let [done, terminal] = poll(&mut fds, -1)?;
       if done != 0 {
-        return thread.join().map_err(|_| anyhow!("Panicked reading the terminal."))?;
+        return thread.join().map_err(|_| TerminalReadError::Panicked)?;
       }
       if is_closed(terminal) {
-        bail!("The terminal was closed.");
+        return Err(TerminalReadError::Closed);
       }
       if terminal != 0 {
         // some platforms can't poll a terminal device (ex. /dev/tty on macOS),
@@ -188,7 +201,7 @@ mod unix {
     fn returns_what_was_read() {
       let (_controller, terminal) = open_terminal();
       assert_eq!(read_unless_closed(terminal.as_fd(), || Ok(1)).unwrap(), 1);
-      let result = read_unless_closed::<()>(terminal.as_fd(), || bail!("failed"));
+      let result = read_unless_closed::<()>(terminal.as_fd(), || Err(io::Error::other("failed").into()));
       assert_eq!(result.unwrap_err().to_string(), "failed");
     }
 
@@ -208,7 +221,7 @@ mod unix {
       std::thread::spawn(move || {
         let result = read_unless_closed(terminal.as_fd(), move || {
           started_sender.send(()).unwrap();
-          Ok(receiver.recv()?)
+          receiver.recv().map_err(|err| io::Error::other(err).into())
         });
         result_sender.send(result).unwrap();
       });
@@ -263,7 +276,7 @@ impl TerminalEvents for CrosstermEvents {
   }
 }
 
-fn read_key_press_or_resize(events: &mut impl TerminalEvents) -> Result<Event> {
+fn read_key_press_or_resize(events: &mut impl TerminalEvents) -> Result<Event, TerminalReadError> {
   loop {
     match events.read()? {
       Event::Key(e) if e.kind == KeyEventKind::Press => return Ok(Event::Key(e)),
@@ -273,7 +286,7 @@ fn read_key_press_or_resize(events: &mut impl TerminalEvents) -> Result<Event> {
   }
 }
 
-fn read_until_resize_settles(events: &mut impl TerminalEvents, mut resize_event: Event) -> Result<Event> {
+fn read_until_resize_settles(events: &mut impl TerminalEvents, mut resize_event: Event) -> Result<Event, TerminalReadError> {
   while events.poll(RESIZE_SETTLE_TIME)? {
     match events.read()? {
       // handling the key draws for the new size anyway

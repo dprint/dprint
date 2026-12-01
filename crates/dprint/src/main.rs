@@ -5,7 +5,6 @@
 #[macro_use]
 mod environment;
 
-use anyhow::Result;
 use dprint_core::plugins::process::setup_exit_process_panic_hook;
 use env_settings::EnvSettings;
 use environment::RealEnvironment;
@@ -95,5 +94,5 @@ async fn run() -> Result<(), (AppError, LogLevel)> {
     // keep the process alive until the editor closes stdin.
     std::process::exit(if utils::had_write_error() { 1 } else { 0 });
   }
-  result.map_err(|err| (err.into(), args.log_level))
+  result.map_err(|err| (err, args.log_level))
 }

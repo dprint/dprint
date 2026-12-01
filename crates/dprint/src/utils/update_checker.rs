@@ -1,12 +1,29 @@
 use crate::environment::DownloadOptions;
 use crate::environment::Environment;
+use crate::utils::DownloadError;
 use crate::utils::Downloader;
 use crate::utils::FileDownloader;
-use anyhow::Result;
-use anyhow::anyhow;
-use anyhow::bail;
 use serde_json::Value;
+use thiserror::Error;
 use url::Url;
+
+#[derive(Debug, Error)]
+enum UpdateCheckError {
+  #[error(transparent)]
+  UrlParse(#[from] url::ParseError),
+  #[error(transparent)]
+  Download(#[from] DownloadError),
+  #[error(transparent)]
+  Json(#[from] serde_json::Error),
+  #[error("Root was not object.")]
+  RootNotObject,
+  #[error("Could not find version.")]
+  MissingVersion,
+  #[error("version was not a string.")]
+  VersionNotString,
+  #[error("version was not a valid version: {0:?}")]
+  InvalidVersion(String),
+}
 
 const MAX_VERSION_FILE_SIZE: usize = 64 * 1024;
 
@@ -33,7 +50,7 @@ pub async fn is_out_of_date(downloader: &Downloader<impl Environment>) -> Option
 
 /// Gets the latest version, which is always a valid version and
 /// so is safe to display.
-async fn latest_cli_version(downloader: &Downloader<impl Environment>) -> Result<String> {
+async fn latest_cli_version(downloader: &Downloader<impl Environment>) -> Result<String, UpdateCheckError> {
   let options = DownloadOptions {
     max_size: Some(MAX_VERSION_FILE_SIZE),
     ..Default::default()
@@ -42,11 +59,11 @@ async fn latest_cli_version(downloader: &Downloader<impl Environment>) -> Result
     .download_file_err_404(&Url::parse("https://plugins.dprint.dev/cli.json")?, options)
     .await?;
   let data: Value = serde_json::from_slice(&file.content)?;
-  let obj = data.as_object().ok_or_else(|| anyhow!("Root was not object."))?;
-  let version = obj.get("version").ok_or_else(|| anyhow!("Could not find version."))?;
-  let version = version.as_str().ok_or_else(|| anyhow!("version was not a string."))?;
+  let obj = data.as_object().ok_or(UpdateCheckError::RootNotObject)?;
+  let version = obj.get("version").ok_or(UpdateCheckError::MissingVersion)?;
+  let version = version.as_str().ok_or(UpdateCheckError::VersionNotString)?;
   if !is_strict_version(version) {
-    bail!("version was not a valid version: {:?}", version);
+    return Err(UpdateCheckError::InvalidVersion(version.to_string()));
   }
   Ok(version.to_string())
 }

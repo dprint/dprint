@@ -1,15 +1,23 @@
 use std::path::PathBuf;
 
-use anyhow::Result;
 use serde::Deserialize;
 use serde::Serialize;
 
 use crate::environment::Environment;
 
 use super::Settings;
+use super::SettingsError;
 use super::read_settings;
 use super::resolve_global_config_dir_path;
 use super::set_setting;
+
+#[derive(Debug, thiserror::Error)]
+pub enum WriteInitPreferencesError {
+  #[error(transparent)]
+  Settings(#[from] SettingsError),
+  #[error(transparent)]
+  Json(#[from] serde_json::Error),
+}
 
 /// Name of the file in the global config directory that `dprint init` kept
 /// what the user prefers in before they were in the settings file, which
@@ -106,7 +114,7 @@ pub fn read_init_preferences(environment: &impl Environment) -> InitPreferences 
 /// of a newer version of dprint (see `Settings`) that this one would lose.
 /// What a newer version added that this one can parse around is kept in
 /// the preferences (see `InitPreferences::unknown`).
-pub fn write_init_preferences(environment: &impl Environment, preferences: &InitPreferences) -> Result<Option<PathBuf>> {
+pub fn write_init_preferences(environment: &impl Environment, preferences: &InitPreferences) -> Result<Option<PathBuf>, WriteInitPreferencesError> {
   if let Ok(Some(Settings { init: Some(stored), .. })) = read_settings(environment)
     && let Err(err) = serde_json::from_value::<InitPreferences>(stored)
   {
@@ -132,14 +140,14 @@ fn read_legacy_init_preferences(environment: &impl Environment) -> InitPreferenc
   }
   let result = environment
     .read_file(&file_path)
-    .map_err(anyhow::Error::from)
-    .and_then(|text| Ok(serde_json::from_str::<InitPreferences>(&text)?));
+    .map_err(|err| err.to_string())
+    .and_then(|text| serde_json::from_str::<InitPreferences>(&text).map_err(|err| err.to_string()));
   match result {
     Ok(preferences) => preferences,
     Err(err) => {
       log_warn!(
         environment,
-        "Ignoring the preferences in {} because of a problem reading them: {:#}",
+        "Ignoring the preferences in {} because of a problem reading them: {}",
         file_path.display(),
         err
       );

@@ -1,5 +1,3 @@
-use anyhow::Result;
-use anyhow::bail;
 use crossterm::event::Event;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
@@ -10,6 +8,7 @@ use crate::environment::Environment;
 use crate::utils::terminal::TerminalSize;
 
 use super::LoggerTextItem;
+use super::PromptError;
 use super::PromptTerminal;
 use super::fits_terminal_height;
 use super::terminal_too_small_text_items;
@@ -323,12 +322,12 @@ pub enum MultiSelectAction {
 /// finishes or asks to open an item, in which case this should be called
 /// again with the same state once what was opened is done with. The
 /// selection is read from the state.
-pub async fn show_multi_select(environment: &impl Environment, context_name: &str, state: &mut MultiSelectState) -> Result<MultiSelectAction> {
+pub async fn show_multi_select(environment: &impl Environment, context_name: &str, state: &mut MultiSelectState) -> Result<MultiSelectAction, PromptError> {
   let terminal = environment.prompt_terminal();
   run_multi_select(terminal.as_ref(), context_name, state).await
 }
 
-async fn run_multi_select(terminal: &dyn PromptTerminal, context_name: &str, state: &mut MultiSelectState) -> Result<MultiSelectAction> {
+async fn run_multi_select(terminal: &dyn PromptTerminal, context_name: &str, state: &mut MultiSelectState) -> Result<MultiSelectAction, PromptError> {
   loop {
     let visible = visible_indexes(state);
     // keep the active index and scrolling within the visible items
@@ -366,7 +365,7 @@ async fn run_multi_select(terminal: &dyn PromptTerminal, context_name: &str, sta
         KeyOutcome::Open(item_index) => return Ok(MultiSelectAction::Open(item_index)),
         KeyOutcome::Cancel => {
           terminal.clear();
-          bail!("Selection cancelled.");
+          return Err(PromptError::SelectionCancelled);
         }
       }
     } else {

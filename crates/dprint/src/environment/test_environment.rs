@@ -1,5 +1,3 @@
-use anyhow::Result;
-use anyhow::anyhow;
 use once_cell::sync::Lazy;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
@@ -159,7 +157,7 @@ pub struct TestEnvironment {
   global_gitignore_path: Arc<Mutex<Option<PathBuf>>>,
   stdout_messages: Arc<Mutex<Vec<String>>>,
   stderr_messages: Arc<Mutex<Vec<String>>>,
-  remote_files: Arc<Mutex<HashMap<String, Result<Vec<u8>>>>>,
+  remote_files: Arc<Mutex<HashMap<String, std::result::Result<Vec<u8>, crate::utils::DownloadError>>>>,
   /// Response headers of the remote files that have them.
   remote_file_headers: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
   remote_file_redirects: Arc<Mutex<HashMap<String, String>>>,
@@ -191,7 +189,7 @@ pub struct TestEnvironment {
   /// above.
   prompt_terminal: Arc<Mutex<Option<ScriptedPromptTerminal>>>,
   /// The items of the last multi-selection prompt, rendered for assertions.
-  confirm_results: Arc<Mutex<Vec<Result<Option<bool>>>>>,
+  confirm_results: Arc<Mutex<Vec<std::result::Result<Option<bool>, crate::utils::PromptError>>>>,
   is_stdout_machine_readable: Arc<Mutex<bool>>,
   read_dir_error: Arc<Mutex<Option<io::Error>>>,
   std_in_pipe: Arc<Mutex<(Option<TestPipeWriter>, TestPipeReader)>>,
@@ -336,14 +334,17 @@ impl TestEnvironment {
   }
 
   pub fn add_remote_file_error(&self, path: &str, err: &str) {
-    self.remote_files.lock().insert(String::from(path), Err(anyhow!("{}", err)));
+    self
+      .remote_files
+      .lock()
+      .insert(String::from(path), Err(crate::utils::DownloadError::Test(err.to_string())));
   }
 
-  pub fn get_remote_file(&self, url: &str) -> Result<Option<Vec<u8>>> {
+  pub fn get_remote_file(&self, url: &str) -> std::result::Result<Option<Vec<u8>>, crate::utils::DownloadError> {
     let remote_files = self.remote_files.lock();
     match remote_files.get(&String::from(url)) {
       Some(Ok(result)) => Ok(Some(result.clone())),
-      Some(Err(err)) => Err(anyhow!("{:#}", err)),
+      Some(Err(err)) => Err(err.clone()),
       None => Ok(None),
     }
   }
@@ -471,7 +472,7 @@ impl TestEnvironment {
   /// Gives the prompts that use `prompt_terminal` a terminal of the provided
   /// size that presses the keys of the steps. See
   /// `ScriptedPromptTerminal::new` for what a step is.
-  pub fn set_prompt_keys(&self, steps: &[&str], terminal_size: Option<TerminalSize>) -> Result<()> {
+  pub fn set_prompt_keys(&self, steps: &[&str], terminal_size: Option<TerminalSize>) -> std::result::Result<(), crate::utils::PromptError> {
     *self.prompt_terminal.lock() = Some(ScriptedPromptTerminal::new(steps, terminal_size)?);
     Ok(())
   }
@@ -496,7 +497,7 @@ impl TestEnvironment {
       .unwrap_or_default()
   }
 
-  pub fn set_confirm_results(&self, values: Vec<Result<Option<bool>>>) {
+  pub fn set_confirm_results(&self, values: Vec<std::result::Result<Option<bool>, crate::utils::PromptError>>) {
     *self.confirm_results.lock() = values;
   }
 
@@ -862,7 +863,7 @@ impl SystemTimeNow for TestEnvironment {
 
 #[async_trait(?Send)]
 impl UrlDownloader for TestEnvironment {
-  async fn send_request(&self, request: &AllowedRequest<'_>) -> Result<Option<DownloadedFile>> {
+  async fn send_request(&self, request: &AllowedRequest<'_>) -> std::result::Result<Option<DownloadedFile>, crate::utils::DownloadError> {
     let url = request.url();
     let options = request.options();
     self
@@ -917,11 +918,11 @@ impl Environment for TestEnvironment {
     self.sys.env_var_os(name)
   }
 
-  fn get_staged_files(&self) -> Result<Vec<PathBuf>> {
+  fn get_staged_files(&self) -> io::Result<Vec<PathBuf>> {
     Ok(self.staged_files.lock().clone())
   }
 
-  fn get_dirty_files(&self) -> Result<Vec<PathBuf>> {
+  fn get_dirty_files(&self) -> io::Result<Vec<PathBuf>> {
     Ok(self.dirty_files.lock().clone())
   }
 
@@ -1232,7 +1233,7 @@ impl Environment for TestEnvironment {
     123456
   }
 
-  fn get_selection(&self, prompt_message: &str, _: u16, _: &[String]) -> Result<usize> {
+  fn get_selection(&self, prompt_message: &str, _: u16, _: &[String]) -> std::result::Result<usize, crate::utils::PromptError> {
     self.__log_stderr__(prompt_message);
     Ok(*self.selection_result.lock())
   }
@@ -1244,7 +1245,7 @@ impl Environment for TestEnvironment {
     }
   }
 
-  fn confirm_with_strategy(&self, strategy: &dyn ShowConfirmStrategy) -> Result<bool> {
+  fn confirm_with_strategy(&self, strategy: &dyn ShowConfirmStrategy) -> std::result::Result<bool, crate::utils::PromptError> {
     let mut confirm_results = self.confirm_results.lock();
     let result = confirm_results.remove(0).map(|v| v.unwrap_or(strategy.default_value()));
     self.__log_stderr__(&strategy.render(match &result {
@@ -1292,7 +1293,7 @@ impl Environment for TestEnvironment {
     self.progress_bars.get()
   }
 
-  fn compile_wasm(&self, bytes: &[u8]) -> Result<CompilationResult> {
+  fn compile_wasm(&self, bytes: &[u8]) -> Result<CompilationResult, crate::plugins::WasmError> {
     use std::collections::hash_map::Entry;
 
     static COMPILE_RESULTS: Lazy<Mutex<HashMap<u64, CompilationResult>>> = Lazy::new(Default::default);

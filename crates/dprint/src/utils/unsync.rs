@@ -10,8 +10,6 @@ use std::task::Context;
 use std::task::Poll;
 use std::task::Waker;
 
-use anyhow::Result;
-
 use dprint_core::async_runtime::LocalBoxFuture;
 
 // todo: unit tests
@@ -31,7 +29,7 @@ impl<T> Default for AsyncCell<T> {
 }
 
 impl<T> AsyncCell<T> {
-  pub async fn get_or_try_init<'a>(&self, create: impl FnOnce() -> LocalBoxFuture<'a, Result<T>>) -> Result<&T> {
+  pub async fn get_or_try_init<'a, E>(&self, create: impl FnOnce() -> LocalBoxFuture<'a, Result<T, E>>) -> Result<&T, E> {
     let _permit = self.semaphore.acquire();
     unsafe {
       if let Ok(state) = self.state.try_borrow_unguarded()

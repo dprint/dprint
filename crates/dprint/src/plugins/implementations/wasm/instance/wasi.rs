@@ -4,7 +4,6 @@ use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use anyhow::Result;
 use rand::RngCore;
 use wasmtime::Caller;
 use wasmtime::Extern;
@@ -59,7 +58,7 @@ const MAX_WRITE_BYTES: usize = 64 * 1024;
 /// things provided are the clocks, sleeping, random bytes, and writing text
 /// to stdout/stderr (which gets logged). There are no environment variables,
 /// arguments, or preopened directories, so every file system function fails.
-pub fn add_wasi_imports(linker: &mut Linker) -> Result<()> {
+pub fn add_wasi_imports(linker: &mut Linker) -> wasmtime::Result<()> {
   // capabilities
   linker.func_wrap(MODULE, "clock_res_get", clock_res_get)?;
   linker.func_wrap(MODULE, "clock_time_get", clock_time_get)?;
@@ -112,7 +111,7 @@ pub fn add_wasi_imports(linker: &mut Linker) -> Result<()> {
 /// calling, so this allows the module to be instantiated without giving it
 /// any capabilities. Imports from any other module are left undefined so
 /// that instantiating still fails for them.
-pub fn add_unsupported_wasi_imports(linker: &mut Linker, store: &mut Store, module: &wasmtime::Module) -> Result<()> {
+pub fn add_unsupported_wasi_imports(linker: &mut Linker, store: &mut Store, module: &wasmtime::Module) -> wasmtime::Result<()> {
   for import in module.imports() {
     if import.module() != MODULE {
       continue;
@@ -774,7 +773,7 @@ mod tests {
     }
 
     /// Creates a module that exports functions calling the WASI functions.
-    pub fn try_new(imports: &str, body: &str) -> Result<Self> {
+    pub fn try_new(imports: &str, body: &str) -> Result<Self, Box<dyn std::error::Error>> {
       let engine = Engine::default();
       let mut wat = format!("(module {}", imports);
       for (name, params) in FUNCTIONS {
@@ -790,12 +789,12 @@ mod tests {
       wat.push_str(body);
       wat.push(')');
       let wasm = wat::parse_str(wat)?;
-      let module = Module::new(&engine, wasm)?;
+      let module = Module::new(&engine, wasm).map_err(|err| err.to_string())?;
       let mut store = Store::new(&engine, WasmHostState::Empty);
       let mut linker = Linker::new(&engine);
-      add_wasi_imports(&mut linker)?;
-      add_unsupported_wasi_imports(&mut linker, &mut store, &module)?;
-      let instance = linker.instantiate(&mut store, &module)?;
+      add_wasi_imports(&mut linker).map_err(|err| err.to_string())?;
+      add_unsupported_wasi_imports(&mut linker, &mut store, &module).map_err(|err| err.to_string())?;
+      let instance = linker.instantiate(&mut store, &module).map_err(|err| err.to_string())?;
       Ok(Self { store, instance })
     }
 
@@ -803,7 +802,7 @@ mod tests {
       self.try_call(name, args).unwrap()
     }
 
-    pub fn try_call(&mut self, name: &str, args: &[Val]) -> Result<i32> {
+    pub fn try_call(&mut self, name: &str, args: &[Val]) -> wasmtime::Result<i32> {
       let func = self.instance.get_func(&mut self.store, name).unwrap();
       let mut results = vec![Val::I32(0); func.ty(&self.store).results().len()];
       func.call(&mut self.store, args, &mut results)?;

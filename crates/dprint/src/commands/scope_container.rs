@@ -6,13 +6,15 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use anyhow::Context;
-use anyhow::Result;
+use thiserror::Error;
 
 use crate::cache::RemoteCacheMode;
 use crate::commands::process_plugin_approval::get_process_plugin_store_error_message;
 use crate::commands::process_plugin_approval::record_set_up_process_plugins;
+use crate::configuration::ConfigFileOnAnotherMachineError;
 use crate::configuration::Permissions;
+use crate::configuration::ResolveConfigError;
+use crate::configuration::ResolveMainConfigPathError;
 use crate::configuration::ResolvedConfig;
 use crate::configuration::ResolvedConfigPathWithText;
 use crate::configuration::SessionPermissions;
@@ -24,12 +26,58 @@ use crate::configuration::resolve_global_config_path_and_text;
 use crate::configuration::resolve_global_config_path_and_text_at_path_root;
 use crate::environment::Environment;
 use crate::plugins;
+use crate::plugins::PluginCacheError;
 use crate::resolution::PluginsScope;
+use crate::resolution::ResolvePluginsError;
 use crate::resolution::get_unapproved_process_plugins;
 use crate::resolution::resolve_plugins_scope_with_approval;
 use crate::utils::AsyncMutex;
 use crate::utils::Downloader;
 use crate::utils::PathSource;
+use crate::utils::UntrustedDownloadError;
+
+#[derive(Debug, Error)]
+pub enum ScopeContainerError {
+  #[error("failed resolving --config path: {0}")]
+  ResolveConfigOverride(std::io::Error),
+  #[error(transparent)]
+  ConfigFileOnAnotherMachine(#[from] ConfigFileOnAnotherMachineError),
+  #[error(transparent)]
+  ResolveMainConfigPath(Box<ResolveMainConfigPathError>),
+  #[error(transparent)]
+  ResolveConfig(#[from] ResolveConfigError),
+  #[error(transparent)]
+  ResolvePlugins(#[from] ResolvePluginsError),
+  #[error(transparent)]
+  Io(#[from] std::io::Error),
+}
+
+impl From<ResolveMainConfigPathError> for ScopeContainerError {
+  fn from(err: ResolveMainConfigPathError) -> Self {
+    Self::ResolveMainConfigPath(Box::new(err))
+  }
+}
+
+impl ScopeContainerError {
+  pub fn as_untrusted_download(&self) -> Option<&UntrustedDownloadError> {
+    match self {
+      Self::ConfigFileOnAnotherMachine(err) => Some(&err.download),
+      Self::ResolveMainConfigPath(err) => err.as_untrusted_download(),
+      Self::ResolveConfig(err) => err.as_untrusted_download(),
+      Self::ResolvePlugins(err) => err.as_untrusted_download(),
+      Self::ResolveConfigOverride(_) | Self::Io(_) => None,
+    }
+  }
+
+  pub fn as_config_file_on_another_machine(&self) -> Option<&ConfigFileOnAnotherMachineError> {
+    match self {
+      Self::ConfigFileOnAnotherMachine(err) => Some(err),
+      Self::ResolveMainConfigPath(err) => err.as_config_file_on_another_machine(),
+      Self::ResolveConfig(err) => err.as_config_file_on_another_machine(),
+      Self::ResolveConfigOverride(_) | Self::ResolvePlugins(_) | Self::Io(_) => None,
+    }
+  }
+}
 
 type ScopeCell<TEnvironment> = AsyncMutex<Option<CachedScope<TEnvironment>>>;
 
@@ -108,20 +156,23 @@ impl<TEnvironment: Environment> PluginsScopeContainer<TEnvironment> {
   /// Resolves the plugins to format the files in the provided directory with.
   /// `use_global_config` is for using the global config file when there's no
   /// config file in an ancestor directory.
-  pub async fn resolve_by_path(&self, dir_path: &Path, use_global_config: bool) -> Result<Option<Rc<PluginsScope<TEnvironment>>>> {
+  pub async fn resolve_by_path(&self, dir_path: &Path, use_global_config: bool) -> Result<Option<Rc<PluginsScope<TEnvironment>>>, ScopeContainerError> {
     match self.find_config_file(dir_path, use_global_config)? {
       Some(config_file) => Ok(Some(self.resolve_config_file(&config_file).await?)),
       None => Ok(None),
     }
   }
 
-  pub fn find_config_file(&self, dir_path: &Path, use_global_config: bool) -> Result<Option<ResolvedConfigPathWithText>> {
+  pub fn find_config_file(&self, dir_path: &Path, use_global_config: bool) -> Result<Option<ResolvedConfigPathWithText>, ScopeContainerError> {
     Ok(if let Some(path) = &self.config_override {
       // it's used for the directory it's in and known by its path there like `dprint fmt --config` (see
       // `resolve_config_file_dirs_at_path`)
-      let (dirs, found_path) = resolve_config_file_dirs_at_path(&self.environment, path).context("failed resolving --config path")?;
-      let canonical_path = self.environment.canonicalize(path).context("failed resolving --config path")?;
-      let content = self.environment.read_file(&canonical_path).context("failed resolving --config path")?;
+      let (dirs, found_path) = resolve_config_file_dirs_at_path(&self.environment, path).map_err(ScopeContainerError::ResolveConfigOverride)?;
+      let canonical_path = self.environment.canonicalize(path).map_err(ScopeContainerError::ResolveConfigOverride)?;
+      let content = self
+        .environment
+        .read_file(&canonical_path)
+        .map_err(ScopeContainerError::ResolveConfigOverride)?;
       Some(ResolvedConfigPathWithText {
         base_path: dirs.base_path,
         anchored_patterns_base_path: dirs.anchored_patterns_base_path,
@@ -140,7 +191,7 @@ impl<TEnvironment: Environment> PluginsScopeContainer<TEnvironment> {
     })
   }
 
-  pub fn load_config_file(&self, path: &Path) -> Result<Option<ResolvedConfigPathWithText>> {
+  pub fn load_config_file(&self, path: &Path) -> Result<Option<ResolvedConfigPathWithText>, ScopeContainerError> {
     let canonical_path = match self.environment.canonicalize(path) {
       Ok(canonical_path) => canonical_path,
       Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -174,7 +225,7 @@ impl<TEnvironment: Environment> PluginsScopeContainer<TEnvironment> {
     }))
   }
 
-  pub async fn resolve_config_file(&self, config_file: &ResolvedConfigPathWithText) -> Result<Rc<PluginsScope<TEnvironment>>> {
+  pub async fn resolve_config_file(&self, config_file: &ResolvedConfigPathWithText) -> Result<Rc<PluginsScope<TEnvironment>>, ScopeContainerError> {
     let result = self.resolve_config_file_inner(config_file).await;
     // they weren't shut down while this was being resolved, which may not have got to it (ex. it's cached or it failed)
     if self.has_unused_plugins_to_shut_down.get() {
@@ -183,7 +234,7 @@ impl<TEnvironment: Environment> PluginsScopeContainer<TEnvironment> {
     result
   }
 
-  async fn resolve_config_file_inner(&self, config_file: &ResolvedConfigPathWithText) -> Result<Rc<PluginsScope<TEnvironment>>> {
+  async fn resolve_config_file_inner(&self, config_file: &ResolvedConfigPathWithText) -> Result<Rc<PluginsScope<TEnvironment>>, ScopeContainerError> {
     let cell = {
       let mut plugins_scope_by_config = self.plugins_scope_by_config.borrow_mut();
       plugins_scope_by_config.entry(get_config_file_key(config_file)).or_default().clone()
@@ -273,13 +324,13 @@ impl<TEnvironment: Environment> PluginsScopeContainer<TEnvironment> {
     plugin: &crate::plugins::PluginSourceReference,
     config: &str,
     file_matching: &dprint_core::plugins::FileMatchingInfo,
-  ) -> Result<()> {
+  ) -> Result<(), PluginCacheError> {
     self.plugin_resolver.store_file_matching_info(plugin, config, file_matching).await
   }
 
   /// Resolves the config of a config file, merging in the config file of an
   /// ancestor directory when it specifies `"inherit": true`.
-  async fn resolve_config(&self, config_file: &ResolvedConfigPathWithText) -> Result<ResolvedConfig> {
+  async fn resolve_config(&self, config_file: &ResolvedConfigPathWithText) -> Result<ResolvedConfig, ResolveConfigError> {
     // a clock that went back before the time would otherwise have every remote file downloaded again until it's
     // after it again
     let since_secs = std::cmp::min(self.remote_files_since_secs.get(), now_secs(&self.environment));
@@ -289,7 +340,7 @@ impl<TEnvironment: Environment> PluginsScopeContainer<TEnvironment> {
       RemoteCacheMode::Reload => RemoteCacheMode::ReceivedSince { since_secs, reload: true },
       mode @ (RemoteCacheMode::ReceivedSince { .. } | RemoteCacheMode::CacheOnly { .. }) => mode,
     };
-    Ok(resolve_config_from_path_with_ancestors(config_file, remote_cache_mode, self.plugin_resolver.downloader()).await?)
+    resolve_config_from_path_with_ancestors(config_file, remote_cache_mode, self.plugin_resolver.downloader()).await
   }
 
   /// Shuts down the plugins that none of the scopes use anymore (ex. a plugin

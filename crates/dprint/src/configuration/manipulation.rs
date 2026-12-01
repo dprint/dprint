@@ -1,7 +1,3 @@
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::anyhow;
-use anyhow::bail;
 use dprint_core::configuration::ConfigKeyValue;
 use dprint_core::plugins::ConfigChange;
 use dprint_core::plugins::ConfigChangeKind;
@@ -19,6 +15,10 @@ use crate::plugins::PluginSourceReference;
 use crate::utils::PathSource;
 use crate::utils::PluginKind;
 use crate::utils::parse_npm_specifier;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Failed parsing config file: {0}")]
+pub struct ParseConfigFileError(#[from] pub jsonc_parser::errors::ParseError);
 
 #[derive(Debug)]
 pub struct PluginUpdateInfo {
@@ -123,8 +123,8 @@ fn replace_npm_plugin_in_config(file_text: &str, old_reference: &PluginSourceRef
 
 /// Gets the entries of a configuration file's `extends` property, which may be
 /// a string or an array of strings.
-pub fn get_extends_in_config(file_text: &str) -> Result<Vec<String>> {
-  let root = CstRootNode::parse(file_text, &Default::default()).context("Failed parsing config file.")?;
+pub fn get_extends_in_config(file_text: &str) -> Result<Vec<String>, ParseConfigFileError> {
+  let root = CstRootNode::parse(file_text, &Default::default())?;
   Ok(
     get_extends_string_lits(&root)
       .into_iter()
@@ -175,8 +175,8 @@ fn get_extends_string_lits(root: &CstRootNode) -> Vec<jsonc_parser::cst::CstStri
 ///
 /// A package in `npm_packages_to_replace` with no matching entry (e.g. it
 /// lives in an `extends`ed config) is simply a no-op for the removal step.
-pub fn add_plugins_to_config(file_text: &str, npm_packages_to_replace: &[String], urls_to_add: &[String]) -> Result<String> {
-  let root_node = CstRootNode::parse(file_text, &Default::default()).context("Failed parsing config file.")?;
+pub fn add_plugins_to_config(file_text: &str, npm_packages_to_replace: &[String], urls_to_add: &[String]) -> Result<String, ParseConfigFileError> {
+  let root_node = CstRootNode::parse(file_text, &Default::default())?;
 
   // drop pre-existing npm entries for the packages being (re-)added
   if !npm_packages_to_replace.is_empty()
@@ -214,8 +214,8 @@ pub fn add_plugins_to_config(file_text: &str, npm_packages_to_replace: &[String]
 
 /// The text of each element in the config's own `plugins` array, which is
 /// nothing for an element that isn't a string.
-pub fn get_plugin_entries_in_config(file_text: &str) -> Result<Vec<Option<String>>> {
-  let root_node = CstRootNode::parse(file_text, &Default::default()).context("Failed parsing config file.")?;
+pub fn get_plugin_entries_in_config(file_text: &str) -> Result<Vec<Option<String>>, ParseConfigFileError> {
+  let root_node = CstRootNode::parse(file_text, &Default::default())?;
   let Some(plugins) = root_node.object_value().and_then(|obj| obj.array_value("plugins")) else {
     return Ok(Vec::new());
   };
@@ -242,8 +242,8 @@ pub struct PluginEntryToInsert {
 /// Inserts plugins into the config's `plugins` array, which is created when
 /// the config doesn't have one. The plugins need to be in the order they go
 /// in, so with the ones for the end of the array last.
-pub fn insert_plugins_in_config(file_text: &str, plugins_to_insert: &[PluginEntryToInsert]) -> Result<String> {
-  let root_node = CstRootNode::parse(file_text, &Default::default()).context("Failed parsing config file.")?;
+pub fn insert_plugins_in_config(file_text: &str, plugins_to_insert: &[PluginEntryToInsert]) -> Result<String, ParseConfigFileError> {
+  let root_node = CstRootNode::parse(file_text, &Default::default())?;
   if plugins_to_insert.is_empty() {
     return Ok(root_node.to_string());
   }
@@ -272,7 +272,7 @@ pub struct AddPluginConfigBlocksResult {
 /// properties when the file has them, which is where `dprint init` puts the
 /// config blocks of a new config file. A property the file already has is
 /// left alone since it's not known how the user wants the two combined.
-pub fn add_plugin_config_blocks(file_text: &str, blocks: &[(String, serde_json::Value)]) -> Result<AddPluginConfigBlocksResult> {
+pub fn add_plugin_config_blocks(file_text: &str, blocks: &[(String, serde_json::Value)]) -> Result<AddPluginConfigBlocksResult, ParseConfigFileError> {
   let mut skipped_keys = Vec::new();
   if blocks.is_empty() {
     return Ok(AddPluginConfigBlocksResult {
@@ -281,7 +281,7 @@ pub fn add_plugin_config_blocks(file_text: &str, blocks: &[(String, serde_json::
     });
   }
 
-  let root_node = CstRootNode::parse(file_text, &Default::default()).context("Failed parsing config file.")?;
+  let root_node = CstRootNode::parse(file_text, &Default::default())?;
   let root_obj = root_node.object_value_or_set();
   for (config_key, config) in blocks {
     if root_obj.get(config_key).is_some() {
@@ -373,7 +373,7 @@ fn display_path(plugin_key: &str, path: &[ConfigChangePathItem]) -> String {
   text
 }
 
-fn apply_add(plugin_obj: CstObject, path: &[ConfigChangePathItem], value: &ConfigKeyValue) -> Result<()> {
+fn apply_add(plugin_obj: CstObject, path: &[ConfigChangePathItem], value: &ConfigKeyValue) -> Result<(), String> {
   let mut current_node: CstNode = plugin_obj.into();
   for (path_index, path_item) in path.iter().enumerate() {
     match path_item {
@@ -390,7 +390,11 @@ fn apply_add(plugin_obj: CstObject, path: &[ConfigChangePathItem], value: &Confi
                 obj.append(key, config_value_to_cst_json(value));
                 return Ok(());
               } else {
-                bail!("Unsupported. Could not add into {:?} with string key '{}'", current_node.to_string(), key)
+                return Err(format!(
+                  "Unsupported. Could not add into {:?} with string key '{}'",
+                  current_node.to_string(),
+                  key
+                ));
               }
             }
           }
@@ -398,21 +402,21 @@ fn apply_add(plugin_obj: CstObject, path: &[ConfigChangePathItem], value: &Confi
           let property = current_node
             .as_object()
             .and_then(|obj| obj.get(key))
-            .ok_or_else(|| anyhow!("Expected property '{}'.", key))?;
-          let value = property.value().ok_or_else(|| anyhow!("Expected value for property '{}'.", key))?;
+            .ok_or_else(|| format!("Expected property '{}'.", key))?;
+          let value = property.value().ok_or_else(|| format!("Expected value for property '{}'.", key))?;
           current_node = value;
         }
       }
       ConfigChangePathItem::Number(array_index) => {
         let array_index = *array_index;
-        let array = current_node.as_array().ok_or_else(|| anyhow!("Expected array."))?;
+        let array = current_node.as_array().ok_or_else(|| "Expected array.".to_string())?;
         if path_index == path.len() - 1 {
           array.insert(array_index, config_value_to_cst_json(value));
           return Ok(());
         } else {
           let mut elements = array.elements();
           if array_index >= elements.len() {
-            bail!("Expected array index '{}' to be less than the length of the array.", array_index);
+            return Err(format!("Expected array index '{}' to be less than the length of the array.", array_index));
           }
           current_node = elements.remove(array_index);
         }
@@ -420,11 +424,11 @@ fn apply_add(plugin_obj: CstObject, path: &[ConfigChangePathItem], value: &Confi
     }
   }
 
-  bail!("Failed to discover item to add to.")
+  Err("Failed to discover item to add to.".to_string())
 }
 
-fn apply_set(plugin_obj: CstObject, path: &[ConfigChangePathItem], value: &ConfigKeyValue) -> Result<()> {
-  fn replace_node(node: CstNode, value: CstInputValue) -> Result<()> {
+fn apply_set(plugin_obj: CstObject, path: &[ConfigChangePathItem], value: &ConfigKeyValue) -> Result<(), String> {
+  fn replace_node(node: CstNode, value: CstInputValue) -> Result<(), String> {
     match node {
       CstNode::Container(n) => match n {
         CstContainerNode::Root(_) => unreachable!(),
@@ -435,7 +439,7 @@ fn apply_set(plugin_obj: CstObject, path: &[ConfigChangePathItem], value: &Confi
           n.replace_with(value);
         }
         CstContainerNode::ObjectProp(_) => {
-          bail!("Cannot replace an object property.");
+          return Err("Cannot replace an object property.".to_string());
         }
       },
       CstNode::Leaf(n) => match n {
@@ -467,8 +471,8 @@ fn apply_set(plugin_obj: CstObject, path: &[ConfigChangePathItem], value: &Confi
         let property = current_node
           .as_object()
           .and_then(|obj| obj.get(key))
-          .ok_or_else(|| anyhow!("Expected property '{}'.", key))?;
-        let property_value = property.value().ok_or_else(|| anyhow!("Expected value for property '{}'.", key))?;
+          .ok_or_else(|| format!("Expected property '{}'.", key))?;
+        let property_value = property.value().ok_or_else(|| format!("Expected value for property '{}'.", key))?;
         if path_index == path.len() - 1 {
           return replace_node(property_value, config_value_to_cst_json(value));
         } else {
@@ -477,10 +481,10 @@ fn apply_set(plugin_obj: CstObject, path: &[ConfigChangePathItem], value: &Confi
       }
       ConfigChangePathItem::Number(array_index) => {
         let array_index = *array_index;
-        let array = current_node.as_array().ok_or_else(|| anyhow!("Expected array."))?;
+        let array = current_node.as_array().ok_or_else(|| "Expected array.".to_string())?;
         let mut elements = array.elements();
         if array_index >= elements.len() {
-          bail!("Expected array index '{}' to be less than the length of the array.", array_index);
+          return Err(format!("Expected array index '{}' to be less than the length of the array.", array_index));
         }
         let element = elements.remove(array_index);
         if path_index == path.len() - 1 {
@@ -492,29 +496,29 @@ fn apply_set(plugin_obj: CstObject, path: &[ConfigChangePathItem], value: &Confi
     }
   }
 
-  bail!("Failed to discover item to set.")
+  Err("Failed to discover item to set.".to_string())
 }
 
-fn apply_remove(plugin_obj: CstObject, path: &[ConfigChangePathItem]) -> Result<()> {
+fn apply_remove(plugin_obj: CstObject, path: &[ConfigChangePathItem]) -> Result<(), String> {
   let mut current_node: CstNode = plugin_obj.into();
   for (path_index, path_item) in path.iter().enumerate() {
     match path_item {
       ConfigChangePathItem::String(key) => {
-        let obj = current_node.as_object().ok_or_else(|| anyhow!("Expected object for property '{}'.", key))?;
-        let property = obj.get(key).ok_or_else(|| anyhow!("Expected property '{}'.", key))?;
+        let obj = current_node.as_object().ok_or_else(|| format!("Expected object for property '{}'.", key))?;
+        let property = obj.get(key).ok_or_else(|| format!("Expected property '{}'.", key))?;
         if path_index == path.len() - 1 {
           property.remove();
           return Ok(());
         } else {
-          current_node = property.value().ok_or_else(|| anyhow!("Failed to find value for property '{}'.", key))?;
+          current_node = property.value().ok_or_else(|| format!("Failed to find value for property '{}'.", key))?;
         }
       }
       ConfigChangePathItem::Number(array_index) => {
         let array_index = *array_index;
-        let array = current_node.as_array().ok_or_else(|| anyhow!("Expected array."))?;
+        let array = current_node.as_array().ok_or_else(|| "Expected array.".to_string())?;
         let mut elements = array.elements();
         if array_index >= elements.len() {
-          bail!("Expected array index '{}' to be less than the length of the array.", array_index);
+          return Err(format!("Expected array index '{}' to be less than the length of the array.", array_index));
         }
         let element = elements.remove(array_index);
         if path_index == path.len() - 1 {
@@ -527,7 +531,7 @@ fn apply_remove(plugin_obj: CstObject, path: &[ConfigChangePathItem]) -> Result<
     }
   }
 
-  bail!("Failed to discover item to remove.")
+  Err("Failed to discover item to remove.".to_string())
 }
 
 fn config_value_to_cst_json(value: &ConfigKeyValue) -> CstInputValue {

@@ -1,8 +1,3 @@
-use anyhow::Context;
-use anyhow::Error;
-use anyhow::Result;
-use anyhow::anyhow;
-use anyhow::bail;
 use deno_semver::Version;
 use deno_terminal::colors;
 use dprint_core::async_runtime::future;
@@ -13,6 +8,7 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
+use thiserror::Error;
 use url::Url;
 
 use crate::arg_parser::CliArgs;
@@ -29,13 +25,18 @@ use crate::environment::Environment;
 use crate::paths::get_plugin_names_for_file_on_disk;
 use crate::plugins::FetchNpmLatestInfo;
 use crate::plugins::InfoFilePluginInfo;
-use crate::plugins::MinimumDependencyAgeError;
+use crate::plugins::NpmResolutionError;
+use crate::plugins::PluginCacheError;
 use crate::plugins::PluginNpmInfo;
 use crate::plugins::PluginResolver;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::PluginUpdateUrlInfo;
 use crate::plugins::PluginWrapper;
+use crate::plugins::ReadInfoFileError;
+use crate::plugins::ReadUpdateUrlError;
 use crate::plugins::ResolveNpmLatestOptions;
+use crate::plugins::ResolveNpmPluginError;
+use crate::plugins::ResolvePluginError;
 use crate::plugins::detect_npm_plugin_kind_in_node_modules;
 use crate::plugins::fetch_npm_latest_info;
 use crate::plugins::parse_plugin_source_reference;
@@ -46,17 +47,105 @@ use crate::plugins::resolve_npm_latest_version;
 use crate::resolution::GetPluginResult;
 use crate::resolution::ResolvePluginsError;
 use crate::resolution::ResolvePluginsScopeAndPathsOptions;
+use crate::resolution::ResolveScopeAndPathsError;
 use crate::resolution::resolve_plugins_scope;
 use crate::resolution::resolve_plugins_scope_and_paths;
 use crate::utils::CachedDownloader;
 use crate::utils::DependencyAgeCutoff;
 use crate::utils::Downloader;
-use crate::utils::HostNotAllowedError;
 use crate::utils::MinimumDependencyAgeArg;
+use crate::utils::ParseNpmSpecifierError;
 use crate::utils::PathSource;
 use crate::utils::PluginKind;
+use crate::utils::PromptError;
 use crate::utils::parse_npm_specifier;
 use crate::utils::pretty_print_json_text;
+
+#[derive(Debug, Error)]
+pub enum ConfigCommandError {
+  #[error(transparent)]
+  ResolveConfig(#[from] ResolveConfigError),
+  #[error(transparent)]
+  ResolveMainConfigPath(#[from] ResolveMainConfigPathError),
+  #[error(transparent)]
+  ResolvePlugins(#[from] ResolvePluginsError),
+  #[error(transparent)]
+  ResolveScopeAndPaths(#[from] ResolveScopeAndPathsError),
+  #[error(transparent)]
+  InitConfig(#[from] InitConfigError),
+  #[error(transparent)]
+  ParseConfigFile(#[from] ParseConfigFileError),
+  #[error(transparent)]
+  WriteInitPreferences(#[from] WriteInitPreferencesError),
+  #[error(transparent)]
+  Prompt(#[from] PromptError),
+  #[error(transparent)]
+  ResolveNpmPlugin(#[from] ResolveNpmPluginError),
+  #[error(transparent)]
+  PluginCache(#[from] PluginCacheError),
+  #[error(transparent)]
+  NpmResolution(#[from] NpmResolutionError),
+  #[error(transparent)]
+  ParseNpmSpecifier(#[from] ParseNpmSpecifierError),
+  #[error(transparent)]
+  ReadUpdateUrl(#[from] ReadUpdateUrlError),
+  #[error(transparent)]
+  UrlParse(#[from] url::ParseError),
+  #[error(transparent)]
+  Format(#[from] plugins::FormatError),
+  #[error(transparent)]
+  Json(#[from] serde_json::Error),
+  #[error(transparent)]
+  Io(#[from] std::io::Error),
+  #[error(
+    "Could not find system config directory. \
+    Maybe specify the DPRINT_CONFIG_DIR environment \
+    variable to say where to store the global dprint configuration file: {0}"
+  )]
+  SystemConfigDirNotFound(std::io::Error),
+  #[error("Configuration file '{}' already exists.", .0.display())]
+  ConfigFileAlreadyExists(PathBuf),
+  #[error("Changing the plugins to prefer needs an interactive terminal.")]
+  PreferencesNeedInteractiveTerminal,
+  #[error("Could not find a configuration file. Create one with `dprint init{}`", if *is_global { " --global" } else { "" })]
+  ConfigNotFoundForEdit { is_global: bool },
+  #[error("Cannot edit a remote configuration file '{0}'")]
+  CannotEditRemoteConfig(Url),
+  #[error("Cannot edit an npm configuration '{0}'")]
+  CannotEditNpmConfig(String),
+  #[error("Failed to launch editor with command: {command}: {err}")]
+  LaunchEditor { command: String, err: std::io::Error },
+  #[error("Editor exited with code: {0}")]
+  EditorExitedWithCode(i32),
+  #[error("Cannot update plugins in a remote configuration.")]
+  CannotUpdateRemoteConfig,
+  #[error("--no-version / --package-json require an explicit `npm:` specifier.")]
+  NoVersionRequiresNpmSpecifier,
+  #[error("Could not find any plugins to add. Please provide one by specifying `dprint add <plugin-url>`.")]
+  NoPluginsToAdd,
+  #[error("--no-version / --package-json only apply to `npm:` specifiers (got '{0}').")]
+  NoVersionOnlyForNpm(String),
+  #[error("Failed finding the plugin by name. Maybe specify an npm package instead (ex. `dprint add npm:{suggestion}`): {err}")]
+  FindPluginByNameHostNotAllowed { suggestion: String, err: Box<ReadUpdateUrlError> },
+  #[error("Could not find plugin with name '{name}'. Please fix the name or try a url instead.{trailing_message}")]
+  PluginNameNotFound { name: String, trailing_message: String },
+  #[error("Config path {} has no parent directory.", .0.display())]
+  ConfigPathHasNoParent(PathBuf),
+  #[error("--no-version cannot be combined with a versioned specifier: {0}")]
+  NoVersionWithVersionedSpecifier(String),
+  #[error("Resolving latest version for package.json entry of {name}: {err}")]
+  ResolveLatestForPackageJson { name: String, err: Box<NpmResolutionError> },
+  #[error("Failed parsing {}: {err}", path.display())]
+  ParsePackageJson { path: PathBuf, err: jsonc_parser::errors::ParseError },
+  #[error("Failed downloading info file. {0}")]
+  DownloadInfoFile(ReadInfoFileError),
+  #[error("Cannot specify plugins for this sub command. Sorry, too much work for me.")]
+  CannotSpecifyPluginsForUpdate,
+  #[error("Failed running plugin config updates: {0}")]
+  RunPluginConfigUpdates(Box<ConfigCommandError>),
+  #[error("Plugin had {0} diagnostic(s)")]
+  PluginHadDiagnostics(usize),
+}
 
 pub struct InitConfigFileOptions<'a> {
   pub global: bool,
@@ -72,7 +161,7 @@ pub async fn init_config_file<TEnvironment: Environment>(
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
   options: InitConfigFileOptions<'_>,
-) -> Result<()> {
+) -> Result<(), ConfigCommandError> {
   let result = init_config_file_inner(environment, plugin_resolver, options).await;
   // a plugin may have been started in order to show its options
   plugin_resolver.clear_and_shutdown_initialized().await;
@@ -83,7 +172,7 @@ async fn init_config_file_inner<TEnvironment: Environment>(
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
   options: InitConfigFileOptions<'_>,
-) -> Result<()> {
+) -> Result<(), ConfigCommandError> {
   struct ConfigPaths {
     /// Where to look for an existing config file, in order of precedence.
     candidates: Vec<PathBuf>,
@@ -100,15 +189,9 @@ async fn init_config_file_inner<TEnvironment: Environment>(
     }
   }
 
-  fn get_config_paths(environment: &impl Environment, options: &InitConfigFileOptions<'_>) -> Result<ConfigPaths> {
+  fn get_config_paths(environment: &impl Environment, options: &InitConfigFileOptions<'_>) -> Result<ConfigPaths, ConfigCommandError> {
     if options.global {
-      let directory = crate::configuration::resolve_global_config_dir(environment).with_context(|| {
-        concat!(
-          "Could not find system config directory. ",
-          "Maybe specify the DPRINT_CONFIG_DIR environment ",
-          "variable to say where to store the global dprint configuration file."
-        )
-      })?;
+      let directory = crate::configuration::resolve_global_config_dir(environment).map_err(ConfigCommandError::SystemConfigDirNotFound)?;
       Ok(ConfigPaths::create_first(Vec::from([
         directory.join("dprint.jsonc"),
         directory.join("dprint.json"),
@@ -141,7 +224,7 @@ async fn init_config_file_inner<TEnvironment: Environment>(
     // there's nothing to prompt with when there's no terminal, so keep telling
     // the user the file is there rather than doing something they didn't ask for
     if non_interactive {
-      bail!("Configuration file '{}' already exists.", existing_path.display())
+      return Err(ConfigCommandError::ConfigFileAlreadyExists(existing_path.clone()));
     }
     return add_missing_plugins_to_config_file(environment, plugin_resolver, existing_path.clone(), &options).await;
   }
@@ -176,15 +259,18 @@ async fn init_config_file_inner<TEnvironment: Environment>(
 
 /// Lets the user change the plugins `dprint init` prefers, which is what
 /// `dprint init --preferences` does.
-pub async fn edit_init_preferences<TEnvironment: Environment>(environment: &TEnvironment, plugin_resolver: &Rc<PluginResolver<TEnvironment>>) -> Result<()> {
+pub async fn edit_init_preferences<TEnvironment: Environment>(
+  environment: &TEnvironment,
+  plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
+) -> Result<(), ConfigCommandError> {
   if !environment.is_terminal_interactive() {
-    bail!("Changing the plugins to prefer needs an interactive terminal.");
+    return Err(ConfigCommandError::PreferencesNeedInteractiveTerminal);
   }
   let options_loader = Rc::new(PluginResolverOptionsLoader::new(environment.clone(), plugin_resolver.clone()));
   let result = prompt_for_init_preferences(plugin_resolver.downloader(), Some(options_loader)).await;
   // a plugin may have been started in order to show its options
   plugin_resolver.clear_and_shutdown_initialized().await;
-  result
+  Ok(result?)
 }
 
 /// Adds plugins to a config file that already exists, which is what `dprint
@@ -197,7 +283,7 @@ async fn add_missing_plugins_to_config_file<TEnvironment: Environment>(
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
   config_file_path: PathBuf,
   options: &InitConfigFileOptions<'_>,
-) -> Result<()> {
+) -> Result<(), ConfigCommandError> {
   let (dirs, _) = resolve_config_file_dirs_at_path(environment, &environment.cwd().as_ref().join(&config_file_path))?;
   let config_file_path = environment.canonicalize(&config_file_path)?;
   let config_dir = config_file_path.parent();
@@ -298,23 +384,21 @@ async fn add_missing_plugins_to_config_file<TEnvironment: Environment>(
   Ok(())
 }
 
-pub async fn edit_config_file<TEnvironment: Environment>(args: &CliArgs, downloader: &Downloader<TEnvironment>) -> Result<()> {
+pub async fn edit_config_file<TEnvironment: Environment>(args: &CliArgs, downloader: &Downloader<TEnvironment>) -> Result<(), ConfigCommandError> {
   let environment = downloader.environment();
-  let config_path_and_bytes = resolve_main_config_path_and_bytes(args, downloader).await?.ok_or_else(|| {
-    let is_global = args.config_discovery(environment).is_global();
-    anyhow::anyhow!(
-      "Could not find a configuration file. Create one with `dprint init{}`",
-      if is_global { " --global" } else { "" }
-    )
-  })?;
+  let config_path_and_bytes = resolve_main_config_path_and_bytes(args, downloader)
+    .await?
+    .ok_or_else(|| ConfigCommandError::ConfigNotFoundForEdit {
+      is_global: args.config_discovery(environment).is_global(),
+    })?;
 
   let config_path = match config_path_and_bytes.source {
     PathSource::Local(source) => source.path,
     PathSource::Remote(source) => {
-      bail!("Cannot edit a remote configuration file '{}'", source.url)
+      return Err(ConfigCommandError::CannotEditRemoteConfig(source.url));
     }
     PathSource::Npm(source) => {
-      bail!("Cannot edit an npm configuration '{}'", source.specifier.display())
+      return Err(ConfigCommandError::CannotEditNpmConfig(source.specifier.display()));
     }
   };
 
@@ -328,13 +412,14 @@ pub async fn edit_config_file<TEnvironment: Environment>(args: &CliArgs, downloa
     .map(|s| format!("\"{}\"", s.to_string_lossy().replace("\"", "\\\"")))
     .collect::<Vec<_>>()
     .join(" ");
-  let exit_code = environment
-    .run_command_get_status(args)
-    .with_context(|| format!("Failed to launch editor with command: {}", command_text_for_err))?;
+  let exit_code = environment.run_command_get_status(args).map_err(|err| ConfigCommandError::LaunchEditor {
+    command: command_text_for_err,
+    err,
+  })?;
 
   if let Some(exit_code) = exit_code.filter(|c| *c != 0) {
     // todo: use an exit code error
-    bail!("Editor exited with code: {}", exit_code);
+    return Err(ConfigCommandError::EditorExitedWithCode(exit_code));
   }
 
   Ok(())
@@ -362,7 +447,7 @@ pub async fn add_plugin_config_file<TEnvironment: Environment>(
   options: AddPluginsOptions<'_>,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> Result<()> {
+) -> Result<(), ConfigCommandError> {
   let AddPluginsOptions {
     plugin_names_or_urls,
     no_version,
@@ -373,7 +458,7 @@ pub async fn add_plugin_config_file<TEnvironment: Environment>(
   let config = resolve_config_from_args(args, plugin_resolver.downloader()).await?;
   let config_path = match config.source {
     PathSource::Local(source) => source.path,
-    PathSource::Remote(_) | PathSource::Npm(_) => bail!("Cannot update plugins in a remote configuration."),
+    PathSource::Remote(_) | PathSource::Npm(_) => return Err(ConfigCommandError::CannotUpdateRemoteConfig),
   };
   // the config file's directory is where an .npmrc setting `min-release-age`
   // is looked for, the same place the registry is resolved from
@@ -391,11 +476,11 @@ pub async fn add_plugin_config_file<TEnvironment: Environment>(
 
   let plugin_urls_to_add = if plugin_names_or_urls.is_empty() {
     if no_version || update_package_json {
-      bail!("--no-version / --package-json require an explicit `npm:` specifier.");
+      return Err(ConfigCommandError::NoVersionRequiresNpmSpecifier);
     }
     let mut possible_plugins = get_possible_plugins_to_add(environment, plugin_resolver, config.plugins).await?;
     if possible_plugins.is_empty() {
-      bail!("Could not find any plugins to add. Please provide one by specifying `dprint add <plugin-url>`.");
+      return Err(ConfigCommandError::NoPluginsToAdd);
     }
     let index = environment.get_selection(
       "Select a plugin to add:",
@@ -488,7 +573,7 @@ async fn resolve_plugin_url_to_add<TEnvironment: Environment>(
   npm_packages_to_replace: &mut Vec<String>,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> Result<Option<String>> {
+) -> Result<Option<String>, ConfigCommandError> {
   let ResolvePluginUrlOptions {
     plugin_name_or_url,
     config_path,
@@ -528,7 +613,7 @@ async fn resolve_plugin_url_to_add<TEnvironment: Environment>(
     return Ok(Some(resolved.url));
   }
   if no_version || update_package_json {
-    bail!("--no-version / --package-json only apply to `npm:` specifiers (got '{}').", plugin_name_or_url);
+    return Err(ConfigCommandError::NoVersionOnlyForNpm(plugin_name_or_url.to_string()));
   }
   match Url::parse(plugin_name_or_url) {
     Ok(url) => {
@@ -548,15 +633,15 @@ async fn resolve_plugin_url_to_add<TEnvironment: Environment>(
         &Url::parse(&format!("https://plugins.dprint.dev/{}/latest.json", plugin_name))?,
       )
       .await
-      .map_err(|err| match HostNotAllowedError::is_in(&err) {
-        true => err.context(format!(
-          "Failed finding the plugin by name. Maybe specify an npm package instead (ex. `dprint add npm:{}`)",
-          match plugin_name_or_url.contains('/') {
+      .map_err(|err| match err.is_host_not_allowed() {
+        true => ConfigCommandError::FindPluginByNameHostNotAllowed {
+          suggestion: match plugin_name_or_url.contains('/') {
             true => "<package>".to_string(),
             false => format!("@dprint/{}", plugin_name_or_url),
-          }
-        )),
-        false => err,
+          },
+          err: Box::new(err),
+        },
+        false => ConfigCommandError::ReadUpdateUrl(err),
       })? {
         Some(result) => result,
         None => {
@@ -576,11 +661,10 @@ async fn resolve_plugin_url_to_add<TEnvironment: Environment>(
           } else {
             String::new()
           };
-          bail!(
-            "Could not find plugin with name '{}'. Please fix the name or try a url instead.{}",
-            plugin_name_or_url,
+          return Err(ConfigCommandError::PluginNameNotFound {
+            name: plugin_name_or_url.to_string(),
             trailing_message,
-          )
+          });
         }
       };
       plugin.warn_if_deprecated(plugin_name_or_url, environment);
@@ -654,7 +738,7 @@ async fn resolve_plugin_url_to_add<TEnvironment: Environment>(
 /// cache so the first `dprint fmt` is a hit) and the computed checksum is
 /// appended. Only wasm/json plugin URLs can be checksummed; any other URL is
 /// returned unchanged.
-async fn ensure_url_checksum<TEnvironment: Environment>(url: String, plugin_resolver: &Rc<PluginResolver<TEnvironment>>) -> Result<String> {
+async fn ensure_url_checksum<TEnvironment: Environment>(url: String, plugin_resolver: &Rc<PluginResolver<TEnvironment>>) -> Result<String, ConfigCommandError> {
   let parsed = crate::utils::parse_checksum_path_or_url(&url);
   if parsed.checksum.is_some() {
     return Ok(url);
@@ -719,7 +803,7 @@ async fn resolve_npm_plugin_to_add<TEnvironment: Environment>(
   options: ResolveNpmAddOptions<'_>,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> Result<ResolvedNpmPluginAdd> {
+) -> Result<ResolvedNpmPluginAdd, ConfigCommandError> {
   let ResolveNpmAddOptions {
     text,
     config_path,
@@ -743,13 +827,13 @@ async fn resolve_npm_plugin_to_add<TEnvironment: Environment>(
   // soft fall-through that silently skips the package.json walk.
   let start_dir = config_path
     .parent()
-    .ok_or_else(|| anyhow!("Config path {} has no parent directory.", config_path.display()))?;
+    .ok_or_else(|| ConfigCommandError::ConfigPathHasNoParent(config_path.as_ref().to_path_buf()))?;
   let start_dir_ref: &Path = start_dir.as_ref();
   let name = parsed.specifier.name.clone();
 
   if let Some(version) = &parsed.specifier.version {
     if no_version {
-      bail!("--no-version cannot be combined with a versioned specifier: {}", text);
+      return Err(ConfigCommandError::NoVersionWithVersionedSpecifier(text.to_string()));
     }
     // pass the user's spec through verbatim when there's nothing to add: it
     // already carries a checksum, or it names a plugin file and we aren't
@@ -793,7 +877,10 @@ async fn resolve_npm_plugin_to_add<TEnvironment: Environment>(
         plugin_resolver.downloader(),
       )
       .await
-      .with_context(|| format!("Resolving latest version for package.json entry of {}", name))?;
+      .map_err(|err| ConfigCommandError::ResolveLatestForPackageJson {
+        name: name.clone(),
+        err: Box::new(err),
+      })?;
       Some((name.clone(), format!("^{}", info.version)))
     } else {
       None
@@ -890,13 +977,17 @@ fn unversioned_npm_add_url(parsed: &crate::utils::ParsedNpmSpecifier, explicit_p
 /// anywhere along the walk — the dprint.json change is still saved so the
 /// user only has to add a `package.json` (or rerun with no `--package-json`)
 /// to recover; bailing would leave them with a partially-applied add.
-fn apply_package_json_additions(config_path: &CanonicalizedPathBuf, additions: &[(String, String)], environment: &impl Environment) -> Result<()> {
+fn apply_package_json_additions(
+  config_path: &CanonicalizedPathBuf,
+  additions: &[(String, String)],
+  environment: &impl Environment,
+) -> Result<(), ConfigCommandError> {
   use jsonc_parser::cst::CstRootNode;
   use jsonc_parser::json;
 
   let start_dir = config_path
     .parent()
-    .ok_or_else(|| anyhow!("Config path {} has no parent directory.", config_path.display()))?;
+    .ok_or_else(|| ConfigCommandError::ConfigPathHasNoParent(config_path.as_ref().to_path_buf()))?;
   let mut pkg_path = None;
   for dir in start_dir.as_ref().ancestors() {
     let candidate = dir.join("package.json");
@@ -917,7 +1008,7 @@ fn apply_package_json_additions(config_path: &CanonicalizedPathBuf, additions: &
   };
 
   let text = environment.read_file(&pkg_path)?;
-  let root = CstRootNode::parse(&text, &Default::default()).with_context(|| format!("Failed parsing {}", pkg_path.display()))?;
+  let root = CstRootNode::parse(&text, &Default::default()).map_err(|err| ConfigCommandError::ParsePackageJson { path: pkg_path.clone(), err })?;
   let root_obj = root.object_value_or_set();
   let dev_deps = root_obj.object_value_or_set("devDependencies");
   dev_deps.ensure_multiline();
@@ -982,10 +1073,10 @@ async fn get_possible_plugins_to_add<TEnvironment: Environment>(
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
   current_plugins: Vec<PluginSourceReference>,
-) -> Result<Vec<InfoFilePluginInfo>> {
+) -> Result<Vec<InfoFilePluginInfo>, ConfigCommandError> {
   let info_file = read_info_file(plugin_resolver.downloader())
     .await
-    .map_err(|err| anyhow!("Failed downloading info file. {:#}", err))?;
+    .map_err(ConfigCommandError::DownloadInfoFile)?;
   let current_plugin_names = get_config_file_plugin_names(environment, plugin_resolver, current_plugins).await;
   Ok(
     info_file
@@ -1005,7 +1096,7 @@ pub async fn install_plugins<TEnvironment: Environment>(
   args: &CliArgs,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> Result<()> {
+) -> Result<(), ConfigCommandError> {
   // resolving the plugins is what downloads and sets them up
   let plugins = if cmd.recursive && args.config_discovery(environment).traverse_descendants() {
     // the directory tree is searched to find the other config files
@@ -1074,14 +1165,14 @@ pub async fn update_plugins_config_file<TEnvironment: Environment>(
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
   options: UpdatePluginsOptions,
-) -> Result<()> {
+) -> Result<(), ConfigCommandError> {
   let UpdatePluginsOptions {
     yes_to_prompts,
     dry_run,
     minimum_dependency_age,
   } = options;
   if !args.plugins.is_empty() {
-    bail!("Cannot specify plugins for this sub command. Sorry, too much work for me.");
+    return Err(ConfigCommandError::CannotSpecifyPluginsForUpdate);
   }
 
   let file_pattern_args = FilePatternArgs {
@@ -1212,7 +1303,7 @@ pub async fn update_plugins_config_file<TEnvironment: Environment>(
         age_cutoff,
       },
     )
-    .await?;
+    .await;
 
     let mut updated_plugins = Vec::with_capacity(plugins_to_update.len());
     for result in plugins_to_update {
@@ -1300,14 +1391,15 @@ pub async fn update_plugins_config_file<TEnvironment: Environment>(
   }
 
   if dry_run {
-    return preview_plugin_config_updates(environment, plugin_resolver, &updates_per_scope, &extends_updated_paths, &dry_run_texts).await;
+    preview_plugin_config_updates(environment, plugin_resolver, &updates_per_scope, &extends_updated_paths, &dry_run_texts).await;
+    return Ok(());
   }
 
   // now resolve the plugins again in every scope and run their config updates
 
   run_plugin_config_updates(environment, args, &file_pattern_args, plugin_resolver, &updates_per_scope)
     .await
-    .with_context(|| "Failed running plugin config updates.".to_string())?;
+    .map_err(|err| ConfigCommandError::RunPluginConfigUpdates(Box::new(err)))?;
 
   // updating ran the process plugins of each config file, which is the same as choosing to run
   // them, so the editors run them too with the configuration they were updated to
@@ -1338,7 +1430,7 @@ async fn preview_plugin_config_updates<TEnvironment: Environment>(
   updates_per_scope: &HashMap<CanonicalizedPathBuf, Vec<PluginUpdateInfo>>,
   extends_updated_paths: &HashSet<CanonicalizedPathBuf>,
   dry_run_texts: &HashMap<CanonicalizedPathBuf, String>,
-) -> Result<()> {
+) {
   let mut any_updates = false;
   // sort for deterministic output — `updates_per_scope` is a HashMap
   let mut config_paths = updates_per_scope.keys().collect::<Vec<_>>();
@@ -1423,8 +1515,6 @@ async fn preview_plugin_config_updates<TEnvironment: Environment>(
   } else {
     log_stderr_info!(environment, "{}", colors::gray("No updates available."));
   }
-
-  Ok(())
 }
 
 async fn run_plugin_config_updates<TEnvironment: Environment>(
@@ -1433,7 +1523,7 @@ async fn run_plugin_config_updates<TEnvironment: Environment>(
   file_pattern_args: &FilePatternArgs,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
   updates_per_scope: &HashMap<CanonicalizedPathBuf, Vec<PluginUpdateInfo>>,
-) -> Result<()> {
+) -> Result<(), ConfigCommandError> {
   let config_discovery = args.config_discovery(environment);
   let scopes = resolve_plugins_scope_and_paths(
     args,
@@ -1530,9 +1620,19 @@ async fn run_plugin_config_updates<TEnvironment: Environment>(
   Ok(())
 }
 
+#[derive(Debug, Error)]
+enum ResolvePluginUpdateError {
+  #[error(transparent)]
+  ResolvePlugin(#[from] ResolvePluginError),
+  #[error(transparent)]
+  NpmResolution(#[from] NpmResolutionError),
+  #[error(transparent)]
+  PluginCache(#[from] PluginCacheError),
+}
+
 struct PluginUpdateError {
   name: String,
-  error: Error,
+  error: ResolvePluginUpdateError,
 }
 
 /// What a config file's plugins may update to beyond their own update urls.
@@ -1567,12 +1667,12 @@ async fn get_plugins_to_update<TEnvironment: Environment>(
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
   plugins: Vec<PluginSourceReference>,
   context: PluginUpdateContext,
-) -> Result<Vec<Result<PluginUpdateInfo, PluginUpdateError>>> {
+) -> Vec<Result<PluginUpdateInfo, PluginUpdateError>> {
   async fn resolve_plugin_update_info<TEnvironment: Environment>(
     environment: &TEnvironment,
     plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
     plugin_reference: PluginSourceReference,
-    plugin_result: Result<Rc<PluginWrapper>>,
+    plugin_result: Result<Rc<PluginWrapper>, ResolvePluginError>,
     context: PluginUpdateContext,
   ) -> Option<Result<PluginUpdateInfo, PluginUpdateError>> {
     let plugin = match plugin_result {
@@ -1580,7 +1680,7 @@ async fn get_plugins_to_update<TEnvironment: Environment>(
       Err(error) => {
         return Some(Err(PluginUpdateError {
           name: plugin_reference.path_source.display(),
-          error,
+          error: error.into(),
         }));
       }
     };
@@ -1609,13 +1709,13 @@ async fn get_plugins_to_update<TEnvironment: Environment>(
         Err(err) => {
           // being held back by the minimum dependency age isn't a failure to
           // update — the plugin stays where it is until its version ages in
-          if let Some(err) = err.downcast_ref::<MinimumDependencyAgeError>() {
+          if let Some(err) = err.as_minimum_dependency_age() {
             log_warn!(environment, "Skipping {}. {}", plugin.info().name, err);
             return None;
           }
           return Some(Err(PluginUpdateError {
             name: plugin_reference.path_source.display(),
-            error: err,
+            error: err.into(),
           }));
         }
       };
@@ -1656,7 +1756,7 @@ async fn get_plugins_to_update<TEnvironment: Environment>(
         Err(error) => {
           return Some(Err(PluginUpdateError {
             name: plugin_reference.path_source.display(),
-            error,
+            error: error.into(),
           }));
         }
       };
@@ -1717,7 +1817,7 @@ async fn get_plugins_to_update<TEnvironment: Environment>(
           }));
         }
         // keep the plugin on its url, which still works
-        Err(err) if err.downcast_ref::<MinimumDependencyAgeError>().is_some() => {
+        Err(err) if err.is_minimum_dependency_age() => {
           log_warn!(environment, "Not moving {} to npm yet. {}", plugin.info().name, err)
         }
         Err(err) => log_warn!(
@@ -1778,7 +1878,7 @@ async fn get_plugins_to_update<TEnvironment: Environment>(
       final_infos.push(info);
     }
   }
-  Ok(final_infos)
+  final_infos
 }
 
 /// An `npm:` specifier in the `extends` of a configuration file with a newer
@@ -1793,9 +1893,25 @@ struct ExtendsUpdateInfo {
   has_checksum: bool,
 }
 
+#[derive(Debug, Error)]
+enum ResolveExtendsUpdateError {
+  #[error(transparent)]
+  ParseNpmSpecifier(#[from] ParseNpmSpecifierError),
+  #[error(transparent)]
+  NpmResolution(#[from] NpmResolutionError),
+  #[error(transparent)]
+  ResolveNpmExtends(#[from] ResolveNpmExtendsError),
+  #[error(transparent)]
+  ResolveConfig(#[from] ResolveConfigError),
+  #[error("Failed getting the checksum of the npm package for {specifier}.")]
+  MissingChecksum { specifier: String },
+  #[error("Failed getting the directory of {}.", path.display())]
+  MissingConfigDir { path: PathBuf },
+}
+
 struct ExtendsUpdateError {
   specifier: String,
-  error: Error,
+  error: ResolveExtendsUpdateError,
 }
 
 /// Gets the updates for the `npm:` specifiers with a version in the `extends`
@@ -1809,7 +1925,7 @@ async fn get_extends_to_update(
   config_path: &CanonicalizedPathBuf,
   file_text: &str,
   age_cutoff: Option<&DependencyAgeCutoff>,
-) -> Result<Vec<Result<ExtendsUpdateInfo, ExtendsUpdateError>>> {
+) -> Result<Vec<Result<ExtendsUpdateInfo, ExtendsUpdateError>>, ParseConfigFileError> {
   let mut seen = HashSet::new();
   let specifiers = get_extends_in_config(file_text)?
     .into_iter()
@@ -1841,7 +1957,7 @@ async fn resolve_extends_update(
   config_path: &CanonicalizedPathBuf,
   specifier: &str,
   age_cutoff: Option<&DependencyAgeCutoff>,
-) -> Result<Option<ExtendsUpdateInfo>> {
+) -> Result<Option<ExtendsUpdateInfo>, ResolveExtendsUpdateError> {
   let environment = downloader.environment();
   let parsed = parse_npm_specifier(specifier)?;
   let package_name = parsed.specifier.name;
@@ -1859,11 +1975,11 @@ async fn resolve_extends_update(
     Ok(version) => version,
     Err(err) => {
       // being held back by the minimum dependency age isn't a failure to update
-      if let Some(err) = err.downcast_ref::<MinimumDependencyAgeError>() {
+      if let Some(err) = err.as_minimum_dependency_age() {
         log_warn!(environment, "Skipping {}. {}", package_name, err);
         return Ok(None);
       }
-      return Err(err);
+      return Err(err.into());
     }
   };
   if is_version_downgrade(&current_version, &new_version) {
@@ -1897,7 +2013,7 @@ async fn resolve_extends_update(
       PathSource::Local(_) | PathSource::Remote(_) => None,
     };
     let Some(checksum) = checksum else {
-      bail!("Failed getting the checksum of the npm package for {}.", new_specifier);
+      return Err(ResolveExtendsUpdateError::MissingChecksum { specifier: new_specifier });
     };
     new_specifier.push('@');
     new_specifier.push_str(&checksum);
@@ -1918,9 +2034,15 @@ async fn resolve_extends_update(
 /// configuration file is used, so an update that wouldn't resolve (ex. the new
 /// version has invalid configuration or extends something without the checksum
 /// required of it) is reported instead of breaking the configuration file.
-async fn ensure_extends_resolves(specifier: &str, config_path: &CanonicalizedPathBuf, downloader: &Downloader<impl Environment>) -> Result<()> {
+async fn ensure_extends_resolves(
+  specifier: &str,
+  config_path: &CanonicalizedPathBuf,
+  downloader: &Downloader<impl Environment>,
+) -> Result<(), ResolveExtendsUpdateError> {
   let Some(base_path) = config_path.parent() else {
-    bail!("Failed getting the directory of {}.", config_path.display());
+    return Err(ResolveExtendsUpdateError::MissingConfigDir {
+      path: config_path.as_ref().to_path_buf(),
+    });
   };
   let config_file = ResolvedConfigPathWithText {
     source: PathSource::new_local(config_path.clone()),
@@ -1945,10 +2067,10 @@ async fn read_plugin_latest_info(downloader: &Downloader<impl Environment>, plug
   let result = match Url::parse(update_url) {
     Ok(update_url) => match read_update_url(downloader, &update_url).await {
       Ok(Some(info)) => Ok(info),
-      Ok(None) => Err(anyhow!("Failed downloading {} - 404 Not Found", update_url)),
-      Err(err) => Err(err),
+      Ok(None) => Err(format!("Failed downloading {} - 404 Not Found", update_url)),
+      Err(err) => Err(err.to_string()),
     },
-    Err(err) => Err(err.into()),
+    Err(err) => Err(err.to_string()),
   };
   match result {
     Ok(info) => Some(info),
@@ -2040,7 +2162,7 @@ pub async fn output_resolved_config<TEnvironment: Environment>(
   args: &CliArgs,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> Result<()> {
+) -> Result<(), ConfigCommandError> {
   let config = Rc::new(resolve_config_from_args(args, plugin_resolver.downloader()).await?);
   let plugins_scope = resolve_plugins_scope(config.clone(), environment, plugin_resolver).await?;
   plugins_scope.ensure_no_global_config_diagnostics()?;
@@ -2071,7 +2193,7 @@ pub async fn output_resolved_config<TEnvironment: Environment>(
 
     // output its diagnostics
     let plugin = match plugin.get_or_create_checking_config_diagnostics(environment).await? {
-      GetPluginResult::HadDiagnostics(diagnostics) => bail!("Plugin had {} diagnostic(s)", diagnostics.len()),
+      GetPluginResult::HadDiagnostics(diagnostics) => return Err(ConfigCommandError::PluginHadDiagnostics(diagnostics.len())),
       GetPluginResult::Success(plugin) => plugin,
     };
 
@@ -2130,7 +2252,7 @@ async fn get_resolved_config_file_plugins<TEnvironment: Environment>(
 async fn get_config_file_plugins<TEnvironment: Environment>(
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
   current_plugins: Vec<PluginSourceReference>,
-) -> Vec<(PluginSourceReference, Result<Rc<PluginWrapper>>)> {
+) -> Vec<(PluginSourceReference, Result<Rc<PluginWrapper>, ResolvePluginError>)> {
   let tasks = current_plugins
     .into_iter()
     .map(|plugin_reference| {
@@ -2182,7 +2304,6 @@ mod test {
   use crate::utils::Downloader;
   use std::path::Path;
 
-  use anyhow::Result;
   use deno_terminal::colors;
   use once_cell::sync::Lazy;
   use pretty_assertions::assert_eq;
@@ -3756,7 +3877,7 @@ Created {}",
     config_has_process: bool,
     remote_has_wasm_checksum: bool,
     remote_has_process_checksum: bool,
-    confirm_results: Vec<Result<Option<bool>>>,
+    confirm_results: Vec<std::result::Result<Option<bool>, crate::utils::PromptError>>,
     expected_logs: Vec<String>,
     expected_urls: Vec<String>,
     always_update: bool,
@@ -4902,7 +5023,7 @@ text",
     no_version: bool,
     update_package_json: bool,
     environment: &TestEnvironment,
-  ) -> Result<super::ResolvedNpmPluginAdd> {
+  ) -> Result<super::ResolvedNpmPluginAdd, super::ConfigCommandError> {
     call_resolve_npm_plugin_to_add_checksum(text, config_path, no_version, update_package_json, false, environment).await
   }
 
@@ -4914,7 +5035,7 @@ text",
     update_package_json: bool,
     checksum: bool,
     environment: &TestEnvironment,
-  ) -> Result<super::ResolvedNpmPluginAdd> {
+  ) -> Result<super::ResolvedNpmPluginAdd, super::ConfigCommandError> {
     let plugin_resolver = test_plugin_resolver(environment);
     let result = super::resolve_npm_plugin_to_add(
       super::ResolveNpmAddOptions {
@@ -4965,7 +5086,7 @@ text",
     age: &str,
     package_json: bool,
     environment: &TestEnvironment,
-  ) -> Result<super::ResolvedNpmPluginAdd> {
+  ) -> Result<super::ResolvedNpmPluginAdd, super::ConfigCommandError> {
     use std::str::FromStr;
     let age = crate::utils::MinimumDependencyAgeArg::from_str(age).unwrap();
     let cutoff = crate::plugins::resolve_dependency_age_cutoff(Some(&age), None, environment);

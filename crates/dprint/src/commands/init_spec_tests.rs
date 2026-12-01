@@ -30,9 +30,6 @@
 use std::path::Path;
 use std::path::PathBuf;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::bail;
 use file_test_runner::RunOptions;
 use file_test_runner::TestResult;
 use file_test_runner::collection::CollectOptions;
@@ -72,8 +69,8 @@ fn init_specs() {
 
 const OUTPUT_HEADER: &str = "-- output --";
 
-fn run_spec_file(spec_path: &Path, should_update: bool) -> Result<()> {
-  let file_text = std::fs::read_to_string(spec_path)?.replace("\r\n", "\n");
+fn run_spec_file(spec_path: &Path, should_update: bool) -> Result<(), String> {
+  let file_text = std::fs::read_to_string(spec_path).map_err(|err| err.to_string())?.replace("\r\n", "\n");
   let (input_text, expected_output) = match file_text.split_once(&format!("{}\n", OUTPUT_HEADER)) {
     Some((input_text, expected_output)) => (input_text, Some(expected_output)),
     None => (file_text.as_str(), None),
@@ -85,15 +82,15 @@ fn run_spec_file(spec_path: &Path, should_update: bool) -> Result<()> {
   }
   if should_update {
     let input_text = input_text.trim_end_matches('\n');
-    std::fs::write(spec_path, format!("{}\n{}\n{}", input_text, OUTPUT_HEADER, actual_output))?;
+    std::fs::write(spec_path, format!("{}\n{}\n{}", input_text, OUTPUT_HEADER, actual_output)).map_err(|err| err.to_string())?;
     return Ok(());
   }
   match expected_output {
-    Some(expected_output) => bail!(
+    Some(expected_output) => Err(format!(
       "The output was not what was expected. Run with UPDATE=1 to update it.\n{}",
       pretty_assertions::StrComparison::new(expected_output, &actual_output)
-    ),
-    None => bail!("The spec has no output section. Run with UPDATE=1 to add it."),
+    )),
+    None => Err("The spec has no output section. Run with UPDATE=1 to add it.".to_string()),
   }
 }
 
@@ -107,7 +104,7 @@ struct Spec {
   keys: Vec<String>,
 }
 
-fn parse_spec(text: &str) -> Result<Spec> {
+fn parse_spec(text: &str) -> Result<Spec, String> {
   let mut spec = Spec {
     terminal_size: Some(TerminalSize { cols: 80, rows: 24 }),
     args: vec!["init".to_string()],
@@ -135,13 +132,13 @@ fn parse_spec(text: &str) -> Result<Spec> {
           let size = text.trim();
           let parsed_size = size.split_once('x').and_then(|(cols, rows)| Some((cols.parse().ok()?, rows.parse().ok()?)));
           let Some((cols, rows)) = parsed_size else {
-            bail!("Expected the terminal size as <cols>x<rows>, but found '{}'.", size);
+            return Err(format!("Expected the terminal size as <cols>x<rows>, but found '{}'.", size));
           };
           spec.terminal_size = Some(TerminalSize { cols, rows });
         }
         "args" => spec.args = text.split_whitespace().map(|arg| arg.to_string()).collect(),
         "keys" => spec.keys = non_empty_lines().map(|line| line.to_string()).collect(),
-        _ => bail!("Unknown section '{}'.", name),
+        _ => return Err(format!("Unknown section '{}'.", name)),
       }
     }
   }
@@ -150,7 +147,7 @@ fn parse_spec(text: &str) -> Result<Spec> {
 
 /// Runs what the spec says and gets everything there is to see of it: the
 /// screen after each step, what was logged, and the files it's about.
-fn run_spec(spec: &Spec) -> Result<String> {
+fn run_spec(spec: &Spec) -> Result<String, String> {
   let mut builder = TestEnvironmentBuilder::new();
   builder.add_remote_wasm_plugin();
   match &spec.info_file {
@@ -169,9 +166,11 @@ fn run_spec(spec: &Spec) -> Result<String> {
   }
   let environment = builder.build();
   // macOS only uses this directory when it's already there
-  environment.mk_dir_all("/config/dprint")?;
+  environment.mk_dir_all("/config/dprint").map_err(|err| err.to_string())?;
   let keys = spec.keys.iter().map(|key| key.as_str()).collect::<Vec<_>>();
-  environment.set_prompt_keys(&keys, spec.terminal_size).context("Failed parsing the keys.")?;
+  environment
+    .set_prompt_keys(&keys, spec.terminal_size)
+    .map_err(|err| format!("Failed parsing the keys: {err}"))?;
 
   let result = run_test_cli(spec.args.iter().map(|arg| arg.as_str()).collect(), &environment);
 
@@ -204,20 +203,19 @@ fn run_spec(spec: &Spec) -> Result<String> {
   // keys that are missing or that nothing asked for are a mistake in the
   // spec and not an outcome
   if environment.is_out_of_prompt_keys() {
-    bail!(
+    return Err(format!(
       "A prompt was waiting for a key after the last one. What happened up to there:
 
 {}",
       output
-    );
+    ));
   }
   let remaining_keys = environment.remaining_prompt_keys();
   if !remaining_keys.is_empty() {
-    bail!(
+    return Err(format!(
       "Nothing asked for the keys from '{}' on. What happened up to there:\n\n{}",
-      remaining_keys[0],
-      output
-    );
+      remaining_keys[0], output
+    ));
   }
   Ok(output)
 }

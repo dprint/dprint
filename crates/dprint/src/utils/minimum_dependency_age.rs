@@ -2,8 +2,25 @@ use std::str::FromStr;
 use std::time::Duration;
 use std::time::SystemTime;
 
-use anyhow::Result;
-use anyhow::bail;
+use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ParseMinimumDependencyAgeError {
+  #[error("{INVALID_VALUE_MESSAGE}")]
+  InvalidValue,
+  #[error("Minimum dependency age in minutes is too large: '{0}'")]
+  MinutesTooLarge(String),
+  #[error("Minimum dependency age is too large: '{0}'")]
+  TooLarge(String),
+  #[error("Invalid minimum dependency age '{text}': expected a number before '{ch}'.")]
+  ExpectedNumberBefore { text: String, ch: char },
+  #[error("Invalid minimum dependency age '{0}': years and months don't have a fixed length. Use days instead (ex. 'P30D').")]
+  UnsupportedCalendarUnit(String),
+  #[error("Invalid minimum dependency age '{text}': unexpected '{ch}'.")]
+  UnexpectedChar { text: String, ch: char },
+  #[error("Invalid minimum dependency age '{text}': '{digits}' is missing a unit.")]
+  MissingUnit { text: String, digits: String },
+}
 
 /// How old a package version must be before dprint will select it, as given by
 /// `--minimum-dependency-age` or an `.npmrc`'s `min-release-age`.
@@ -69,9 +86,9 @@ impl MinimumDependencyAgeArg {
 }
 
 impl FromStr for MinimumDependencyAgeArg {
-  type Err = anyhow::Error;
+  type Err = ParseMinimumDependencyAgeError;
 
-  fn from_str(text: &str) -> Result<Self> {
+  fn from_str(text: &str) -> Result<Self, Self::Err> {
     Ok(MinimumDependencyAgeArg {
       age: MinimumDependencyAge::from_str(text)?,
       text: text.trim().to_string(),
@@ -110,16 +127,16 @@ impl DependencyAgeCutoff {
 }
 
 impl FromStr for MinimumDependencyAge {
-  type Err = anyhow::Error;
+  type Err = ParseMinimumDependencyAgeError;
 
-  fn from_str(text: &str) -> Result<Self> {
+  fn from_str(text: &str) -> Result<Self, Self::Err> {
     let text = text.trim();
     if text.is_empty() {
-      bail!("{}", INVALID_VALUE_MESSAGE);
+      return Err(ParseMinimumDependencyAgeError::InvalidValue);
     }
     // a bare integer is a count of minutes, the same as npm's --before-style config
     if text.bytes().all(|b| b.is_ascii_digit()) {
-      let too_large = || anyhow::anyhow!("Minimum dependency age in minutes is too large: '{}'", text);
+      let too_large = || ParseMinimumDependencyAgeError::MinutesTooLarge(text.to_string());
       let minutes = text.parse::<u64>().map_err(|_| too_large())?;
       return Ok(match minutes {
         0 => MinimumDependencyAge::Disabled,
@@ -136,7 +153,7 @@ impl FromStr for MinimumDependencyAge {
     }
     match parse_rfc3339(text) {
       Some(time) => Ok(MinimumDependencyAge::Cutoff(time)),
-      None => bail!("{}", INVALID_VALUE_MESSAGE),
+      None => Err(ParseMinimumDependencyAgeError::InvalidValue),
     }
   }
 }
@@ -226,7 +243,7 @@ fn split_utc_offset(time: &str) -> Option<(&str, i64)> {
 /// Years and months are rejected because neither has a fixed number of days,
 /// so `P1M` can't be turned into an age without a calendar the rest of this
 /// module doesn't need.
-fn parse_iso8601_duration(text: &str) -> Result<Duration> {
+fn parse_iso8601_duration(text: &str) -> Result<Duration, ParseMinimumDependencyAgeError> {
   let body = &text[1..]; // the leading `P`, already matched by the caller
   let (date_part, time_part) = match body.split_once(['T', 't']) {
     Some((date_part, time_part)) => (date_part, Some(time_part)),
@@ -234,7 +251,7 @@ fn parse_iso8601_duration(text: &str) -> Result<Duration> {
   };
   let mut seconds: u64 = 0;
   let mut saw_component = false;
-  let mut parse_components = |part: &str, is_time: bool| -> Result<()> {
+  let mut parse_components = |part: &str, is_time: bool| -> Result<(), ParseMinimumDependencyAgeError> {
     let mut digits = String::new();
     for c in part.chars() {
       if c.is_ascii_digit() {
@@ -243,7 +260,7 @@ fn parse_iso8601_duration(text: &str) -> Result<Duration> {
       }
       let value = digits
         .parse::<u64>()
-        .map_err(|_| anyhow::anyhow!("Invalid minimum dependency age '{}': expected a number before '{}'.", text, c))?;
+        .map_err(|_| ParseMinimumDependencyAgeError::ExpectedNumberBefore { text: text.to_string(), ch: c })?;
       digits.clear();
       let multiplier = match (c.to_ascii_uppercase(), is_time) {
         ('W', false) => 60 * 60 * 24 * 7,
@@ -251,19 +268,21 @@ fn parse_iso8601_duration(text: &str) -> Result<Duration> {
         ('H', true) => 60 * 60,
         ('M', true) => 60,
         ('S', true) => 1,
-        ('Y', false) | ('M', false) => bail!(
-          "Invalid minimum dependency age '{}': years and months don't have a fixed length. Use days instead (ex. 'P30D').",
-          text
-        ),
-        _ => bail!("Invalid minimum dependency age '{}': unexpected '{}'.", text, c),
+        ('Y', false) | ('M', false) => return Err(ParseMinimumDependencyAgeError::UnsupportedCalendarUnit(text.to_string())),
+        _ => {
+          return Err(ParseMinimumDependencyAgeError::UnexpectedChar { text: text.to_string(), ch: c });
+        }
       };
       seconds = seconds
         .checked_add(value.saturating_mul(multiplier))
-        .ok_or_else(|| anyhow::anyhow!("Minimum dependency age is too large: '{}'", text))?;
+        .ok_or_else(|| ParseMinimumDependencyAgeError::TooLarge(text.to_string()))?;
       saw_component = true;
     }
     if !digits.is_empty() {
-      bail!("Invalid minimum dependency age '{}': '{}' is missing a unit.", text, digits);
+      return Err(ParseMinimumDependencyAgeError::MissingUnit {
+        text: text.to_string(),
+        digits,
+      });
     }
     Ok(())
   };
@@ -272,7 +291,7 @@ fn parse_iso8601_duration(text: &str) -> Result<Duration> {
     parse_components(time_part, true)?;
   }
   if !saw_component {
-    bail!("{}", INVALID_VALUE_MESSAGE);
+    return Err(ParseMinimumDependencyAgeError::InvalidValue);
   }
   Ok(Duration::from_secs(seconds))
 }
@@ -308,7 +327,7 @@ mod test {
   use super::*;
   use pretty_assertions::assert_eq;
 
-  fn parse(text: &str) -> Result<MinimumDependencyAge> {
+  fn parse(text: &str) -> Result<MinimumDependencyAge, ParseMinimumDependencyAgeError> {
     MinimumDependencyAge::from_str(text)
   }
 
