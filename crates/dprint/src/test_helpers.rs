@@ -208,10 +208,9 @@ pub fn run_test_cli(args: Vec<&str>, environment: &TestEnvironment) -> Result<()
 pub fn run_test_cli_with_stdin(args: Vec<&str>, environment: &TestEnvironment, stdin_reader: TestStdInReader) -> Result<(), TestAppError> {
   let mut args: Vec<String> = args.into_iter().map(String::from).collect();
   args.insert(0, String::from(""));
-  let mut args = parse_args(args, stdin_reader).map_err(|err| Into::<AppError>::into(err))?;
-  let env_settings = EnvSettings::new(environment);
-  args.set_env_settings(&env_settings);
-  let plugin_cache = PluginCache::new(Downloader::new(environment.clone(), &env_settings));
+  let env_settings = EnvSettings::for_testing(environment);
+  let args = parse_args(args, stdin_reader, env_settings.clone()).map_err(|err| Into::<AppError>::into(err))?;
+  let plugin_cache = PluginCache::new(Downloader::new(environment.clone(), env_settings));
   let plugin_resolver = Rc::new(PluginResolver::new(
     environment.clone(),
     plugin_cache,
@@ -226,7 +225,7 @@ pub fn run_test_cli_with_stdin(args: Vec<&str>, environment: &TestEnvironment, s
   environment.run_in_runtime({
     let environment = environment.clone();
     async move {
-      let result = run_cli(&args, &env_settings, &environment, &plugin_resolver).await;
+      let result = run_cli(&args, &environment, &plugin_resolver).await;
       plugin_resolver.clear_and_shutdown_initialized().await;
       Ok(result?)
     }

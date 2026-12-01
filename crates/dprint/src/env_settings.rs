@@ -1,3 +1,5 @@
+use std::ffi::OsString;
+
 use crate::environment::Environment;
 use crate::incremental::INCREMENTAL_ENV_VAR_NAME;
 use crate::incremental::IncrementalMode;
@@ -18,14 +20,27 @@ pub struct EnvSettings {
 }
 
 impl EnvSettings {
-  pub fn new(environment: &impl Environment) -> Self {
-    let env_var = |name: &str| environment.env_var(name);
+  /// This takes a function because the environment is created with the command
+  /// line arguments, which have these settings.
+  pub fn new(env_var: impl Fn(&str) -> Option<OsString>) -> Self {
     EnvSettings {
       allowed_hosts: AllowedHosts::parse_env_var(env_var(ALLOWED_HOSTS_ENV_VAR_NAME)),
       auto_install: AutoInstall::parse_env_var(env_var(AUTO_INSTALL_ENV_VAR_NAME)),
-      proxies: EnvProxies::new(env_var),
+      proxies: EnvProxies::new(&env_var),
       incremental: IncrementalMode::parse_env_var(env_var(INCREMENTAL_ENV_VAR_NAME)),
     }
+  }
+
+  /// Creates the settings with the current environment variables.
+  #[cfg(test)]
+  pub fn for_testing(environment: &impl Environment) -> std::sync::Arc<Self> {
+    std::sync::Arc::new(Self::new(|name| environment.env_var(name)))
+  }
+
+  /// Creates the settings without any environment variables set.
+  #[cfg(test)]
+  pub fn empty() -> std::sync::Arc<Self> {
+    std::sync::Arc::new(Self::new(|_| None))
   }
 }
 

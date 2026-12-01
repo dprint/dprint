@@ -217,7 +217,7 @@ mod test {
       (Some("a.com/path"), Some(vec![]), vec!["a.com/path"]),
     ] {
       environment.set_env_var(ENV_VAR, value);
-      let setting = crate::env_settings::EnvSettings::new(&environment).allowed_hosts;
+      let setting = &crate::env_settings::EnvSettings::for_testing(&environment).allowed_hosts;
       assert_eq!(setting.value, expected.map_or(AllowedHosts::Any, AllowedHosts::Listed), "{:?}", value);
       setting.log_warnings(&environment);
       assert_eq!(

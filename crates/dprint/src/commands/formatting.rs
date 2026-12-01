@@ -224,7 +224,7 @@ pub async fn check<TEnvironment: Environment>(
         get_incremental_file(
           GetIncrementalFileOptions {
             incremental_cli_arg: cmd.incremental,
-            incremental_env_var: args.env_incremental,
+            incremental_env_var: args.env_settings().incremental.value,
             is_partial_run: cmd.patterns.is_partial_run(),
           },
           config,
@@ -442,7 +442,7 @@ pub async fn format<TEnvironment: Environment>(
         get_incremental_file(
           GetIncrementalFileOptions {
             incremental_cli_arg: cmd.incremental,
-            incremental_env_var: args.env_incremental,
+            incremental_env_var: args.env_settings().incremental.value,
             is_partial_run: cmd.patterns.is_partial_run(),
           },
           config,

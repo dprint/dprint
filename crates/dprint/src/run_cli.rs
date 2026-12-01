@@ -6,7 +6,6 @@ use crate::arg_parser::ParseArgsError;
 use crate::commands::CheckError;
 use crate::commands::InitConfigFileOptions;
 use crate::configuration::ResolveConfigError;
-use crate::env_settings::EnvSettings;
 use crate::environment::Environment;
 use crate::paths::NoFilesFoundError;
 use crate::plugins::PluginResolver;
@@ -112,12 +111,8 @@ impl From<CheckError> for AppError {
   }
 }
 
-pub async fn run_cli<TEnvironment: Environment>(
-  args: &CliArgs,
-  env_settings: &EnvSettings,
-  environment: &TEnvironment,
-  plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> Result<()> {
+pub async fn run_cli<TEnvironment: Environment>(args: &CliArgs, environment: &TEnvironment, plugin_resolver: &Rc<PluginResolver<TEnvironment>>) -> Result<()> {
+  let env_settings = args.env_settings();
   if args.uses_auto_install() {
     env_settings.auto_install.log_warnings(environment);
   }

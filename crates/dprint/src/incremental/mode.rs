@@ -120,7 +120,7 @@ mod test {
       (Some("Other"), None, vec![warning("Other")]),
     ] {
       environment.set_env_var(INCREMENTAL_ENV_VAR_NAME, value);
-      let setting = crate::env_settings::EnvSettings::new(&environment).incremental;
+      let setting = &crate::env_settings::EnvSettings::for_testing(&environment).incremental;
       assert_eq!(setting.value, expected, "{:?}", value);
       setting.log_warnings(&environment);
       assert_eq!(environment.take_stderr_messages(), warnings, "{:?}", value);

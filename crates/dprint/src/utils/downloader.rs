@@ -7,7 +7,6 @@ use dprint_core::async_runtime::async_trait;
 use url::Url;
 
 use super::AllowedHosts;
-use super::EnvProxies;
 use crate::env_settings::EnvSettings;
 use crate::environment::DownloadOptions;
 use crate::environment::DownloadProxy;
@@ -66,29 +65,18 @@ pub trait FileDownloader {
 #[derive(Clone)]
 pub struct Downloader<TEnvironment: Environment> {
   environment: TEnvironment,
-  settings: Arc<DownloaderSettings>,
-}
-
-struct DownloaderSettings {
-  allowed_hosts: AllowedHosts,
-  proxies: EnvProxies,
+  env_settings: Arc<EnvSettings>,
 }
 
 impl<TEnvironment: Environment> Downloader<TEnvironment> {
-  pub fn new(environment: TEnvironment, env_settings: &EnvSettings) -> Self {
-    Self {
-      environment,
-      settings: Arc::new(DownloaderSettings {
-        allowed_hosts: env_settings.allowed_hosts.value.clone(),
-        proxies: env_settings.proxies.clone(),
-      }),
-    }
+  pub fn new(environment: TEnvironment, env_settings: Arc<EnvSettings>) -> Self {
+    Self { environment, env_settings }
   }
 
   /// Creates a downloader with the current environment variables.
   #[cfg(test)]
   pub fn for_testing(environment: &TEnvironment) -> Self {
-    Self::new(environment.clone(), &EnvSettings::new(environment))
+    Self::new(environment.clone(), EnvSettings::for_testing(environment))
   }
 
   pub fn environment(&self) -> &TEnvironment {
@@ -96,7 +84,7 @@ impl<TEnvironment: Environment> Downloader<TEnvironment> {
   }
 
   pub fn allowed_hosts(&self) -> &AllowedHosts {
-    &self.settings.allowed_hosts
+    &self.env_settings.allowed_hosts.value
   }
 
   /// Resolves what would be sent or errors when that's not allowed.
@@ -120,7 +108,7 @@ impl<TEnvironment: Environment> Downloader<TEnvironment> {
 
   /// Gets the proxy to request the url through, if any.
   fn resolve_proxy(&self, url: &Url, proxy: DownloadProxy<'_>) -> Option<String> {
-    let proxies = &self.settings.proxies;
+    let proxies = &self.env_settings.proxies;
     let proxy = match proxy {
       DownloadProxy::Environment => proxies.for_url(url),
       DownloadProxy::Url(proxy) | DownloadProxy::Npmrc { url: proxy, .. } => Some(proxy),

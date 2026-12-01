@@ -1471,12 +1471,12 @@ mod tests {
   use super::*;
 
   async fn get_result(url: &str, environment: &impl Environment) -> Result<ResolvedConfig, ResolveConfigError> {
-    let mut args = parse_args(
+    let args = parse_args(
       vec![String::from(""), String::from("check"), String::from("-c"), String::from(url)],
       TestStdInReader::default(),
+      crate::env_settings::EnvSettings::for_testing(environment),
     )
     .unwrap();
-    args.set_env_settings(&crate::env_settings::EnvSettings::new(environment));
     resolve_config_from_args(&args, &Downloader::for_testing(environment)).await
   }
 
@@ -1495,8 +1495,12 @@ mod tests {
         environment.canonicalize("/shared/base.json").unwrap().display().to_string()
       );
       assert_eq!(specified.file_path(), Some(Path::new("/").join("dprint.json").as_path()));
-      let mut args = parse_args(vec![String::from(""), String::from("check")], TestStdInReader::default()).unwrap();
-      args.set_env_settings(&crate::env_settings::EnvSettings::new(&environment));
+      let args = parse_args(
+        vec![String::from(""), String::from("check")],
+        TestStdInReader::default(),
+        crate::env_settings::EnvSettings::for_testing(&environment),
+      )
+      .unwrap();
       let discovered = resolve_config_from_args(&args, &Downloader::for_testing(&environment)).await.unwrap();
       assert_eq!(discovered.display(), specified.display());
     });

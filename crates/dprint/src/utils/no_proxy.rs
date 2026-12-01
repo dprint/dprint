@@ -21,13 +21,13 @@ struct IpMatcher(Vec<Ip>);
 #[derive(Clone, Debug, Default)]
 struct DomainMatcher(Vec<String>);
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum NoProxyInner {
   Some { domains: DomainMatcher, ips: IpMatcher },
   None,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct NoProxy(NoProxyInner);
 
 impl NoProxy {

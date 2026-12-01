@@ -1299,12 +1299,12 @@ Expected: wrong",
   }
 
   async fn resolve_config(config_path: &str, environment: &TestEnvironment) -> Result<ResolvedConfig> {
-    let mut args = parse_args(
+    let args = parse_args(
       vec![String::new(), "check".to_string(), "-c".to_string(), config_path.to_string()],
       TestStdInReader::default(),
+      crate::env_settings::EnvSettings::for_testing(environment),
     )
     .unwrap();
-    args.set_env_settings(&crate::env_settings::EnvSettings::new(environment));
     Ok(resolve_config_from_args(&args, &Downloader::for_testing(environment)).await?)
   }
 

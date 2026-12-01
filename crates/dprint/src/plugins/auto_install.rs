@@ -194,7 +194,7 @@ mod test {
       (Some("true,config"), only_config, vec!["true"]),
     ] {
       environment.set_env_var(ENV_VAR, value);
-      let setting = crate::env_settings::EnvSettings::new(&environment).auto_install;
+      let setting = &crate::env_settings::EnvSettings::for_testing(&environment).auto_install;
       assert_eq!(setting.value, expected, "{:?}", value);
       setting.log_warnings(&environment);
       assert_eq!(

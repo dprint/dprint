@@ -5,7 +5,7 @@ use url::Url;
 use super::NoProxy;
 
 /// The proxies from the environment variables.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct EnvProxies {
   http: Option<String>,
   https: Option<String>,

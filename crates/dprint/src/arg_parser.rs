@@ -1,4 +1,5 @@
 use std::str::FromStr;
+use std::sync::Arc;
 
 use anyhow::Result;
 use anyhow::bail;
@@ -91,11 +92,7 @@ pub struct CliArgs {
   /// What to check for newer versions of instead of using the cached ones.
   pub reload: ReloadArg,
   config_discovery: Option<ConfigDiscovery>,
-  /// What the `DPRINT_AUTO_INSTALL` environment variable says, which allows
-  /// nothing until it's set so that forgetting to do so is noticed.
-  env_auto_install: AutoInstall,
-  /// What the `DPRINT_INCREMENTAL` environment variable says.
-  pub env_incremental: Option<IncrementalMode>,
+  env_settings: Arc<EnvSettings>,
 }
 
 impl CliArgs {
@@ -108,8 +105,7 @@ impl CliArgs {
       config: None,
       reload: ReloadArg::default(),
       config_discovery: None,
-      env_auto_install: AutoInstall::ALL,
-      env_incremental: None,
+      env_settings: EnvSettings::empty(),
     }
   }
 
@@ -145,7 +141,7 @@ impl CliArgs {
     }
   }
 
-  fn new_with_sub_command(sub_command: SubCommand) -> CliArgs {
+  fn new_with_sub_command(sub_command: SubCommand, env_settings: Arc<EnvSettings>) -> CliArgs {
     CliArgs {
       sub_command,
       log_level: LogLevel::Info,
@@ -153,14 +149,12 @@ impl CliArgs {
       plugins: Vec::new(),
       reload: ReloadArg::default(),
       config_discovery: None,
-      env_auto_install: AutoInstall::NONE,
-      env_incremental: None,
+      env_settings,
     }
   }
 
-  pub fn set_env_settings(&mut self, env_settings: &EnvSettings) {
-    self.env_auto_install = env_settings.auto_install.value;
-    self.env_incremental = env_settings.incremental.value;
+  pub fn env_settings(&self) -> &EnvSettings {
+    &self.env_settings
   }
 
   pub fn remote_cache_mode(&self) -> RemoteCacheMode {
@@ -186,7 +180,7 @@ impl CliArgs {
   pub fn auto_install(&self) -> AutoInstall {
     match self.sub_command {
       SubCommand::Config(_) => AutoInstall::ALL,
-      _ => self.env_auto_install,
+      _ => self.env_settings.auto_install.value,
     }
   }
 
@@ -519,11 +513,15 @@ impl FilePatternArgs {
 #[error(transparent)]
 pub struct ParseArgsError(#[from] anyhow::Error);
 
-pub fn parse_args<TStdInReader: StdInReader>(args: Vec<String>, std_in_reader: TStdInReader) -> Result<CliArgs, ParseArgsError> {
-  inner_parse_args(args, std_in_reader).map_err(ParseArgsError)
+pub fn parse_args<TStdInReader: StdInReader>(
+  args: Vec<String>,
+  std_in_reader: TStdInReader,
+  env_settings: Arc<EnvSettings>,
+) -> Result<CliArgs, ParseArgsError> {
+  inner_parse_args(args, std_in_reader, env_settings).map_err(ParseArgsError)
 }
 
-fn inner_parse_args<TStdInReader: StdInReader>(args: Vec<String>, std_in_reader: TStdInReader) -> Result<CliArgs> {
+fn inner_parse_args<TStdInReader: StdInReader>(args: Vec<String>, std_in_reader: TStdInReader, env_settings: Arc<EnvSettings>) -> Result<CliArgs> {
   fn parse_init(matches: &ArgMatches) -> Result<ConfigSubCommand> {
     Ok(ConfigSubCommand::Init {
       global: matches.get_flag("global"),
@@ -579,9 +577,9 @@ fn inner_parse_args<TStdInReader: StdInReader>(args: Vec<String>, std_in_reader:
     let mut cli_parser = create_cli_parser(CliArgParserKind::ForOutputtingMainHelp);
     cli_parser.try_get_matches_from_mut(vec![""])?;
     let help_text = format!("{}", cli_parser.render_help());
-    return Ok(CliArgs::new_with_sub_command(SubCommand::Help(help_text)));
+    return Ok(CliArgs::new_with_sub_command(SubCommand::Help(help_text), env_settings));
   } else if args.len() == 2 && (args[1] == "-v" || args[1] == "-V" || args[1] == "--version") {
-    return Ok(CliArgs::new_with_sub_command(SubCommand::Version));
+    return Ok(CliArgs::new_with_sub_command(SubCommand::Version, env_settings));
   }
 
   let cli_parser = create_cli_parser(CliArgParserKind::Default);
@@ -757,8 +755,7 @@ fn inner_parse_args<TStdInReader: StdInReader>(args: Vec<String>, std_in_reader:
     log_level,
     config: matches.get_one::<String>("config").map(String::from),
     reload: matches.get_one::<ReloadArg>("reload").copied().unwrap_or_default(),
-    env_auto_install: AutoInstall::NONE,
-    env_incremental: None,
+    env_settings,
     config_discovery: if is_global_config {
       Some(ConfigDiscovery::Global)
     } else if is_config_update {
@@ -1733,7 +1730,12 @@ mod test {
   #[test]
   fn stdin_files_arg() {
     let stdin_reader = TestStdInReader::from("/file1.txt\n\n/sub dir/file 2.txt\n");
-    let args = parse_args(vec!["".to_string(), "fmt".to_string(), "--stdin-files".to_string()], stdin_reader).unwrap();
+    let args = parse_args(
+      vec!["".to_string(), "fmt".to_string(), "--stdin-files".to_string()],
+      stdin_reader,
+      EnvSettings::empty(),
+    )
+    .unwrap();
     match args.sub_command {
       SubCommand::Fmt(cmd) => {
         // blank lines are skipped and paths with spaces are preserved
@@ -1753,7 +1755,12 @@ mod test {
 
 ",
     );
-    let args = parse_args(vec!["".to_string(), "fmt".to_string(), "--stdin-files".to_string()], stdin_reader).unwrap();
+    let args = parse_args(
+      vec!["".to_string(), "fmt".to_string(), "--stdin-files".to_string()],
+      stdin_reader,
+      EnvSettings::empty(),
+    )
+    .unwrap();
     match args.sub_command {
       SubCommand::Fmt(cmd) => {
         // an empty list of files is not the same as not specifying any files
@@ -1769,6 +1776,7 @@ mod test {
     let err = parse_args(
       vec!["".to_string(), "fmt".to_string(), "--stdin-files".to_string(), "other.txt".to_string()],
       stdin_reader,
+      EnvSettings::empty(),
     )
     .err()
     .unwrap();
@@ -1851,7 +1859,7 @@ mod test {
   fn lines_arg_with_stdin() {
     fn parse(args: &[&str]) -> Result<CliArgs, ParseArgsError> {
       let args = std::iter::once("").chain(args.iter().copied()).map(String::from).collect();
-      parse_args(args, TestStdInReader::from("text"))
+      parse_args(args, TestStdInReader::from("text"), EnvSettings::empty())
     }
 
     match parse(&["fmt", "--stdin", "file.txt", "--lines=1-3,5", "--lines", "8-9"]).unwrap().sub_command {
@@ -1876,7 +1884,7 @@ mod test {
   fn lines_in_stdin_files() {
     let stdin_reader = TestStdInReader::from("/file1.txt:2-4,6\n/sub dir/file 2.txt\n/file1.txt:8\n/file3.txt:1-2\n10-20\n");
     let args = ["", "fmt", "--stdin-files", "--lines", "/file4.txt:3-3"].map(String::from).to_vec();
-    let SubCommand::Fmt(cmd) = parse_args(args, stdin_reader).unwrap().sub_command else {
+    let SubCommand::Fmt(cmd) = parse_args(args, stdin_reader, EnvSettings::empty()).unwrap().sub_command else {
       unreachable!();
     };
     let ranges = |path: &str, ranges: &[(usize, usize)]| FileLineRanges {
@@ -1904,7 +1912,10 @@ mod test {
 
     // only fmt has line ranges
     let args = ["", "check", "--stdin-files"].map(String::from).to_vec();
-    let SubCommand::Check(cmd) = parse_args(args, TestStdInReader::from("/file1.txt:2-4\n")).unwrap().sub_command else {
+    let SubCommand::Check(cmd) = parse_args(args, TestStdInReader::from("/file1.txt:2-4\n"), EnvSettings::empty())
+      .unwrap()
+      .sub_command
+    else {
       unreachable!();
     };
     assert_eq!(cmd.patterns.include_patterns, Some(vec!["/file1.txt:2-4".to_string()]));
@@ -2354,6 +2365,6 @@ mod test {
     let stdin_reader = TestStdInReader::default();
     let mut args: Vec<String> = args.into_iter().map(String::from).collect();
     args.insert(0, "".to_string());
-    parse_args(args, stdin_reader)
+    parse_args(args, stdin_reader, EnvSettings::empty())
   }
 }
