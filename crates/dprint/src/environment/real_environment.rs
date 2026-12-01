@@ -40,6 +40,7 @@ use dprint_core::async_runtime::async_trait;
 use super::CanonicalizedPathBuf;
 use super::DownloadOptions;
 use super::DownloadedFile;
+use super::EnvSettings;
 use super::Environment;
 use super::FileLock;
 use super::FilePermissions;
@@ -85,6 +86,7 @@ pub struct RealEnvironmentOptions {
 
 #[derive(Clone)]
 pub struct RealEnvironment {
+  env_settings: Arc<EnvSettings>,
   progress_bars: ProgressBarsCell,
   url_downloader: Arc<RealUrlDownloader>,
   logger: Arc<Logger>,
@@ -110,6 +112,7 @@ impl RealEnvironment {
       UnsafelyIgnoreCertificates::from_env(),
     )?);
     let environment = RealEnvironment {
+      env_settings: Arc::new(EnvSettings::new(|name| std::env::var_os(name))),
       url_downloader,
       logger,
       progress_bars,
@@ -299,6 +302,10 @@ impl Environment for RealEnvironment {
 
   fn env_var(&self, name: &str) -> Option<OsString> {
     std::env::var_os(name)
+  }
+
+  fn env_settings(&self) -> Arc<EnvSettings> {
+    self.env_settings.clone()
   }
 
   fn read_file(&self, file_path: impl AsRef<Path>) -> io::Result<String> {

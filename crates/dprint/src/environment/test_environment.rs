@@ -55,6 +55,7 @@ use dprint_core::async_runtime::async_trait;
 use super::CanonicalizedPathBuf;
 use super::DownloadOptions;
 use super::DownloadedFile;
+use super::EnvSettings;
 use super::Environment;
 use super::FileLock;
 use super::FilePermissions;
@@ -905,6 +906,11 @@ impl Environment for TestEnvironment {
 
   fn env_var(&self, name: &str) -> Option<OsString> {
     self.sys.env_var_os(name)
+  }
+
+  fn env_settings(&self) -> Arc<EnvSettings> {
+    // not stored because tests change the environment variables
+    Arc::new(EnvSettings::new(|name| self.sys.env_var_os(name)))
   }
 
   fn get_staged_files(&self) -> Result<Vec<PathBuf>> {

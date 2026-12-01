@@ -171,7 +171,7 @@ impl CliArgs {
   pub fn auto_install(&self, environment: &impl Environment) -> AutoInstall {
     match self.sub_command {
       SubCommand::Config(_) => AutoInstall::ALL,
-      _ => AutoInstall::from_env(environment),
+      _ => environment.env_settings().auto_install.value,
     }
   }
 

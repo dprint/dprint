@@ -660,6 +660,7 @@ mod test {
   use super::ClientStore;
   use super::RealUrlDownloader;
   use super::UrlKind;
+  use crate::environment::Environment;
   use crate::utils::AllowedHosts;
 
   #[test]
@@ -998,7 +999,7 @@ mod test {
     let environment = crate::environment::TestEnvironment::new();
     let allowed_hosts = |value: &str| {
       environment.set_env_var("DPRINT_ALLOWED_HOSTS", Some(value));
-      AllowedHosts::from_env(&environment)
+      environment.env_settings().allowed_hosts.value.clone()
     };
     // accepting a connection means it was connected to
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

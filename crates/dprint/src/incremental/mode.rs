@@ -1,19 +1,8 @@
-use crate::environment::Environment;
+use std::ffi::OsString;
 
-const INCREMENTAL_ENV_VAR_NAME: &str = "DPRINT_INCREMENTAL";
+use crate::environment::EnvSetting;
 
-/// Warns about an unknown value in the `DPRINT_INCREMENTAL` environment variable,
-/// which is separate from getting its value so it's only done once.
-pub fn warn_unknown_incremental_value(environment: &impl Environment) {
-  if let Err(value) = IncrementalMode::parse_env(environment) {
-    log_warn!(
-      environment,
-      "Ignoring unknown value \"{}\" in {}. Expected \"true\", \"false\", \"content\", or \"metadata\".",
-      value,
-      INCREMENTAL_ENV_VAR_NAME,
-    );
-  }
-}
+pub const INCREMENTAL_ENV_VAR_NAME: &str = "DPRINT_INCREMENTAL";
 
 /// How to determine that a file doesn't need to be formatted because it hasn't
 /// changed since it was last known to be formatted.
@@ -48,10 +37,27 @@ impl IncrementalMode {
     if value { Self::Auto } else { Self::Disabled }
   }
 
-  /// Gets the value of the `DPRINT_INCREMENTAL` environment variable, where an
+  /// Parses the value of the `DPRINT_INCREMENTAL` environment variable, where an
   /// unknown value is the same as not setting it.
-  pub fn from_env(environment: &impl Environment) -> Option<Self> {
-    Self::parse_env(environment).ok().flatten()
+  pub fn parse_env_var(value: Option<OsString>) -> EnvSetting<Option<Self>> {
+    let value = value.unwrap_or_default();
+    let value = value.to_string_lossy();
+    let mode = match value.trim().to_ascii_lowercase().as_str() {
+      "" => None,
+      "1" => Some(Self::Auto),
+      "0" => Some(Self::Disabled),
+      text => match Self::parse(text) {
+        Some(mode) => Some(mode),
+        None => {
+          let warning = format!(
+            "Ignoring unknown value \"{}\" in {}. Expected \"true\", \"false\", \"content\", or \"metadata\".",
+            value, INCREMENTAL_ENV_VAR_NAME,
+          );
+          return EnvSetting::with_warnings(None, vec![warning]);
+        }
+      },
+    };
+    EnvSetting::new(mode)
   }
 
   /// Resolves what to use from what's specified on the command line, in the
@@ -64,25 +70,12 @@ impl IncrementalMode {
       Some(mode) => mode,
     }
   }
-
-  /// Gets the value of the environment variable or the unknown value as an error.
-  fn parse_env(environment: &impl Environment) -> Result<Option<Self>, String> {
-    let Some(value) = environment.env_var(INCREMENTAL_ENV_VAR_NAME) else {
-      return Ok(None);
-    };
-    let value = value.to_string_lossy();
-    match value.trim().to_ascii_lowercase().as_str() {
-      "" => Ok(None),
-      "1" => Ok(Some(Self::Auto)),
-      "0" => Ok(Some(Self::Disabled)),
-      text => Self::parse(text).map(Some).ok_or_else(|| value.to_string()),
-    }
-  }
 }
 
 #[cfg(test)]
 mod test {
   use super::*;
+  use crate::environment::Environment;
   use crate::environment::TestEnvironment;
 
   #[test]
@@ -114,22 +107,25 @@ mod test {
   fn parses_env() {
     use IncrementalMode::*;
     let environment = TestEnvironment::new();
-    assert_eq!(IncrementalMode::from_env(&environment), None);
-    for (value, expected) in [
-      ("", None),
-      ("1", Some(Auto)),
-      ("true", Some(Auto)),
-      ("0", Some(Disabled)),
-      (" FALSE ", Some(Disabled)),
-      ("content", Some(Content)),
-      ("Metadata", Some(Metadata)),
+    let warning =
+      |value: &str| format!("Ignoring unknown value \"{value}\" in DPRINT_INCREMENTAL. Expected \"true\", \"false\", \"content\", or \"metadata\".");
+    for (value, expected, warnings) in [
+      (None, None, vec![]),
+      (Some(""), None, vec![]),
+      (Some("1"), Some(Auto), vec![]),
+      (Some("true"), Some(Auto), vec![]),
+      (Some("0"), Some(Disabled), vec![]),
+      (Some(" FALSE "), Some(Disabled), vec![]),
+      (Some("content"), Some(Content), vec![]),
+      (Some("Metadata"), Some(Metadata), vec![]),
+      (Some("Other"), None, vec![warning("Other")]),
     ] {
-      environment.set_env_var("DPRINT_INCREMENTAL", Some(value));
-      assert_eq!(IncrementalMode::parse_env(&environment), Ok(expected), "{:?}", value);
+      environment.set_env_var(INCREMENTAL_ENV_VAR_NAME, value);
+      let setting = &environment.env_settings().incremental;
+      assert_eq!(setting.value, expected, "{:?}", value);
+      setting.log_warnings(&environment);
+      assert_eq!(environment.take_stderr_messages(), warnings, "{:?}", value);
     }
-    environment.set_env_var("DPRINT_INCREMENTAL", Some("Other"));
-    assert_eq!(IncrementalMode::parse_env(&environment), Err("Other".to_string()));
-    assert_eq!(IncrementalMode::from_env(&environment), None);
   }
 
   #[test]

@@ -45,7 +45,6 @@ use crate::plugins::AutoInstallPlugins;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::ReceivedPluginInfo;
 use crate::plugins::not_installed_error;
-use crate::utils::AllowedHosts;
 use crate::utils::NpmSpecifier;
 use crate::utils::NpmrcProxy;
 use crate::utils::PathSource;
@@ -365,7 +364,7 @@ where
     let start_dir = npm_source.base_dir.as_ref().map(|d| d.as_ref());
     let registry = self.resolve_registry(&npm_source.specifier.name, start_dir).ok()?;
     let url = Url::parse(&registry.url).ok()?;
-    registry.npmrc_proxy_for(&url, &AllowedHosts::from_env(&self.environment)).cloned()
+    registry.npmrc_proxy_for(&url, &self.environment.env_settings().allowed_hosts.value).cloned()
   }
 
   pub async fn get_plugin_cache_item(&self, source_reference: &PluginSourceReference) -> Result<PluginCacheItem> {

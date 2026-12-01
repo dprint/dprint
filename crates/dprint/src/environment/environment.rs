@@ -37,6 +37,7 @@ use crate::utils::PromptTerminal;
 use crate::utils::ShowConfirmStrategy;
 
 use super::CanonicalizedPathBuf;
+use super::EnvSettings;
 
 /// An exclusive lock of a file, which is released when it's dropped (see
 /// `Environment::try_lock_file`).
@@ -290,6 +291,7 @@ pub trait Environment:
   fn is_real(&self) -> bool;
 
   fn env_var(&self, name: &str) -> Option<OsString>;
+  fn env_settings(&self) -> Arc<EnvSettings>;
 
   fn get_staged_files(&self) -> Result<Vec<PathBuf>>;
   /// Resolves the files that have uncommitted changes in the git working

@@ -1,3 +1,5 @@
+use std::ffi::OsString;
+
 use anyhow::Result;
 use url::Url;
 
@@ -5,6 +7,7 @@ use super::HostPattern;
 use super::get_proxy_url;
 use crate::environment::DownloadOptions;
 use crate::environment::DownloadProxy;
+use crate::environment::EnvSetting;
 use crate::environment::Environment;
 
 pub const ALLOWED_HOSTS_ENV_VAR_NAME: &str = "DPRINT_ALLOWED_HOSTS";
@@ -32,35 +35,35 @@ impl AllowedHosts {
     AllowedHosts::Any
   }
 
-  pub fn from_env(environment: &impl Environment) -> Self {
-    Self::parse_env(environment).0
-  }
-
   /// Gets the hosts that a request with the options may connect to.
   pub fn for_download(environment: &impl Environment, options: &DownloadOptions<'_>) -> Self {
-    match Self::from_env(environment) {
+    match environment.env_settings().allowed_hosts.value.clone() {
       AllowedHosts::Any if options.https_only => AllowedHosts::AnyHttps,
       // these already only allow https
       allowed_hosts => allowed_hosts,
     }
   }
 
-  /// Gets the hosts along with the values that aren't valid, which match nothing.
-  fn parse_env(environment: &impl Environment) -> (Self, Vec<String>) {
-    let Some(text) = environment.env_var(ALLOWED_HOSTS_ENV_VAR_NAME).filter(|value| !value.is_empty()) else {
-      return (AllowedHosts::Any, Vec::new());
+  /// Parses the value of the environment variable, where the values that aren't
+  /// valid match nothing.
+  pub fn parse_env_var(value: Option<OsString>) -> EnvSetting<Self> {
+    let Some(text) = value.filter(|value| !value.is_empty()) else {
+      return EnvSetting::new(AllowedHosts::Any);
     };
     let mut hosts = Vec::new();
-    let mut invalid_values = Vec::new();
+    let mut warnings = Vec::new();
     for value in text.to_string_lossy().split(',').map(|value| value.trim()) {
       match HostPattern::parse(value) {
         Some(host) => hosts.push(host),
         None if value == "*" => hosts.push(HostPattern::Any),
         None if value.is_empty() => {}
-        None => invalid_values.push(value.to_string()),
+        None => warnings.push(format!(
+          "Ignoring invalid value \"{}\" in {}. Expected a comma-separated list of hosts (ex. \"registry.npmjs.org\" or \"*.npmjs.org\" for its subdomains).",
+          value, ALLOWED_HOSTS_ENV_VAR_NAME,
+        )),
       }
     }
-    (AllowedHosts::Listed(hosts), invalid_values)
+    EnvSetting::with_warnings(AllowedHosts::Listed(hosts), warnings)
   }
 
   /// Errors when a request of the url may not be sent. The proxy from the
@@ -132,19 +135,6 @@ impl AllowedHosts {
       AllowedHosts::Any | AllowedHosts::AnyHttps => true,
       AllowedHosts::Listed(hosts) => hosts.iter().any(|pattern| pattern.matches(url)),
     }
-  }
-}
-
-/// Warns about the values of the environment variable that aren't valid, which
-/// is separate from getting the hosts so it's only done once.
-pub fn warn_invalid_allowed_hosts(environment: &impl Environment) {
-  for value in AllowedHosts::parse_env(environment).1 {
-    log_warn!(
-      environment,
-      "Ignoring invalid value \"{}\" in {}. Expected a comma-separated list of hosts (ex. \"registry.npmjs.org\" or \"*.npmjs.org\" for its subdomains).",
-      value,
-      ALLOWED_HOSTS_ENV_VAR_NAME,
-    );
   }
 }
 
@@ -240,13 +230,9 @@ mod test {
       (Some("a.com/path"), Some(vec![]), vec!["a.com/path"]),
     ] {
       environment.set_env_var(ENV_VAR, value);
-      assert_eq!(
-        AllowedHosts::from_env(&environment),
-        expected.map_or(AllowedHosts::Any, AllowedHosts::Listed),
-        "{:?}",
-        value
-      );
-      warn_invalid_allowed_hosts(&environment);
+      let setting = &environment.env_settings().allowed_hosts;
+      assert_eq!(setting.value, expected.map_or(AllowedHosts::Any, AllowedHosts::Listed), "{:?}", value);
+      setting.log_warnings(&environment);
       assert_eq!(
         environment.take_stderr_messages(),
         invalid_values.into_iter().map(invalid_value_message).collect::<Vec<_>>(),
@@ -678,7 +664,7 @@ mod test {
   fn get_allowed_hosts(value: &str) -> AllowedHosts {
     let environment = TestEnvironment::new();
     environment.set_env_var(ENV_VAR, Some(value));
-    AllowedHosts::from_env(&environment)
+    environment.env_settings().allowed_hosts.value.clone()
   }
 
   fn parse(url: &str) -> Url {
