@@ -120,7 +120,7 @@ export DPRINT_ALLOWED_HOSTS=registry.npmjs.org
 
 Use a wildcard to allow the subdomains of a domain, which doesn't include the domain itself (ex. `*.example.com`), or any host (`*`).
 
-This only allows `https` and applies to every command, except that [`dprint upgrade`](/cli#upgrade) may connect to any `https` host. That way, you do not need to allow the hosts it uses for everything else. When using a proxy, its host needs to be in the list as well. Editors also still ask before downloading from a domain that isn't an [automatic download domain](#automatic-download-domains).
+This only allows `https` and applies to every command, except [`dprint upgrade`](/cli#upgrade). That way, you do not need to allow the hosts it uses for everything else. When using a proxy, its host needs to be in the list as well. Editors also still ask before downloading from a domain that isn't an [automatic download domain](#automatic-download-domains).
 
 ## Automatic Download Domains
 
