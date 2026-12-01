@@ -7,7 +7,7 @@ use jsonc_parser::cst::CstRootNode;
 use serde::Deserialize;
 
 use crate::environment::Environment;
-use crate::utils::TrustedDomains;
+use crate::utils::HostPattern;
 
 use super::get_init_config_file_text::to_cst_input;
 use super::resolve_global_config_dir_path;
@@ -32,13 +32,13 @@ const SETTINGS_FILE_NAME: &str = "settings.json";
 /// - The editors don't use the settings when the file can't be read or
 ///   `editor` doesn't parse (ex. a value has another type). They fail closed
 ///   to the narrowest state instead, and say why in the messages that ask the
-///   user: they trust no domains, not even the default ones, so every download
+///   user: they automatically download from no domains, not even the default ones, so every download
 ///   needs to be approved, and they ask before running process plugins, where
 ///   they apply the stored denials but not the stored allows (like with an
 ///   approvals file from a newer version, see `EditorApprovals`).
 /// - A property that a version doesn't know is only logged with a warning to
 ///   update dprint (see `Settings::get_editor_warning`), and so is an
-///   `editor.trustedDomains` entry that isn't a domain, which is left out. The
+///   `editor.autoDownloadDomains` entry that isn't a domain, which is left out. The
 ///   rest of the settings are used, so an older version doesn't honor a
 ///   setting a newer version adds, including one that narrows what's allowed.
 /// - A property outside of `editor` may change its shape (ex. the type of a
@@ -72,8 +72,8 @@ impl Settings {
     if let Some(name) = self.unknown_properties.iter().find(|name| name.starts_with("editor.")) {
       return Some(format!("has a property in \"editor\" that this version of dprint doesn't know ({})", name));
     }
-    if let Some(domain) = self.editor.trusted_domains.iter().find(|domain| TrustedDomains::parse_domain(domain).is_none()) {
-      return Some(format!("has a value in \"editor.trustedDomains\" that isn't a domain (\"{}\")", domain));
+    if let Some((name, domain)) = self.editor.auto_download_domains().find(|(_, domain)| HostPattern::parse(domain).is_none()) {
+      return Some(format!("has a value in \"editor.{}\" that isn't a domain (\"{}\")", name, domain));
     }
     None
   }
@@ -87,9 +87,25 @@ pub struct EditorSettings {
   pub allow_process_plugins: Option<bool>,
   /// The domains the editors download from without asking the user in
   /// addition to the default ones (ex. a private npm registry), which are each
-  /// a host name or an IP address (see `TrustedDomains::parse_domain`).
+  /// a host, or a domain with a leading `*.` for its subdomains (see
+  /// `HostPattern::parse`).
   #[serde(default)]
-  pub trusted_domains: Vec<String>,
+  auto_download_domains: Vec<String>,
+  /// The name of `autoDownloadDomains` in 0.65. It's a property of its own rather
+  /// than a serde alias because a file that's also used by that version may have
+  /// both of them, which would fail as a duplicate.
+  #[serde(default)]
+  trusted_domains: Vec<String>,
+}
+
+impl EditorSettings {
+  /// Gets the domains the editors download from without asking the user in
+  /// addition to the default ones with the name of the property each is in.
+  pub fn auto_download_domains(&self) -> impl Iterator<Item = (&'static str, &str)> {
+    let domains = self.auto_download_domains.iter().map(|domain| ("autoDownloadDomains", domain.as_str()));
+    let trusted_domains = self.trusted_domains.iter().map(|domain| ("trustedDomains", domain.as_str()));
+    domains.chain(trusted_domains)
+  }
 }
 
 pub fn get_settings_file_path(environment: &impl Environment) -> Option<PathBuf> {
@@ -190,7 +206,7 @@ fn get_unknown_properties(value: &serde_json::Value) -> Vec<String> {
       "editor" => {
         if let Some(editor) = value.as_object() {
           for name in editor.keys() {
-            if name != "allowProcessPlugins" && name != "trustedDomains" {
+            if !matches!(name.as_str(), "allowProcessPlugins" | "autoDownloadDomains" | "trustedDomains") {
               unknown_properties.push(format!("editor.{}", name));
             }
           }
@@ -313,12 +329,15 @@ mod test {
     environment
       .write_file(
         &file_path,
-        r#"{ "editor": { "allowProcessPlugins": true, "trustedDomains": ["example.com"] }, "init": { "preferredPlugins": ["a"] }, "other": [1] }"#,
+        r#"{ "editor": { "allowProcessPlugins": true, "autoDownloadDomains": ["example.com"] }, "init": { "preferredPlugins": ["a"] }, "other": [1] }"#,
       )
       .unwrap();
     let settings = read_settings(&environment).unwrap().unwrap();
     assert_eq!(settings.editor.allow_process_plugins, Some(true));
-    assert_eq!(settings.editor.trusted_domains, vec!["example.com".to_string()]);
+    assert_eq!(
+      settings.editor.auto_download_domains().collect::<Vec<_>>(),
+      vec![("autoDownloadDomains", "example.com")]
+    );
     assert_eq!(settings.init, Some(serde_json::json!({ "preferredPlugins": ["a"] })));
     assert_eq!(settings.unknown_properties, vec!["other".to_string()]);
     assert_eq!(settings.get_editor_warning(), None);
@@ -332,6 +351,32 @@ mod test {
     ] {
       environment.write_file(&file_path, text).unwrap();
       assert!(read_settings(&environment).is_err(), "{}", text);
+    }
+  }
+
+  #[test]
+  fn should_warn_about_a_value_of_either_name_of_auto_download_domains() {
+    let environment = TestEnvironment::new();
+    ensure_global_config_dir(&environment);
+    let file_path = get_settings_file_path(&environment).unwrap();
+    for (properties, expected) in [
+      (r#""autoDownloadDomains": ["a.com", "*.a.com"], "trustedDomains": ["b.com", "*.b.com"]"#, None),
+      (r#""autoDownloadDomains": ["a.com", "*"]"#, Some(("autoDownloadDomains", "*"))),
+      (r#""trustedDomains": ["!a.com"]"#, Some(("trustedDomains", "!a.com"))),
+      (
+        r#""autoDownloadDomains": ["a.com"], "trustedDomains": [".b.com"]"#,
+        Some(("trustedDomains", ".b.com")),
+      ),
+    ] {
+      environment.write_file(&file_path, &format!("{{ \"editor\": {{ {} }} }}", properties)).unwrap();
+      let settings = read_settings(&environment).unwrap().unwrap();
+      assert_eq!(settings.unknown_properties, Vec::<String>::new());
+      assert_eq!(
+        settings.get_editor_warning(),
+        expected.map(|(name, value)| format!("has a value in \"editor.{}\" that isn't a domain (\"{}\")", name, value)),
+        "{}",
+        properties
+      );
     }
   }
 

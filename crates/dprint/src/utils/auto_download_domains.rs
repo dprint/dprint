@@ -15,6 +15,7 @@ use unicode_general_category::GeneralCategory;
 use unicode_general_category::get_general_category;
 use url::Url;
 
+use super::HostPattern;
 use crate::configuration::ConfigFileOnAnotherMachineError;
 use crate::configuration::ResolveConfigError;
 use crate::configuration::read_settings;
@@ -24,9 +25,9 @@ use crate::environment::PathKind;
 use crate::resolution::ResolvePluginsError;
 
 /// The domains that the editors download plugins and configuration files from
-/// without asking, which the `editor.trustedDomains` setting adds to. They're
+/// without asking, which the `editor.autoDownloadDomains` setting adds to. They're
 /// not trusted when the editors don't use the settings (see `Settings`).
-pub const DEFAULT_TRUSTED_DOMAINS: [&str; 4] = ["registry.npmjs.org", "plugins.dprint.dev", "github.com", "githubusercontent.com"];
+pub const DEFAULT_AUTO_DOWNLOAD_DOMAINS: [&str; 4] = ["registry.npmjs.org", "plugins.dprint.dev", "github.com", "*.githubusercontent.com"];
 
 /// What may be downloaded without asking the user, which the environment
 /// enforces for every request it sends (see `Environment::set_download_policy`).
@@ -35,25 +36,25 @@ pub const DEFAULT_TRUSTED_DOMAINS: [&str; 4] = ["registry.npmjs.org", "plugins.d
 /// download what its configuration file says. Downloading from any domain would
 /// let a configuration file send information to a server of its choosing (ex.
 /// that the project was opened, from where, and anything in the url), so the
-/// editors only download from the trusted domains without asking. The same
+/// editors only download from the auto download domains without asking. The same
 /// goes for reading a file on another machine (ex. a UNC path on Windows).
 ///
 /// The same goes for sending downloads through a proxy that an `.npmrc` file
-/// other than the user's own sets (see `NpmrcProxy`), even to a trusted domain.
+/// other than the user's own sets (see `NpmrcProxy`), even to an auto download domain.
 #[derive(Debug, Clone, Default)]
 pub enum DownloadPolicy {
   /// Anything may be downloaded (ex. for the CLI, which the user ran).
   #[default]
   All,
-  /// Only what's on the trusted domains or what the user allowed may be downloaded.
-  TrustedDomains(Arc<TrustedDownloads>),
+  /// Only what's on the auto download domains or what the user allowed may be downloaded.
+  AutoDownloadDomains(Arc<TrustedDownloads>),
 }
 
 impl DownloadPolicy {
-  /// Gets the policy of the editors, which only download from the trusted domains.
+  /// Gets the policy of the editors, which only download from the auto download domains.
   pub fn for_editor(environment: &impl Environment) -> Self {
-    DownloadPolicy::TrustedDomains(Arc::new(TrustedDownloads {
-      trusted_domains: Mutex::new(TrustedDomains::from_settings(environment)),
+    DownloadPolicy::AutoDownloadDomains(Arc::new(TrustedDownloads {
+      auto_download_domains: Mutex::new(AutoDownloadDomains::from_settings(environment)),
       allowed: Default::default(),
       stored_allowed: Mutex::new(read_stored_allowed(environment)),
       denied: Default::default(),
@@ -65,8 +66,8 @@ impl DownloadPolicy {
   /// which is for finding the ones that a path leads to (see
   /// `get_network_path_downloads`).
   fn for_finding_network_paths() -> Self {
-    DownloadPolicy::TrustedDomains(Arc::new(TrustedDownloads {
-      trusted_domains: Mutex::new(TrustedDomains(Vec::new())),
+    DownloadPolicy::AutoDownloadDomains(Arc::new(TrustedDownloads {
+      auto_download_domains: Mutex::new(AutoDownloadDomains(Vec::new())),
       allowed: Default::default(),
       stored_allowed: Default::default(),
       denied: Default::default(),
@@ -78,7 +79,7 @@ impl DownloadPolicy {
   pub fn allows(&self, url: &Url) -> bool {
     match self {
       DownloadPolicy::All => true,
-      DownloadPolicy::TrustedDomains(downloads) => downloads.trusted_domains.lock().is_trusted(url) || downloads.is_allowed(url.as_str()),
+      DownloadPolicy::AutoDownloadDomains(downloads) => downloads.auto_download_domains.lock().contains(url) || downloads.is_allowed(url.as_str()),
     }
   }
 
@@ -87,7 +88,7 @@ impl DownloadPolicy {
   pub fn allows_npmrc_proxy(&self, proxy: &NpmrcProxy) -> bool {
     match self {
       DownloadPolicy::All => true,
-      DownloadPolicy::TrustedDomains(downloads) => downloads.allowed.lock().contains(&proxy.to_download()),
+      DownloadPolicy::AutoDownloadDomains(downloads) => downloads.allowed.lock().contains(&proxy.to_download()),
     }
   }
 
@@ -101,14 +102,14 @@ impl DownloadPolicy {
   }
 
   /// Errors when the npm packages of the registry may not be downloaded
-  /// without asking the user, which they may be from a trusted domain or once
+  /// without asking the user, which they may be from an auto download domain or once
   /// the user allowed the registry (see `get_npm_registry_download`).
   pub fn ensure_allows_npm_registry(&self, registry_url: &Url) -> Result<(), UntrustedDownloadError> {
-    let DownloadPolicy::TrustedDomains(downloads) = self else {
+    let DownloadPolicy::AutoDownloadDomains(downloads) = self else {
       return Ok(());
     };
     let download = get_npm_registry_download(registry_url);
-    if downloads.trusted_domains.lock().is_trusted(registry_url) || downloads.allowed.lock().contains(&download) {
+    if downloads.auto_download_domains.lock().contains(registry_url) || downloads.allowed.lock().contains(&download) {
       Ok(())
     } else {
       Err(UntrustedDownloadError { download })
@@ -156,7 +157,7 @@ impl DownloadPolicy {
   pub fn ensure_allows_path(&self, environment: &impl Environment, path: &Path, base: Option<&Path>) -> Result<(), UntrustedDownloadError> {
     match self {
       DownloadPolicy::All => Ok(()),
-      DownloadPolicy::TrustedDomains(downloads) => downloads.ensure_allows_path(environment, path, base, PATH_RULES),
+      DownloadPolicy::AutoDownloadDomains(downloads) => downloads.ensure_allows_path(environment, path, base, PATH_RULES),
     }
   }
 
@@ -170,7 +171,7 @@ impl DownloadPolicy {
   /// Allows downloading what the user was shown and allowed (the downloads
   /// of `UntrustedDownloadError`s) for the rest of the session.
   pub fn allow(&self, downloads: &[String]) {
-    if let DownloadPolicy::TrustedDomains(trusted_downloads) = self {
+    if let DownloadPolicy::AutoDownloadDomains(trusted_downloads) = self {
       trusted_downloads
         .allowed
         .lock()
@@ -182,7 +183,7 @@ impl DownloadPolicy {
   /// which an allowed npm registry or directory above it then doesn't allow
   /// (see `TrustedDownloads::is_allowed` and `is_path_allowed`).
   pub fn set_denied_downloads(&self, downloads: impl IntoIterator<Item = String>) {
-    if let DownloadPolicy::TrustedDomains(trusted_downloads) = self {
+    if let DownloadPolicy::AutoDownloadDomains(trusted_downloads) = self {
       *trusted_downloads.denied.lock() = downloads.into_iter().map(|download| normalize_download(&download)).collect();
     }
   }
@@ -192,31 +193,31 @@ impl DownloadPolicy {
   pub fn is_allowable(&self, download: &str) -> bool {
     match self {
       DownloadPolicy::All => true,
-      DownloadPolicy::TrustedDomains(trusted_downloads) => !trusted_downloads.not_allowable.lock().contains(download),
+      DownloadPolicy::AutoDownloadDomains(trusted_downloads) => !trusted_downloads.not_allowable.lock().contains(download),
     }
   }
 
   pub fn allowed_downloads(&self) -> Vec<String> {
     match self {
       DownloadPolicy::All => Vec::new(),
-      DownloadPolicy::TrustedDomains(trusted_downloads) => trusted_downloads.allowed.lock().iter().cloned().collect(),
+      DownloadPolicy::AutoDownloadDomains(trusted_downloads) => trusted_downloads.allowed.lock().iter().cloned().collect(),
     }
   }
 
-  /// Reads what dprint's own files allow again (the trusted domains of the
+  /// Reads what dprint's own files allow again (the auto download domains of the
   /// settings file and the paths the approvals file allows reading).
-  pub fn reload_trusted_domains(&self, environment: &impl Environment) {
-    if let DownloadPolicy::TrustedDomains(trusted_downloads) = self {
-      *trusted_downloads.trusted_domains.lock() = TrustedDomains::from_settings(environment);
+  pub fn reload_auto_download_domains(&self, environment: &impl Environment) {
+    if let DownloadPolicy::AutoDownloadDomains(trusted_downloads) = self {
+      *trusted_downloads.auto_download_domains.lock() = AutoDownloadDomains::from_settings(environment);
       *trusted_downloads.stored_allowed.lock() = read_stored_allowed(environment);
     }
   }
 }
 
-/// What may be downloaded with the `TrustedDomains` download policy.
+/// What may be downloaded with the `AutoDownloadDomains` download policy.
 #[derive(Debug)]
 pub struct TrustedDownloads {
-  trusted_domains: Mutex<TrustedDomains>,
+  auto_download_domains: Mutex<AutoDownloadDomains>,
   /// The urls and paths the user allowed downloading this session, which are only the
   /// exact ones they were shown, apart from an npm registry, which allows what's under
   /// it (see `get_npm_registry_download`). It also has the proxies of `.npmrc` files the
@@ -454,7 +455,7 @@ impl AncestorPaths {
     AncestorPaths {
       downloads: match policy {
         DownloadPolicy::All => None,
-        DownloadPolicy::TrustedDomains(downloads) => Some(downloads.clone()),
+        DownloadPolicy::AutoDownloadDomains(downloads) => Some(downloads.clone()),
       },
       dir: dir.to_path_buf(),
       rules,
@@ -607,7 +608,7 @@ impl std::fmt::Display for UntrustedDownloadError {
     } else {
       write!(
         f,
-        "Downloading {} needs to be allowed because its domain isn't trusted.",
+        "Downloading {} needs to be allowed because editors don't automatically download from its domain.",
         quote_download(&self.download)
       )
     }
@@ -695,7 +696,7 @@ pub fn get_path_download_local_path(download: &str) -> Option<PathBuf> {
 }
 
 /// Gets the message that asks the user whether to download what a config file
-/// needs from domains that aren't trusted, through the proxies of `.npmrc`
+/// needs from domains that need approval, through the proxies of `.npmrc`
 /// files that aren't the user's own, or from another machine.
 ///
 /// Each proxy is said first, starting with its setting and its file, because
@@ -749,7 +750,7 @@ pub fn get_untrusted_download_message(downloads: &[String], ignored_settings_mes
     }
     messages.push(format!(
       concat!(
-        "dprint needs to download {} from domains that aren't trusted. ",
+        "dprint needs to download {} from domains that need approval. ",
         "Only download them when you trust the configuration file because a download can send information to the domain."
       ),
       urls.iter().map(|url| quote_download(url)).collect::<Vec<_>>().join(", "),
@@ -800,7 +801,7 @@ pub fn get_download_approval_message(downloads: &[String], config_file_text: &st
   }
   if !urls.is_empty() {
     sentences.push(format!(
-      "Formatting {} needs to download from domains that aren't trusted ({}).",
+      "Formatting {} needs to download from domains that need approval ({}).",
       config_file_text,
       join(&urls),
     ));
@@ -883,14 +884,15 @@ pub fn is_combining_mark(c: char) -> bool {
   matches!(get_general_category(c), GeneralCategory::NonspacingMark | GeneralCategory::EnclosingMark)
 }
 
-/// The domains that are trusted to download from, which includes their
-/// subdomains (ex. `githubusercontent.com` includes `raw.githubusercontent.com`).
+/// The domains that the editors download from without asking, which are each
+/// only for that host unless it's for the subdomains of a domain (ex.
+/// `*.githubusercontent.com` includes `raw.githubusercontent.com`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrustedDomains(Vec<String>);
+pub struct AutoDownloadDomains(Vec<HostPattern>);
 
-impl TrustedDomains {
-  /// Gets the default trusted domains along with the ones of the
-  /// `editor.trustedDomains` setting, which is none at all when the editors
+impl AutoDownloadDomains {
+  /// Gets the default domains along with the ones of the
+  /// `editor.autoDownloadDomains` setting, which is none at all when the editors
   /// don't use the settings (see `Settings`). It's only a setting and not
   /// something like an environment variable because what the editor is
   /// started with may come from the project (ex. a terminal in the project's
@@ -899,63 +901,30 @@ impl TrustedDomains {
     let settings = match read_settings(environment) {
       Ok(Some(settings)) => Some(settings),
       Err(_) => {
-        // IMPORTANT: The settings may trust less than the defaults do in a way this version
-        // can't read, so no domain is trusted when they can't be read. A warning for it is
+        // IMPORTANT: The settings may allow less than the defaults do in a way this version
+        // can't read, so no domain is when they can't be read. A warning for it is
         // logged when reading the permissions.
-        return TrustedDomains(Vec::new());
+        return AutoDownloadDomains(Vec::new());
       }
       Ok(None) => None,
     };
-    let mut domains = DEFAULT_TRUSTED_DOMAINS.iter().map(|domain| domain.to_string()).collect::<Vec<_>>();
-    for domain in settings.iter().flat_map(|settings| &settings.editor.trusted_domains) {
-      if let Some(domain) = Self::parse_domain(domain)
+    let mut domains = Vec::new();
+    // `*` for any host isn't parsed, so a setting can't stop the editors from asking about every domain
+    let setting_domains = settings.iter().flat_map(|settings| settings.editor.auto_download_domains());
+    for domain in DEFAULT_AUTO_DOWNLOAD_DOMAINS.into_iter().chain(setting_domains.map(|(_, domain)| domain)) {
+      if let Some(domain) = HostPattern::parse(domain)
         && !domains.contains(&domain)
       {
         domains.push(domain);
       }
     }
-    TrustedDomains(domains)
+    AutoDownloadDomains(domains)
   }
 
-  /// Parses a domain of the `editor.trustedDomains` setting as it's compared
-  /// to the host of a url, which is `None` when it isn't a host name (letters,
-  /// digits, hyphens, underscores, and dots between them, like the host of a
-  /// url may have) or an IP address (an IPv6 one in brackets). The whitespace
-  /// and the dots around it are ignored, and so is the case.
-  ///
-  /// IMPORTANT: Anything else fails instead of being trusted as something that
-  /// matches nothing, because it may be a value of a newer version of dprint
-  /// that trusts less (ex. `!github.com` to not trust a default domain).
-  pub fn parse_domain(value: &str) -> Option<String> {
-    let value = value.trim().trim_matches('.').to_ascii_lowercase();
-    let is_ip_v6 = value.starts_with('[');
-    let is_host_name = !value.is_empty()
-      && value.split('.').all(|label| !label.is_empty())
-      && value
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'));
-    if !is_ip_v6 && !is_host_name {
-      return None;
-    }
-    // it's in the form of the host of a url (ex. an IPv4 address written another way)
-    let host = url::Host::parse(&value).ok()?;
-    (matches!(host, url::Host::Ipv6(_)) == is_ip_v6).then(|| host.to_string())
-  }
-
-  /// Gets whether the url is on a trusted domain, which is only for https
+  /// Gets whether the url is on one of the domains, which is only for https
   /// because what's downloaded over http could be changed on the way.
-  pub fn is_trusted(&self, url: &Url) -> bool {
-    if url.scheme() != "https" {
-      return false;
-    }
-    let Some(host) = url.host_str() else {
-      return false;
-    };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    self
-      .0
-      .iter()
-      .any(|domain| host == *domain || host.strip_suffix(domain.as_str()).is_some_and(|prefix| prefix.ends_with('.')))
+  pub fn contains(&self, url: &Url) -> bool {
+    url.scheme() == "https" && self.0.iter().any(|domain| domain.matches(url))
   }
 }
 
@@ -1833,7 +1802,7 @@ mod test {
 
     let environment = TestEnvironment::new();
     let policy = DownloadPolicy::for_editor(&environment);
-    let DownloadPolicy::TrustedDomains(downloads) = &policy else {
+    let DownloadPolicy::AutoDownloadDomains(downloads) = &policy else {
       unreachable!();
     };
     let path = Path::new(std::ffi::OsStr::from_bytes(b"/project/pkg\xff"));
@@ -1957,7 +1926,7 @@ mod test {
     assert_eq!(err.download, "npm-registry:https://other.example.com/");
     assert_eq!(
       err.to_string(),
-      "Downloading `https://other.example.com/` needs to be allowed because its domain isn't trusted."
+      "Downloading `https://other.example.com/` needs to be allowed because editors don't automatically download from its domain."
     );
     assert!(policy.ensure_allows_npm_registry(&url("https://registry.npmjs.org/")).is_ok());
     // a denial wins over a registry, but not over an exact allow
@@ -2160,7 +2129,7 @@ mod test {
     assert!(share("/net/host/../../home/me/plugin.wasm").is_some());
 
     let policy = DownloadPolicy::for_editor(&environment);
-    let DownloadPolicy::TrustedDomains(downloads) = &policy else {
+    let DownloadPolicy::AutoDownloadDomains(downloads) = &policy else {
       unreachable!();
     };
     let ensure_allows = |path: &str, base: Option<&str>| downloads.ensure_allows_path(&environment, Path::new(path), base.map(Path::new), MACOS);
@@ -2322,7 +2291,7 @@ mod test {
     environment.symlink("../shared", "/net/fs/home/u/proj/shared_link").unwrap();
     environment.symlink("/local/dir", "/net/fs/home/u/proj/local_link").unwrap();
     let policy = DownloadPolicy::for_editor(&environment);
-    let DownloadPolicy::TrustedDomains(downloads) = &policy else {
+    let DownloadPolicy::AutoDownloadDomains(downloads) = &policy else {
       unreachable!();
     };
     let base = Path::new("/net/fs/home/u/proj");
@@ -2360,7 +2329,7 @@ mod test {
     environment.symlink("/net/host_a/share/pkg2", "/net/host_a/share/pkg/same_share_link").unwrap();
     environment.symlink("/net/host_b/x", "/net/host_a/share/pkg2").unwrap();
     let policy = DownloadPolicy::for_editor(&environment);
-    let DownloadPolicy::TrustedDomains(downloads) = &policy else {
+    let DownloadPolicy::AutoDownloadDomains(downloads) = &policy else {
       unreachable!();
     };
     let base = Path::new("/project");
@@ -2455,7 +2424,7 @@ mod test {
     // which is the same share as `/net`
     let environment = TestEnvironment::new();
     let policy = DownloadPolicy::for_editor(&environment);
-    let DownloadPolicy::TrustedDomains(downloads) = &policy else {
+    let DownloadPolicy::AutoDownloadDomains(downloads) = &policy else {
       unreachable!();
     };
     let ensure_allows = |path: &str, base: &str| downloads.ensure_allows_path(&environment, Path::new(path), Some(Path::new(base)), MACOS);
@@ -2476,7 +2445,7 @@ mod test {
     let policy = DownloadPolicy::for_editor(&environment);
     let dir = Path::new("/a/b/c/d/e/f/g/h");
     let ancestor_paths = AncestorPaths::new(&policy, dir, MACOS);
-    let DownloadPolicy::TrustedDomains(downloads) = &policy else {
+    let DownloadPolicy::AutoDownloadDomains(downloads) = &policy else {
       unreachable!();
     };
     let ensure_allows_each = |path: &Path| {
@@ -2662,7 +2631,7 @@ mod test {
     environment.symlink("/auto/attacker/x", "/auto/fs/home/proj/tools").unwrap();
     environment.symlink("/auto/fs/home", "/local/proj/home_link").unwrap();
     let policy = DownloadPolicy::for_editor(&environment);
-    let DownloadPolicy::TrustedDomains(downloads) = &policy else {
+    let DownloadPolicy::AutoDownloadDomains(downloads) = &policy else {
       unreachable!();
     };
     let ensure_allows = |path: &str, base: &str| {
@@ -2726,7 +2695,7 @@ mod test {
     environment.add_automount_point("/mnt/data");
     environment.symlink("/mnt/data", "/project/tools").unwrap();
     let policy = DownloadPolicy::for_editor(&environment);
-    let DownloadPolicy::TrustedDomains(downloads) = &policy else {
+    let DownloadPolicy::AutoDownloadDomains(downloads) = &policy else {
       unreachable!();
     };
     let ensure_allows = |path: &str, base: &str| {
@@ -2792,7 +2761,7 @@ mod test {
       source: &proxy,
     };
     let trusted_url = url("https://registry.npmjs.org/@dprint/typescript");
-    // even a trusted domain isn't downloaded through it
+    // even an auto download domain isn't downloaded through it
     let err = policy.ensure_allows_download(&trusted_url, through_proxy).unwrap_err();
     assert_eq!(NpmrcProxy::from_download(&err.download), Some(proxy.clone()));
     assert_eq!(
@@ -2984,7 +2953,7 @@ mod test {
         "which can send it information (ex. that the project was opened, or your credentials for the machine). ",
         "An .npmrc file sets where npm packages are downloaded from (ex. a company's registry for a scope), so npm packages ",
         "aren't resolved until it's read. ",
-        "dprint needs to download `https://example.com/plugin.wasm` from domains that aren't trusted. ",
+        "dprint needs to download `https://example.com/plugin.wasm` from domains that need approval. ",
         "Only download them when you trust the configuration file because a download can send information to the domain."
       )
     );
@@ -2994,7 +2963,7 @@ mod test {
       "{}",
       message
     );
-    assert!(!message.contains(".npmrc") && !message.contains("trustedDomains"), "{}", message);
+    assert!(!message.contains(".npmrc") && !message.contains("autoDownloadDomains"), "{}", message);
   }
 
   #[test]
@@ -3003,7 +2972,7 @@ mod test {
     assert_eq!(
       get_download_approval_message(&["https://example.com/plugin.wasm".to_string()], config_file_text, None),
       concat!(
-        "Formatting `/project/dprint.json` needs to download from domains that aren't trusted ",
+        "Formatting `/project/dprint.json` needs to download from domains that need approval ",
         "(`https://example.com/plugin.wasm`)."
       )
     );
@@ -3037,7 +3006,7 @@ mod test {
     let url = "https://example.com/plugin.wasm".to_string();
     let message = get_untrusted_download_message(std::slice::from_ref(&url), None);
     assert!(
-      message.starts_with("dprint needs to download `https://example.com/plugin.wasm` from domains that aren't trusted."),
+      message.starts_with("dprint needs to download `https://example.com/plugin.wasm` from domains that need approval."),
       "{}",
       message
     );
@@ -3056,7 +3025,7 @@ mod test {
         "The proxy `https://${TOKEN}@proxy.example` that `/project/.npmrc` sets isn't trusted because it isn't your own .npmrc file. ",
         "Only allow dprint to download through it when you trust the .npmrc file because the proxy receives every download ",
         "and the credentials in the setting, including the values of the environment variables it has. ",
-        "dprint needs to download `https://example.com/plugin.wasm` from domains that aren't trusted."
+        "dprint needs to download `https://example.com/plugin.wasm` from domains that need approval."
       )),
       "{}",
       message
@@ -3064,18 +3033,34 @@ mod test {
   }
 
   #[test]
-  fn should_trust_the_default_domains_and_their_subdomains() {
+  fn should_have_default_auto_download_domains() {
     let environment = TestEnvironment::new();
-    let trusted_domains = TrustedDomains::from_settings(&environment);
-    assert!(trusted_domains.is_trusted(&url("https://plugins.dprint.dev/typescript-0.95.0.wasm")));
-    assert!(trusted_domains.is_trusted(&url("https://registry.npmjs.org/@dprint/typescript")));
-    assert!(trusted_domains.is_trusted(&url("https://github.com/dprint/dprint-plugin-exec/releases/download/0.5.0/plugin.json")));
-    assert!(trusted_domains.is_trusted(&url("https://raw.githubusercontent.com/dprint/dprint/main/dprint.json")));
-    assert!(trusted_domains.is_trusted(&url("https://PLUGINS.dprint.dev./plugin.wasm")));
-    assert!(!trusted_domains.is_trusted(&url("https://notgithub.com/plugin.wasm")));
-    assert!(!trusted_domains.is_trusted(&url("https://github.com.example.com/plugin.wasm")));
-    assert!(!trusted_domains.is_trusted(&url("https://example.com/plugin.wasm")));
-    assert!(!trusted_domains.is_trusted(&url("http://plugins.dprint.dev/plugin.wasm")));
+    let domains = AutoDownloadDomains::from_settings(&environment);
+    assert_eq!(domains.0.len(), DEFAULT_AUTO_DOWNLOAD_DOMAINS.len());
+    for allowed_url in [
+      "https://plugins.dprint.dev/typescript-0.95.0.wasm",
+      "https://registry.npmjs.org/@dprint/typescript",
+      "https://github.com/dprint/dprint-plugin-exec/releases/download/0.5.0/plugin.json",
+      // what a GitHub release redirects to
+      "https://release-assets.githubusercontent.com/github-production-release-asset/1/2",
+      "https://raw.githubusercontent.com/dprint/dprint/main/dprint.json",
+      "https://PLUGINS.dprint.dev./plugin.wasm",
+    ] {
+      assert!(domains.contains(&url(allowed_url)), "{}", allowed_url);
+    }
+    for other_url in [
+      "https://notgithub.com/plugin.wasm",
+      "https://github.com.example.com/plugin.wasm",
+      "https://example.com/plugin.wasm",
+      "http://plugins.dprint.dev/plugin.wasm",
+      // only the exact domain unless it's for subdomains
+      "https://sub.github.com/plugin.wasm",
+      "https://sub.plugins.dprint.dev/plugin.wasm",
+      "https://sub.registry.npmjs.org/package",
+      "https://githubusercontent.com/plugin.wasm",
+    ] {
+      assert!(!domains.contains(&url(other_url)), "{}", other_url);
+    }
   }
 
   #[test]
@@ -3083,28 +3068,66 @@ mod test {
     let environment = TestEnvironment::new();
     let file_path = crate::configuration::get_settings_file_path(&environment).unwrap();
     environment.mk_dir_all(file_path.parent().unwrap()).unwrap();
-    environment
-      .write_file(
-        &file_path,
-        r#"{ "editor": { "trustedDomains": ["npm.example.com", " Other.Example.com. ", "[0:0::1]", "127.1", "npm_registry.corp"] } }"#,
-      )
-      .unwrap();
-    let trusted_domains = TrustedDomains::from_settings(&environment);
-    assert!(trusted_domains.is_trusted(&url("https://npm.example.com/@scope/package")));
-    assert!(trusted_domains.is_trusted(&url("https://sub.other.example.com/plugin.wasm")));
-    // an IP address is compared like the host of a url
-    assert!(trusted_domains.is_trusted(&url("https://[::1]/plugin.wasm")));
-    assert!(trusted_domains.is_trusted(&url("https://127.0.0.1/plugin.wasm")));
-    assert!(trusted_domains.is_trusted(&url("https://npm_registry.corp/@scope/package")));
-    assert!(trusted_domains.is_trusted(&url("https://plugins.dprint.dev/plugin.wasm")));
-    assert!(!trusted_domains.is_trusted(&url("https://example.com/plugin.wasm")));
-    // the environment doesn't change them
-    environment.set_env_var("DPRINT_TRUSTED_DOMAINS", Some("example.com"));
-    assert!(!TrustedDomains::from_settings(&environment).is_trusted(&url("https://example.com/plugin.wasm")));
+    let list = r#"["npm.example.com", " Other.Example.com. ", "*.subdomains.com", "[0:0::1]", "127.1", "npm_registry.corp", "*", "!github.com", ".dot.com"]"#;
+    for text in [
+      format!(r#"{{ "editor": {{ "autoDownloadDomains": {} }} }}"#, list),
+      // the name in older versions
+      format!(r#"{{ "editor": {{ "trustedDomains": {} }} }}"#, list),
+    ] {
+      environment.write_file(&file_path, &text).unwrap();
+      let domains = AutoDownloadDomains::from_settings(&environment);
+      for allowed_url in [
+        "https://npm.example.com/@scope/package",
+        "https://other.example.com/plugin.wasm",
+        "https://a.b.subdomains.com/plugin.wasm",
+        // an IP address is compared like the host of a url
+        "https://[::1]/plugin.wasm",
+        "https://127.0.0.1/plugin.wasm",
+        "https://npm_registry.corp/@scope/package",
+        // it's in addition to the default ones, even when there's a value that's not known
+        "https://plugins.dprint.dev/plugin.wasm",
+        "https://github.com/plugin.wasm",
+      ] {
+        assert!(domains.contains(&url(allowed_url)), "{} {}", text, allowed_url);
+      }
+      for other_url in [
+        "https://example.com/plugin.wasm",
+        "https://sub.npm.example.com/@scope/package",
+        "https://subdomains.com/plugin.wasm",
+        "https://dot.com/plugin.wasm",
+        "https://sub.dot.com/plugin.wasm",
+      ] {
+        assert!(!domains.contains(&url(other_url)), "{} {}", text, other_url);
+      }
+      // the environment doesn't change them
+      for name in ["DPRINT_TRUSTED_DOMAINS", "DPRINT_AUTO_DOWNLOAD_DOMAINS", "DPRINT_ALLOWED_HOSTS"] {
+        environment.set_env_var(name, Some("example.com"));
+      }
+      assert_eq!(AutoDownloadDomains::from_settings(&environment), domains);
+    }
   }
 
   #[test]
-  fn should_use_the_trusted_domains_with_an_unknown_editor_setting() {
+  fn should_add_the_domains_of_both_names_of_the_setting() {
+    let environment = TestEnvironment::new();
+    let file_path = crate::configuration::get_settings_file_path(&environment).unwrap();
+    environment.mk_dir_all(file_path.parent().unwrap()).unwrap();
+    // ex. the file is also used by an older version that doesn't know the new name
+    environment
+      .write_file(
+        &file_path,
+        r#"{ "editor": { "autoDownloadDomains": ["a.com", "both.com"], "trustedDomains": ["b.com", "both.com"] } }"#,
+      )
+      .unwrap();
+    let domains = AutoDownloadDomains::from_settings(&environment);
+    for allowed_url in ["https://a.com", "https://b.com", "https://both.com", "https://github.com"] {
+      assert!(domains.contains(&url(allowed_url)), "{}", allowed_url);
+    }
+    assert_eq!(domains.0.len(), DEFAULT_AUTO_DOWNLOAD_DOMAINS.len() + 3);
+  }
+
+  #[test]
+  fn should_use_the_auto_download_domains_with_an_unknown_editor_setting() {
     let environment = TestEnvironment::new();
     let file_path = crate::configuration::get_settings_file_path(&environment).unwrap();
     environment.mk_dir_all(file_path.parent().unwrap()).unwrap();
@@ -3112,67 +3135,46 @@ mod test {
     environment
       .write_file(
         &file_path,
-        r#"{ "editor": { "trustedDomains": ["npm.example.com"], "trustDefaultDomains": false } }"#,
+        r#"{ "editor": { "autoDownloadDomains": ["npm.example.com"], "trustDefaultDomains": false } }"#,
       )
       .unwrap();
-    let trusted_domains = TrustedDomains::from_settings(&environment);
-    assert!(trusted_domains.is_trusted(&url("https://npm.example.com/@scope/package")));
-    assert!(trusted_domains.is_trusted(&url("https://plugins.dprint.dev/plugin.wasm")));
+    let auto_download_domains = AutoDownloadDomains::from_settings(&environment);
+    assert!(auto_download_domains.contains(&url("https://npm.example.com/@scope/package")));
+    assert!(auto_download_domains.contains(&url("https://plugins.dprint.dev/plugin.wasm")));
   }
 
   #[test]
-  fn should_only_parse_a_host_name_or_an_ip_address_as_a_trusted_domain() {
-    assert_eq!(TrustedDomains::parse_domain("npm.example.com").as_deref(), Some("npm.example.com"));
-    assert_eq!(TrustedDomains::parse_domain(" .NPM.example-1.com. ").as_deref(), Some("npm.example-1.com"));
-    assert_eq!(TrustedDomains::parse_domain("localhost").as_deref(), Some("localhost"));
-    assert_eq!(TrustedDomains::parse_domain("127.1").as_deref(), Some("127.0.0.1"));
-    assert_eq!(TrustedDomains::parse_domain("[0:0::1]").as_deref(), Some("[::1]"));
-    // a url's host may have an underscore
-    assert_eq!(TrustedDomains::parse_domain("NPM_registry.corp").as_deref(), Some("npm_registry.corp"));
-    // ex. a syntax of a newer version of dprint that trusts less
-    for value in [
-      "",
-      ".",
-      "!github.com",
-      "github.com/dprint",
-      "*.example.com",
-      "https://npm.example.com/",
-      "npm.example.com:8080",
-      "npm..example.com",
-      "bücher.example",
-      "[::1",
-      "[example.com]",
-    ] {
-      assert_eq!(TrustedDomains::parse_domain(value), None, "{}", value);
-    }
-  }
-
-  #[test]
-  fn should_leave_out_a_trusted_domain_this_version_does_not_know() {
+  fn should_leave_out_a_auto_download_domain_this_version_does_not_know() {
     let environment = TestEnvironment::new();
     let file_path = crate::configuration::get_settings_file_path(&environment).unwrap();
     environment.mk_dir_all(file_path.parent().unwrap()).unwrap();
     // ex. a syntax of a newer version of dprint, which is only warned about
     environment
-      .write_file(&file_path, r#"{ "editor": { "trustedDomains": ["!github.com", "npm.example.com"] } }"#)
+      .write_file(&file_path, r#"{ "editor": { "autoDownloadDomains": ["!github.com", "npm.example.com"] } }"#)
       .unwrap();
-    let trusted_domains = TrustedDomains::from_settings(&environment);
-    assert!(trusted_domains.is_trusted(&url("https://npm.example.com/@scope/package")));
-    assert!(trusted_domains.is_trusted(&url("https://github.com/dprint/plugin.wasm")));
-    assert!(trusted_domains.is_trusted(&url("https://plugins.dprint.dev/plugin.wasm")));
+    let auto_download_domains = AutoDownloadDomains::from_settings(&environment);
+    assert!(auto_download_domains.contains(&url("https://npm.example.com/@scope/package")));
+    assert!(auto_download_domains.contains(&url("https://github.com/dprint/plugin.wasm")));
+    assert!(auto_download_domains.contains(&url("https://plugins.dprint.dev/plugin.wasm")));
   }
 
   #[test]
-  fn should_trust_no_domains_when_the_settings_do_not_parse() {
+  fn should_have_no_auto_download_domains_when_the_settings_do_not_parse() {
     let environment = TestEnvironment::new();
     let file_path = crate::configuration::get_settings_file_path(&environment).unwrap();
     environment.mk_dir_all(file_path.parent().unwrap()).unwrap();
-    for text in ["{ nope", "[]", r#"{ "editor": { "trustedDomains": "npm.example.com" } }"#] {
+    for text in [
+      "{ nope",
+      "[]",
+      r#"{ "editor": { "autoDownloadDomains": "npm.example.com" } }"#,
+      r#"{ "editor": { "trustedDomains": "npm.example.com" } }"#,
+      r#"{ "editor": { "autoDownloadDomains": ["npm.example.com"], "trustedDomains": null } }"#,
+    ] {
       environment.write_file(&file_path, text).unwrap();
-      assert_eq!(TrustedDomains::from_settings(&environment), TrustedDomains(Vec::new()), "{}", text);
+      assert_eq!(AutoDownloadDomains::from_settings(&environment), AutoDownloadDomains(Vec::new()), "{}", text);
     }
-    // the default ones are trusted without a settings file
+    // there's the default ones without a settings file
     environment.remove_file(&file_path).unwrap();
-    assert!(TrustedDomains::from_settings(&environment).is_trusted(&url("https://plugins.dprint.dev/plugin.wasm")));
+    assert!(AutoDownloadDomains::from_settings(&environment).contains(&url("https://plugins.dprint.dev/plugin.wasm")));
   }
 }

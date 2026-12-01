@@ -2413,7 +2413,7 @@ mod tests {
     };
 
     add_package(tarball_url);
-    // the editors only download through it once the user allows it, even from a trusted domain
+    // the editors only download through it once the user allows it, even from an auto download domain
     environment.set_download_policy(crate::utils::DownloadPolicy::for_editor(&environment));
     let err = resolve().await.err().unwrap();
     let npmrc_proxy = registry.proxy.as_ref().unwrap().npmrc.clone().unwrap();

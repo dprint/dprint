@@ -1,7 +1,7 @@
 use anyhow::Result;
 use url::Url;
 
-use super::TrustedDomains;
+use super::HostPattern;
 use super::get_proxy_url;
 use crate::environment::DownloadProxy;
 use crate::environment::Environment;
@@ -14,7 +14,7 @@ pub const ALLOWED_HOSTS_ENV_VAR_NAME: &str = "DPRINT_ALLOWED_HOSTS";
 ///
 /// IMPORTANT: This only ever limits what's downloaded. It must never allow what
 /// something else doesn't (ex. `DownloadPolicy`), because the environment may be
-/// from the project (see `TrustedDomains::from_settings`).
+/// from the project (see `AutoDownloadDomains::from_settings`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllowedHosts(Option<Vec<HostPattern>>);
 
@@ -38,6 +38,7 @@ impl AllowedHosts {
     for value in text.to_string_lossy().split(',').map(|value| value.trim()) {
       match HostPattern::parse(value) {
         Some(host) => hosts.push(host),
+        None if value == "*" => hosts.push(HostPattern::Any),
         None if value.is_empty() => {}
         None => invalid_values.push(value.to_string()),
       }
@@ -105,57 +106,6 @@ impl AllowedHosts {
     match &self.0 {
       Some(hosts) => hosts.iter().any(|pattern| pattern.matches(url)),
       None => true,
-    }
-  }
-}
-
-/// A value in the list of hosts.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum HostPattern {
-  /// Any host (`*`).
-  Any,
-  /// Only this host.
-  Exact(String),
-  /// The subdomains of this domain at any depth, but not itself (`*.example.com`).
-  Subdomains(String),
-}
-
-impl HostPattern {
-  fn parse(value: &str) -> Option<Self> {
-    if value == "*" {
-      return Some(HostPattern::Any);
-    }
-    let (host, is_subdomains) = match value.strip_prefix("*.") {
-      Some(domain) => (domain, true),
-      None => (value, false),
-    };
-    // this may be meant to match subdomains (ex. like in `NO_PROXY`)
-    if host.starts_with('.') {
-      return None;
-    }
-    let host = TrustedDomains::parse_domain(host)?;
-    if !is_subdomains {
-      Some(HostPattern::Exact(host))
-    } else if matches!(url::Host::parse(&host), Ok(url::Host::Domain(_))) {
-      Some(HostPattern::Subdomains(host))
-    } else {
-      // an IP address doesn't have subdomains
-      None
-    }
-  }
-
-  fn matches(&self, url: &Url) -> bool {
-    let Some(host) = url.host_str() else {
-      return false;
-    };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    match self {
-      HostPattern::Any => true,
-      HostPattern::Exact(allowed_host) => host == *allowed_host,
-      HostPattern::Subdomains(domain) => host
-        .strip_suffix(domain.as_str())
-        .and_then(|prefix| prefix.strip_suffix('.'))
-        .is_some_and(|subdomain| !subdomain.is_empty()),
     }
   }
 }
