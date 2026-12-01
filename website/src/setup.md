@@ -122,7 +122,7 @@ Use a wildcard to allow the subdomains of a domain, which doesn't include the do
 
 This applies to every command and only allows `https`. When using a proxy, its host needs to be in the list as well. Editors also still ask before downloading from a domain that isn't an [automatic download domain](#automatic-download-domains).
 
-## Automatic Download Domains
+## Automatic Download Domains in Editors
 
 Opening a project in an editor isn't the same as choosing to download what its configuration file says, and a download can send information to the domain it's from (ex. that the project was opened and from where). To limit that, editors only download plugins and the configuration files that a configuration file extends from these domains without asking you first: `registry.npmjs.org`, `plugins.dprint.dev`, `github.com`, and `*.githubusercontent.com`. This includes each redirect, and reading a file on another machine (ex. a UNC path on Windows) is asked about like a download. Editors also ask before downloading through a proxy that an `.npmrc` file other than your own `~/.npmrc` sets (ex. the project's). The CLI downloads from any domain because you ran it.
 
@@ -165,6 +165,52 @@ You can unsafely ignore all or some TLS certificates via the `DPRINT_IGNORE_CERT
 - `DPRINT_IGNORE_CERTS=dprint.dev,localhost,[::],127.0.0.1` - Ignore certs from the specified hosts.
 
 This is very unsafe to do and not recommended. A warning will be displayed on first download when this is done.
+
+## Hardening dprint
+
+To lock down dprint so that it only downloads from npm and never downloads or sets up anything from a registry without you asking it to, set the following environment variables:
+
+```sh
+# only connect to the npm registry
+export DPRINT_ALLOWED_HOSTS=registry.npmjs.org
+# only download when explicitly asked to (ex. `dprint install`)
+export DPRINT_AUTO_INSTALL=0
+```
+
+Set them for your whole user or machine rather than only in a shell, so that editors get them as well. When using a private registry, use its host instead of `registry.npmjs.org` (along with the host it serves tarballs from and the host of a [proxy](#proxy), if different). See [Allowed Hosts](#allowed-hosts) and [Automatic Installation](#automatic-installation).
+
+In addition:
+
+1. Only use plugins from npm, in one of these two ways:
+   - Pin the version and checksum by adding them with `--checksum`. Plugins then need to be added by npm specifier because looking one up by name uses `plugins.dprint.dev`:
+
+     ```sh
+     dprint add --checksum npm:@dprint/typescript
+     ```
+   - Use specifiers without a version (ex. `npm:@dprint/typescript`), so they're resolved from `node_modules` and your package manager's lockfile is what pins them.
+2. Pin remote configuration files in `extends` with a [checksum](/config#extending-with-a-checksum), but review them first because a checksum also trusts them to configure process plugins. Better yet, only extend local files.
+3. Set `min-release-age` in your `~/.npmrc` to not add or update to npm versions that were only just published. A project's `.npmrc` takes precedence. See [Minimum Dependency Age](/config#minimum-dependency-age).
+
+   ```
+   min-release-age=3
+   ```
+4. Prefer Wasm plugins, because they run sandboxed and process plugins don't.
+5. Leave `editor.allowProcessPlugins` in the [settings file](/global-config#settings-file) as `false` (the default), so editors ask before running process plugins, and don't add to `editor.autoDownloadDomains` unless necessary.
+6. Don't set [`DPRINT_IGNORE_CERTS`](#unsafely-ignoring-certificates).
+
+Then install the plugins explicitly:
+
+```sh
+dprint install
+dprint check
+```
+
+Some things these settings don't do:
+
+- They limit what dprint downloads, not what's already on the machine. Plugins in the cache are used regardless of where they were downloaded from, so run `dprint clear-cache` when first setting this up. Plugins that are local files or in `node_modules` can also be used.
+- The allowed hosts are only for dprint's own requests. Process plugins and the commands they run (ex. with dprint-plugin-exec) can connect to any host.
+- Anyone can publish to the public npm registry, so allowing it doesn't make every package on it safe. Use a private registry to limit which packages are available.
+- They don't make it safe to run dprint with a configuration file you don't trust. Review changes to configuration files, `.npmrc` files, and lockfiles like you would code.
 
 ## Limiting Parallelism
 
