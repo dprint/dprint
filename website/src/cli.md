@@ -18,7 +18,7 @@ See [Install](/install) and [Setup](/setup).
 
 In versions >= 0.30, you can upgrade to the latest version by running `dprint upgrade`.
 
-Starting in version 0.66, this downloads from npm using the registry and `min-release-age` in your `~/.npmrc` (a project's `.npmrc` is ignored), or the registry in the `NPM_CONFIG_REGISTRY` environment variable. Use `--minimum-dependency-age=0` to ignore the minimum age. It only upgrades to newer versions.
+Starting in version 0.66, this downloads from npm using the registry and `min-release-age` in your `~/.npmrc` (a project's `.npmrc` is ignored), or the registry in the `NPM_CONFIG_REGISTRY` environment variable. Use `--minimum-dependency-age=0` to ignore the minimum age. It only upgrades to newer versions that the registry says were published with [provenance](https://docs.npmjs.com/generating-provenance-statements) from the dprint repository, so it won't work with a registry that doesn't provide that information.
 
 ## Help
 

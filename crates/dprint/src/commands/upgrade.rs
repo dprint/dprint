@@ -351,7 +351,7 @@ mod test {
   }
 
   #[test]
-  fn should_not_install_without_integrity() {
+  fn should_not_install_without_provenance() {
     let environment = TestEnvironment::new();
     environment.mk_dir_all(environment.current_exe().unwrap().parent().unwrap()).unwrap();
     environment.write_file(environment.current_exe().unwrap(), "old").unwrap();
@@ -360,7 +360,7 @@ mod test {
       .unwrap();
     add_npm_version(&environment, "0.1.0");
     let err = run_test_cli(vec!["upgrade"], &environment).err().unwrap();
-    assert!(err.to_string().contains("does not have the sha512 integrity"), "{}", err.to_string());
+    assert!(err.to_string().contains("published with provenance"), "{}", err.to_string());
     assert_eq!(environment.read_file(environment.current_exe().unwrap()).unwrap(), "old");
     environment.clear_logs();
   }
