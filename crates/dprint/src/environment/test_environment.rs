@@ -882,6 +882,9 @@ impl UrlDownloader for TestEnvironment {
     let Some(content) = self.get_remote_file(url.as_str())? else {
       return Ok(None);
     };
+    if let Some(max_size) = options.max_size.filter(|max_size| content.len() > *max_size) {
+      return Err(crate::utils::DownloadTooLargeError { url: url.clone(), max_size }.into());
+    }
     let headers = self.remote_file_headers.lock().get(url.as_str()).cloned().unwrap_or_default();
     let validators = options.cache_validators;
     let not_modified = (validators.etag.is_some() && validators.etag == headers.get("etag").map(|s| s.as_str()))

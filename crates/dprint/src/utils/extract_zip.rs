@@ -1,7 +1,9 @@
 use std::io::prelude::*;
 use std::path::Path;
 
+use anyhow::Context;
 use anyhow::Result;
+use anyhow::bail;
 
 use crate::environment::Environment;
 
@@ -19,7 +21,7 @@ pub fn extract_zip(message: &str, zip_bytes: &[u8], dir_path: &Path, environment
       // todo: consider parallelizing this
       for i in 0..zip.len() {
         update_size(i);
-        let mut file = zip.by_index(i).unwrap();
+        let mut file = zip.by_index(i)?;
         if let Some(file_name) = file.enclosed_name() {
           let file_path = dir_path.join(file_name);
 
@@ -58,4 +60,40 @@ pub fn extract_zip(message: &str, zip_bytes: &[u8], dir_path: &Path, environment
   )?;
 
   Ok(())
+}
+
+/// Reads a single file in the zip, which errors when it's larger than the maximum size.
+pub fn read_zip_file(zip_bytes: &[u8], file_name: &str, max_size: u64) -> Result<Vec<u8>> {
+  let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))?;
+  let file = zip.by_name(file_name).with_context(|| format!("Error finding {} in zip.", file_name))?;
+  let mut bytes = Vec::new();
+  // the size the zip says isn't necessarily the actual size
+  bytes.try_reserve_exact(file.size().min(max_size) as usize)?;
+  file.take(max_size + 1).read_to_end(&mut bytes)?;
+  if bytes.len() as u64 > max_size {
+    bail!("{} in zip is larger than the maximum of {} bytes.", file_name, max_size);
+  }
+  Ok(bytes)
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+
+  #[test]
+  fn reads_zip_file() {
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for name in ["other.dll", "dprint"] {
+      writer.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+      writer.write_all(&[b'a'; 1000]).unwrap();
+    }
+    let zip_bytes = writer.finish().unwrap().into_inner();
+    assert_eq!(read_zip_file(&zip_bytes, "dprint", 1000).unwrap(), vec![b'a'; 1000]);
+    assert_eq!(
+      read_zip_file(&zip_bytes, "dprint", 999).unwrap_err().to_string(),
+      "dprint in zip is larger than the maximum of 999 bytes."
+    );
+    assert!(read_zip_file(&zip_bytes, "dprint.exe", 1000).is_err());
+    assert!(read_zip_file(&zip_bytes[..100], "dprint", 1000).is_err());
+  }
 }

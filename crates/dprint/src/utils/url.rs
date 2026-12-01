@@ -64,6 +64,8 @@ impl RealUrlDownloader {
     for retry_count in 0..=max_retries {
       match self.inner_download(url, options, retry_count, &client).await {
         Ok(result) => return Ok(result),
+        // it would be too large again
+        Err(err) if err.is::<DownloadTooLargeError>() => return Err(err),
         Err(err) => {
           if retry_count < max_retries {
             log_debug!(self.logger, "Error downloading {} ({}/{}): {:#}", url, retry_count, max_retries, err);
@@ -178,6 +180,12 @@ impl RealUrlDownloader {
     }
 
     let total_size = headers.get("content-length").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+    let max_size = options.max_size.unwrap_or(usize::MAX);
+    let too_large_error = || DownloadTooLargeError { url: url.clone(), max_size };
+    // check this before reserving what the server says
+    if total_size > max_size {
+      return Err(too_large_error().into());
+    }
     let mut content = Vec::new();
     content.try_reserve_exact(total_size)?;
     let progress = self.progress_bars.get().map(|progress_bars| {
@@ -190,6 +198,10 @@ impl RealUrlDownloader {
     loop {
       match resp.chunk().await {
         Ok(Some(chunk)) => {
+          // the content-length isn't always provided
+          if chunk.len() > max_size - content.len() {
+            return Err(too_large_error().into());
+          }
           content.extend_from_slice(&chunk);
           if let Some(progress) = &progress {
             progress.set_position(content.len());
@@ -210,8 +222,9 @@ impl RealUrlDownloader {
         .get("content-encoding")
         .is_some_and(|encoding| encoding.trim().eq_ignore_ascii_case("gzip"))
     {
-      content = match decompress_gzip(&content) {
-        Ok(content) => content,
+      content = match decompress_gzip(&content, max_size) {
+        Ok(Some(content)) => content,
+        Ok(None) => return Err(too_large_error().into()),
         Err(err) => bail!("Error downloading {} - Could not decompress the gzip content: {}", url, err),
       };
       // these described the compressed content
@@ -224,6 +237,13 @@ impl RealUrlDownloader {
       not_modified: false,
     }))
   }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Error downloading {url} - It is larger than the maximum of {max_size} bytes.")]
+pub struct DownloadTooLargeError {
+  pub url: Url,
+  pub max_size: usize,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -488,16 +508,19 @@ fn split_proxy_scheme(proxy: &str) -> (Option<&str>, &str) {
   }
 }
 
-fn decompress_gzip(content: &[u8]) -> std::io::Result<Vec<u8>> {
+/// Decompresses the content, which is `None` when that's larger than the maximum size.
+fn decompress_gzip(content: &[u8], max_size: usize) -> std::io::Result<Option<Vec<u8>>> {
   let mut decompressed = Vec::new();
   // the last four bytes are the decompressed size of the last member, which
   // comes from the server, so cap how much of it is reserved
   if let Some(size) = content.last_chunk::<4>().map(|bytes| u32::from_le_bytes(*bytes) as usize) {
-    _ = decompressed.try_reserve_exact(size.min(content.len().saturating_mul(MAX_GZIP_RESERVE_RATIO)));
+    _ = decompressed.try_reserve_exact(size.min(content.len().saturating_mul(MAX_GZIP_RESERVE_RATIO)).min(max_size));
   }
   // a gzip body may be made of several members one after another
-  flate2::read::MultiGzDecoder::new(content).read_to_end(&mut decompressed)?;
-  Ok(decompressed)
+  flate2::read::MultiGzDecoder::new(content)
+    .take((max_size as u64).saturating_add(1))
+    .read_to_end(&mut decompressed)?;
+  Ok((decompressed.len() <= max_size).then_some(decompressed))
 }
 
 #[derive(Debug, Clone)]
@@ -829,7 +852,7 @@ mod test {
     encoder.write_all(b"Hello there").unwrap();
     let compressed = encoder.finish().unwrap();
     // the decompressed size in the gzip trailer is reserved up front
-    let decompressed = super::decompress_gzip(&compressed).unwrap();
+    let decompressed = super::decompress_gzip(&compressed, usize::MAX).unwrap().unwrap();
     assert_eq!(decompressed, b"Hello there");
     assert_eq!(decompressed.capacity(), decompressed.len());
     let origin = start_test_server(move |path, headers| {
@@ -878,6 +901,67 @@ mod test {
     let message = download("/invalid").await.err().unwrap().to_string();
     let expected_start = format!("Error downloading {}/invalid - Could not decompress the gzip content: ", origin);
     assert!(message.starts_with(&expected_start), "{}", message);
+  }
+
+  #[tokio::test]
+  async fn errors_when_larger_than_max_size() {
+    use std::io::Write;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&[b'a'; 10_000]).unwrap();
+    let compressed = encoder.finish().unwrap();
+    let compressed_len = compressed.len();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let origin = start_test_server({
+      let requests = requests.clone();
+      move |path, _| {
+        requests.fetch_add(1, Ordering::SeqCst);
+        let mut response = match path {
+          "/length" => b"200 OK\r\nContent-Length: 10\r\n\r\n0123456789".to_vec(),
+          // more than could be allocated
+          "/huge" => format!("200 OK\r\nContent-Length: {}\r\n\r\n", usize::MAX / 4).into_bytes(),
+          "/chunked" => b"200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n01234\r\n5\r\n56789\r\n0\r\n\r\n".to_vec(),
+          _ => format!("200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", compressed.len()).into_bytes(),
+        };
+        if path == "/gzip" {
+          response.extend(&compressed);
+        }
+        response
+      }
+    });
+    let downloader = create_direct_downloader();
+    let download = async |path: &str, max_size: usize| {
+      let url = format!("{}{}", origin, path).parse().unwrap();
+      let options = DownloadOptions {
+        max_size: Some(max_size),
+        ..Default::default()
+      };
+      downloader
+        .download(&url, options, &AllowedHosts::any())
+        .await
+        .map(|file| file.unwrap().content.len())
+    };
+    assert!(compressed_len < 1000);
+    for (path, max_size) in [
+      ("/length", 9),
+      ("/huge", 1000),
+      ("/chunked", 9),
+      ("/gzip", 9_999),
+      ("/gzip", compressed_len - 1),
+    ] {
+      requests.store(0, Ordering::SeqCst);
+      assert_eq!(
+        download(path, max_size).await.unwrap_err().to_string(),
+        format!("Error downloading {}{} - It is larger than the maximum of {} bytes.", origin, path, max_size)
+      );
+      // it's not retried
+      assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+    assert_eq!(download("/length", 10).await.unwrap(), 10);
+    assert_eq!(download("/chunked", 10).await.unwrap(), 10);
+    assert_eq!(download("/gzip", 10_000).await.unwrap(), 10_000);
   }
 
   #[tokio::test]

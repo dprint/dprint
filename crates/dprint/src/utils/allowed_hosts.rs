@@ -18,12 +18,19 @@ pub const ALLOWED_HOSTS_ENV_VAR_NAME: &str = "DPRINT_ALLOWED_HOSTS";
 /// something else doesn't (ex. `DownloadPolicy`), because the environment may be
 /// from the project (see `AutoDownloadDomains::from_settings`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AllowedHosts(Option<Vec<HostPattern>>);
+pub enum AllowedHosts {
+  /// Any url.
+  Any,
+  /// Any https url, regardless of `DPRINT_ALLOWED_HOSTS`.
+  AnyHttps,
+  /// Only https urls with a host that matches.
+  Listed(Vec<HostPattern>),
+}
 
 impl AllowedHosts {
   #[cfg(test)]
   pub fn any() -> Self {
-    AllowedHosts(None)
+    AllowedHosts::Any
   }
 
   pub fn from_env(environment: &impl Environment) -> Self {
@@ -32,17 +39,16 @@ impl AllowedHosts {
 
   /// Gets the hosts that a request with the options may connect to.
   pub fn for_download(environment: &impl Environment, options: &DownloadOptions<'_>) -> Self {
-    let allowed_hosts = Self::from_env(environment);
     match options.host_restriction {
-      HostRestriction::AllowedHosts => allowed_hosts,
-      HostRestriction::Any => AllowedHosts(allowed_hosts.0.map(|_| vec![HostPattern::Any])),
+      HostRestriction::AllowedHosts => Self::from_env(environment),
+      HostRestriction::AnyHttps => AllowedHosts::AnyHttps,
     }
   }
 
   /// Gets the hosts along with the values that aren't valid, which match nothing.
   fn parse_env(environment: &impl Environment) -> (Self, Vec<String>) {
     let Some(text) = environment.env_var(ALLOWED_HOSTS_ENV_VAR_NAME).filter(|value| !value.is_empty()) else {
-      return (AllowedHosts(None), Vec::new());
+      return (AllowedHosts::Any, Vec::new());
     };
     let mut hosts = Vec::new();
     let mut invalid_values = Vec::new();
@@ -54,7 +60,7 @@ impl AllowedHosts {
         None => invalid_values.push(value.to_string()),
       }
     }
-    (AllowedHosts(Some(hosts)), invalid_values)
+    (AllowedHosts::Listed(hosts), invalid_values)
   }
 
   /// Errors when a request of the url may not be sent. The proxy from the
@@ -71,8 +77,16 @@ impl AllowedHosts {
   /// Errors when the host of the url isn't allowed or it's not https, because
   /// another host could answer for an allowed one over http.
   pub fn ensure_allows_url(&self, url: &Url) -> Result<(), HostNotAllowedError> {
-    if self.0.is_none() {
+    if matches!(self, AllowedHosts::Any) {
       Ok(())
+    } else if matches!(self, AllowedHosts::AnyHttps) {
+      if url.scheme() == "https" {
+        return Ok(());
+      }
+      Err(HostNotAllowedError(format!(
+        "Downloading {} is not allowed because it is not an https url.",
+        display_url(url),
+      )))
     } else if !self.allows_host(url) {
       Err(HostNotAllowedError(format!(
         "Downloading {} is not allowed because {} is not in {}.",
@@ -94,7 +108,7 @@ impl AllowedHosts {
   /// Errors when the host of the proxy that the url would be requested through
   /// isn't allowed, because the proxy is what's connected to.
   pub fn ensure_allows_proxy(&self, url: &Url, proxy: &str) -> Result<(), HostNotAllowedError> {
-    if self.0.is_none() {
+    if matches!(self, AllowedHosts::Any | AllowedHosts::AnyHttps) {
       return Ok(());
     }
     // IMPORTANT: Don't show the text of the proxy because it may have credentials.
@@ -114,9 +128,9 @@ impl AllowedHosts {
   }
 
   fn allows_host(&self, url: &Url) -> bool {
-    match &self.0 {
-      Some(hosts) => hosts.iter().any(|pattern| pattern.matches(url)),
-      None => true,
+    match self {
+      AllowedHosts::Any | AllowedHosts::AnyHttps => true,
+      AllowedHosts::Listed(hosts) => hosts.iter().any(|pattern| pattern.matches(url)),
     }
   }
 }
@@ -226,7 +240,12 @@ mod test {
       (Some("a.com/path"), Some(vec![]), vec!["a.com/path"]),
     ] {
       environment.set_env_var(ENV_VAR, value);
-      assert_eq!(AllowedHosts::from_env(&environment), AllowedHosts(expected), "{:?}", value);
+      assert_eq!(
+        AllowedHosts::from_env(&environment),
+        expected.map_or(AllowedHosts::Any, AllowedHosts::Listed),
+        "{:?}",
+        value
+      );
       warn_invalid_allowed_hosts(&environment);
       assert_eq!(
         environment.take_stderr_messages(),
@@ -567,11 +586,11 @@ mod test {
   fn should_allow_any_https_host_for_upgrade_options() {
     let environment = TestEnvironment::new();
     let options = DownloadOptions {
-      host_restriction: HostRestriction::Any,
+      host_restriction: HostRestriction::AnyHttps,
       ..Default::default()
     };
-    for value in ["registry.npmjs.org", ","] {
-      environment.set_env_var(ENV_VAR, Some(value));
+    for value in [None, Some("registry.npmjs.org"), Some(",")] {
+      environment.set_env_var(ENV_VAR, value);
       let hosts = AllowedHosts::for_download(&environment, &options);
       let url = parse("https://github.com/file");
       assert!(hosts.ensure_allows_url(&url).is_ok());
@@ -579,17 +598,15 @@ mod test {
       assert!(hosts.ensure_allows_url(&parse("http://github.com/file")).is_err());
       // only when the request asks for it
       let hosts = AllowedHosts::for_download(&environment, &DownloadOptions::default());
-      assert!(hosts.ensure_allows_url(&url).is_err());
+      assert_eq!(hosts.ensure_allows_url(&url).is_ok(), value.is_none());
     }
-    environment.set_env_var(ENV_VAR, None);
-    assert_eq!(AllowedHosts::for_download(&environment, &options), AllowedHosts::any());
   }
 
   #[test]
   fn should_not_restrict_upgrade() {
     let cli_url = "https://plugins.dprint.dev/cli.json";
     let redirected_url = "https://other.example/cli.json";
-    let zip_url = format!("https://github.com/dprint/dprint/releases/download/9.9.9/dprint-{}.zip", env!("TARGET"));
+    let bundle_url = "https://github.com/dprint/dprint/releases/download/9.9.9/packslip.sigstore.json";
     let environment = TestEnvironmentBuilder::new()
       .add_remote_file(redirected_url, r#"{ "version": "9.9.9" }"#)
       .build();
@@ -602,10 +619,10 @@ mod test {
       .unwrap();
     environment.set_env_var(ENV_VAR, Some("registry.npmjs.org"));
     let err = run_test_cli(vec!["upgrade"], &environment).err().unwrap();
-    // the zip was requested
+    // the release was requested
     assert!(!err.to_string().contains(ENV_VAR), "{}", err.to_string());
     assert_eq!(environment.remote_file_request_count(redirected_url), 1);
-    assert_eq!(environment.remote_file_request_count(&zip_url), 1);
+    assert_eq!(environment.remote_file_request_count(bundle_url), 1);
     environment.clear_logs();
   }
 

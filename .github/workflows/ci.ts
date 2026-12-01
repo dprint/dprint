@@ -609,6 +609,10 @@ const testKnownPluginsJob = job("test_known_plugins", {
 // (dprint/dprint#1406). It's a separate job so the action never gets a token
 // that can change the release -- the draft_release job attaches the bundle.
 // The installer is left out since installers want the dprint executable.
+//
+// IMPORTANT: `dprint upgrade` requires this, so released versions can't upgrade
+// when the name of the bundle, this workflow's file name (it's in the signing
+// identity), or the format of the tag changes (see release_verification.rs).
 const createPackslip = step({
   name: "Create packslip",
   id: "packslip",

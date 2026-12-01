@@ -110,6 +110,9 @@ pub struct DownloadOptions<'a> {
   pub fail_fast: bool,
   /// Whether the request is limited to the hosts in `DPRINT_ALLOWED_HOSTS`.
   pub host_restriction: HostRestriction,
+  /// Fails when the content is larger than this many bytes, both as
+  /// it's sent and once it's decompressed.
+  pub max_size: Option<usize>,
 }
 
 /// Which hosts a request, what it's redirected to, and its proxy may be on.
@@ -118,12 +121,12 @@ pub enum HostRestriction {
   /// Only the ones in `DPRINT_ALLOWED_HOSTS`, when it's set.
   #[default]
   AllowedHosts,
-  /// Any host, though still only https when `DPRINT_ALLOWED_HOSTS` is set.
+  /// Any host, but always only https (including what it's redirected to).
   ///
   /// IMPORTANT: Only use this for `dprint upgrade`, which the user explicitly
   /// runs and has urls that nothing in a project can change. Otherwise, the hosts
   /// it needs would have to be allowed for everything else (ex. plugins).
-  Any,
+  AnyHttps,
 }
 
 /// The validators of a cached response that let a server say it's unchanged.

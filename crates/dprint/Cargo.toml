@@ -61,6 +61,11 @@ url = "=2.5.4"
 which = "=8.0.0"
 zip = "=2.4.1"
 
+# verifies what `dprint upgrade` downloads. The default features are disabled
+# so that it uses ring like rustls does instead of also building aws-lc
+ring = "=0.17.14"
+sigstore-verify = { version = "=0.17.0", default-features = false }
+
 # keep these in sync
 reqwest = { version = "=0.13.5", features = ["rustls-no-provider", "socks"], default-features = false }
 rustls = { version = "=0.23.45", default-features = false, features = ["ring", "logging", "std", "tls12"] }

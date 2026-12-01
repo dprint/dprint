@@ -53,6 +53,7 @@ impl NpmRegistryResolution {
       cache_validators: Default::default(),
       fail_fast: false,
       host_restriction: Default::default(),
+      max_size: None,
     }
   }
 
@@ -65,6 +66,7 @@ impl NpmRegistryResolution {
       cache_validators: Default::default(),
       fail_fast: false,
       host_restriction: Default::default(),
+      max_size: None,
     }
   }
 
