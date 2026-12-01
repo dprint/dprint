@@ -194,7 +194,13 @@ By default, dprint will only format files that have changed since the last time 
 
 The information about what was formatted is stored in the `.cache/dprint` folder of the nearest `node_modules` folder, which is the one beside the configuration file or, within a git repository, the closest one in an ancestor directory (ex. the root of a monorepo). Otherwise, it's stored in dprint's [cache directory](/setup#custom-cache-directory).
 
-You can disable this or choose how dprint finds the files that changed on the CLI:
+To always store it in the cache directory, set the `DPRINT_NODE_MODULES_CACHE` environment variable to `0`:
+
+```sh
+DPRINT_NODE_MODULES_CACHE=0 dprint fmt
+```
+
+You can disable incremental formatting or choose how dprint finds the files that changed on the CLI:
 
 ```sh
 dprint fmt --incremental=false
