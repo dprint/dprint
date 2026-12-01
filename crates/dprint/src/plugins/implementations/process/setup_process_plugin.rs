@@ -1,4 +1,5 @@
 use dprint_core::plugins::FormatError;
+use dprint_core::plugins::error_to_string;
 use dprint_core::plugins::process::ProcessPluginCommunicator;
 use serde::Deserialize;
 use serde::Serialize;
@@ -69,7 +70,13 @@ impl SetupProcessPluginError {
   pub fn as_untrusted_download(&self) -> Option<&UntrustedDownloadError> {
     match self {
       Self::ResolvePath(err) => err.as_untrusted_download(),
-      _ => None,
+      Self::ParsePluginFile(_)
+      | Self::GetOsPath(_)
+      | Self::ExtractZip(_)
+      | Self::Io(_)
+      | Self::Communicator(_)
+      | Self::MissingExecutable(_)
+      | Self::InvalidChecksum { .. } => None,
     }
   }
 }
@@ -115,7 +122,7 @@ pub async fn setup_process_plugin<TEnvironment: Environment>(
   match result {
     Ok(result) => Ok(result),
     Err(err) => {
-      log_debug!(environment, "Failed setting up process plugin. {:#}", err);
+      log_debug!(environment, "Failed setting up process plugin. {}", error_to_string(&err));
       // failed, so delete the dir if it exists
       environment.try_remove_dir_all(dest_dir_path);
       Err(err)

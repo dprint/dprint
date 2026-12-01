@@ -13,18 +13,34 @@ use super::resolve_global_config_dir_path;
 pub enum SettingsError {
   #[error("Could not find the global config directory.")]
   MissingGlobalConfigDir,
-  #[error("Failed reading {}: {err}", path.display())]
-  Read { path: PathBuf, err: std::io::Error },
-  #[error("Failed parsing {}: {err}", path.display())]
-  Parse { path: PathBuf, err: jsonc_parser::errors::ParseError },
+  #[error("Failed reading {}", path.display())]
+  Read {
+    path: PathBuf,
+    #[source]
+    err: std::io::Error,
+  },
+  #[error("Failed parsing {}", path.display())]
+  Parse {
+    path: PathBuf,
+    #[source]
+    err: jsonc_parser::errors::ParseError,
+  },
   #[error("Failed parsing {}: expected an object.", path.display())]
   ExpectedObject { path: PathBuf },
   #[error("Failed parsing \"editor\" in {}: expected an object.", path.display())]
   ExpectedEditorObject { path: PathBuf },
-  #[error("Failed parsing \"editor\" in {}: {err}", path.display())]
-  ParseEditor { path: PathBuf, err: serde_json::Error },
-  #[error("Failed writing {}: {err}", path.display())]
-  Write { path: PathBuf, err: std::io::Error },
+  #[error("Failed parsing \"editor\" in {}", path.display())]
+  ParseEditor {
+    path: PathBuf,
+    #[source]
+    err: serde_json::Error,
+  },
+  #[error("Failed writing {}", path.display())]
+  Write {
+    path: PathBuf,
+    #[source]
+    err: std::io::Error,
+  },
 }
 
 /// Name of the file in the global config directory, next to the global config

@@ -111,10 +111,6 @@ pub enum AutoInstallError {
     "Cannot reload the configuration file {specifier} because {AUTO_INSTALL_ENV_VAR_NAME} prevents downloading it automatically. Run `dprint install --reload` to reload it."
   )]
   ConfigFileReload { specifier: String },
-  #[error(
-    "The installed plugin can't be used and {AUTO_INSTALL_ENV_VAR_NAME} prevents installing it again automatically. Run `dprint install` to install it again: {0}"
-  )]
-  UnusablePlugin(String),
 }
 
 pub fn not_installed_error() -> AutoInstallError {
@@ -131,12 +127,6 @@ pub fn config_file_reload_error(specifier: &str) -> AutoInstallError {
   AutoInstallError::ConfigFileReload {
     specifier: specifier.to_string(),
   }
-}
-
-/// Error for an installed plugin that can't be used (ex. its files in the
-/// cache are corrupt) and that may not be installed again automatically.
-pub fn unusable_plugin_error(err: impl std::fmt::Display) -> AutoInstallError {
-  AutoInstallError::UnusablePlugin(format!("{:#}", err))
 }
 
 #[cfg(test)]

@@ -24,6 +24,7 @@ use deno_tower_lsp::lsp_types::notification::Progress;
 use deno_tower_lsp::lsp_types::request::WorkDoneProgressCreate;
 use dprint_core::async_runtime::FutureExt;
 use dprint_core::async_runtime::LocalBoxFuture;
+use dprint_core::plugins::error_to_string;
 use thiserror::Error;
 
 use super::file_path_to_uri;
@@ -91,7 +92,7 @@ impl ClientTrait for Client {
     dprint_core::async_runtime::spawn(async move {
       if let Err(err) = client.register_capability(registrations).await {
         client
-          .log_message(MessageType::WARNING, format!("Failed registering capabilities: {:#}", err))
+          .log_message(MessageType::WARNING, format!("Failed registering capabilities: {}", error_to_string(&err)))
           .await;
       }
     });
@@ -108,7 +109,7 @@ impl ClientTrait for Client {
         && let Err(err) = client.register_capability(vec![registration]).await
       {
         client
-          .log_message(MessageType::WARNING, format!("Failed registering capabilities: {:#}", err))
+          .log_message(MessageType::WARNING, format!("Failed registering capabilities: {}", error_to_string(&err)))
           .await;
       }
     });
@@ -132,7 +133,9 @@ impl ClientTrait for Client {
       match client.show_message_request(message_type, &message, Some(actions)).await {
         Ok(selection) => selection,
         Err(err) => {
-          client.log_message(MessageType::WARNING, format!("Failed showing message: {:#}", err)).await;
+          client
+            .log_message(MessageType::WARNING, format!("Failed showing message: {}", error_to_string(&err)))
+            .await;
           None
         }
       }

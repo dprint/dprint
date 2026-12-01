@@ -43,6 +43,7 @@ use crate::environment::TestInfoFileBuilder;
 use crate::environment::TestInfoFilePlugin;
 use crate::test_helpers::run_test_cli;
 use crate::utils::TerminalSize;
+use dprint_core::plugins::error_to_string;
 
 #[test]
 fn init_specs() {
@@ -56,13 +57,13 @@ fn init_specs() {
     // not the filter of `cargo test`, which is for the name of this test
     filter_override: Some(std::env::var("SPEC").unwrap_or_default()),
   })
-  .unwrap_or_else(|err| panic!("Failed collecting the specs in {}: {:#}", specs_dir.display(), err));
+  .unwrap_or_else(|err| panic!("Failed collecting the specs in {}: {}", specs_dir.display(), error_to_string(&err)));
   assert!(category.test_count() > 0, "No specs matched in {}", specs_dir.display());
   file_test_runner::run_tests(&category, RunOptions::default(), move |test| match run_spec_file(&test.path, should_update) {
     Ok(()) => TestResult::Passed { duration: None },
     Err(err) => TestResult::Failed {
       duration: None,
-      output: format!("{:#}\n", err).into_bytes(),
+      output: format!("{}\n", err).into_bytes(),
     },
   });
 }
@@ -253,7 +254,7 @@ fn read_file_for_output(environment: &TestEnvironment, path: &str) -> String {
   }
   match environment.read_file(&path) {
     Ok(text) => text.trim_end().to_string(),
-    Err(err) => format!("(failed reading: {:#})", err),
+    Err(err) => format!("(failed reading: {})", error_to_string(&err)),
   }
 }
 

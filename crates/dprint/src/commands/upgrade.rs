@@ -15,6 +15,7 @@ use crate::utils::DependencyAgeCutoff;
 use crate::utils::Downloader;
 use crate::utils::get_running_pids_by_name;
 use crate::utils::kill_process_by_id;
+use dprint_core::plugins::error_to_string;
 
 use super::replace_executable::ReplaceExecutableError;
 use super::replace_executable::replace_executable;
@@ -25,8 +26,8 @@ pub enum UpgradeError {
   IgnoreCertsSet,
   #[error("dprint is not released for {target}. Please open an issue.")]
   UnsupportedTarget { target: &'static str },
-  #[error("Error fetching latest CLI version: {0}")]
-  FetchLatestVersion(NpmExecutableError),
+  #[error("Error fetching latest CLI version")]
+  FetchLatestVersion(#[source] NpmExecutableError),
   #[error(transparent)]
   NpmExecutable(#[from] NpmExecutableError),
   #[error(transparent)]
@@ -43,8 +44,8 @@ pub enum UpgradeError {
   ManagedByDeno,
   #[error("Cannot upgrade with `dprint upgrade` when the dprint executable is installed via Homebrew. Run `brew upgrade dprint` instead.")]
   ManagedByHomebrew,
-  #[error("Upgrade error: {0}")]
-  ReplaceExecutable(ReplaceExecutableError<ValidateExecutableError>),
+  #[error("Upgrade error")]
+  ReplaceExecutable(#[source] ReplaceExecutableError<ValidateExecutableError>),
 }
 
 #[derive(Debug, Error)]
@@ -212,7 +213,7 @@ fn try_kill_other_dprint_processes(environment: &impl Environment) {
   let pids = match get_running_pids_by_name("dprint") {
     Ok(pids) => pids,
     Err(err) => {
-      log_debug!(environment, "Error getting dprint processes. {:#}", err);
+      log_debug!(environment, "Error getting dprint processes. {}", error_to_string(&err));
       return;
     }
   };
@@ -222,7 +223,7 @@ fn try_kill_other_dprint_processes(environment: &impl Environment) {
     if pid != current_pid {
       log_debug!(environment, "Killing process with pid {}...", pid);
       if let Err(err) = kill_process_by_id(pid) {
-        log_debug!(environment, "Error killing process with pid {}: {:#}", pid, err);
+        log_debug!(environment, "Error killing process with pid {}: {}", pid, error_to_string(&err));
       }
     }
   }

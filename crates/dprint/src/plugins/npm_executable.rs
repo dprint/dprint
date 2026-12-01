@@ -36,10 +36,14 @@ pub enum NpmExecutableError {
   Io(#[from] std::io::Error),
   #[error(transparent)]
   TryReserve(#[from] std::collections::TryReserveError),
-  #[error("Failed to parse npm registry URL: {0}")]
-  ParseRegistryUrl(url::ParseError),
-  #[error("Failed to parse tarball URL of {display}: {err}")]
-  ParseTarballUrl { display: String, err: url::ParseError },
+  #[error("Failed to parse npm registry URL")]
+  ParseRegistryUrl(#[source] url::ParseError),
+  #[error("Failed to parse tarball URL of {display}")]
+  ParseTarballUrl {
+    display: String,
+    #[source]
+    err: url::ParseError,
+  },
   #[error("Invalid version {version:?}. Expected a full version (ex. 0.65.0).")]
   InvalidRequestedVersion { version: String },
   #[error("Could not find dprint {version} in the registry.")]

@@ -18,8 +18,8 @@ use super::LoggerTextItem;
 pub enum PromptError {
   #[error(transparent)]
   TerminalRead(#[from] TerminalReadError),
-  #[error("Failed reading key press: {0}")]
-  ReadKeyTask(tokio::task::JoinError),
+  #[error("Failed reading key press")]
+  ReadKeyTask(#[source] tokio::task::JoinError),
   #[error("Confirmation cancelled.")]
   ConfirmationCancelled,
   #[error("Selection cancelled.")]

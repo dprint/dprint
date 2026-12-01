@@ -2,6 +2,7 @@ use deno_semver::Version;
 use deno_terminal::colors;
 use dprint_core::async_runtime::future;
 use dprint_core::plugins;
+use dprint_core::plugins::error_to_string;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -100,9 +101,9 @@ pub enum ConfigCommandError {
   #[error(
     "Could not find system config directory. \
     Maybe specify the DPRINT_CONFIG_DIR environment \
-    variable to say where to store the global dprint configuration file: {0}"
+    variable to say where to store the global dprint configuration file"
   )]
-  SystemConfigDirNotFound(std::io::Error),
+  SystemConfigDirNotFound(#[source] std::io::Error),
   #[error("Configuration file '{}' already exists.", .0.display())]
   ConfigFileAlreadyExists(PathBuf),
   #[error("Changing the plugins to prefer needs an interactive terminal.")]
@@ -113,8 +114,12 @@ pub enum ConfigCommandError {
   CannotEditRemoteConfig(Url),
   #[error("Cannot edit an npm configuration '{0}'")]
   CannotEditNpmConfig(String),
-  #[error("Failed to launch editor with command: {command}: {err}")]
-  LaunchEditor { command: String, err: std::io::Error },
+  #[error("Failed to launch editor with command: {command}")]
+  LaunchEditor {
+    command: String,
+    #[source]
+    err: std::io::Error,
+  },
   #[error("Editor exited with code: {0}")]
   EditorExitedWithCode(i32),
   #[error("Cannot update plugins in a remote configuration.")]
@@ -125,24 +130,36 @@ pub enum ConfigCommandError {
   NoPluginsToAdd,
   #[error("--no-version / --package-json only apply to `npm:` specifiers (got '{0}').")]
   NoVersionOnlyForNpm(String),
-  #[error("Failed finding the plugin by name. Maybe specify an npm package instead (ex. `dprint add npm:{suggestion}`): {err}")]
-  FindPluginByNameHostNotAllowed { suggestion: String, err: Box<ReadUpdateUrlError> },
+  #[error("Failed finding the plugin by name. Maybe specify an npm package instead (ex. `dprint add npm:{suggestion}`)")]
+  FindPluginByNameHostNotAllowed {
+    suggestion: String,
+    #[source]
+    err: Box<ReadUpdateUrlError>,
+  },
   #[error("Could not find plugin with name '{name}'. Please fix the name or try a url instead.{trailing_message}")]
   PluginNameNotFound { name: String, trailing_message: String },
   #[error("Config path {} has no parent directory.", .0.display())]
   ConfigPathHasNoParent(PathBuf),
   #[error("--no-version cannot be combined with a versioned specifier: {0}")]
   NoVersionWithVersionedSpecifier(String),
-  #[error("Resolving latest version for package.json entry of {name}: {err}")]
-  ResolveLatestForPackageJson { name: String, err: Box<NpmResolutionError> },
-  #[error("Failed parsing {}: {err}", path.display())]
-  ParsePackageJson { path: PathBuf, err: jsonc_parser::errors::ParseError },
-  #[error("Failed downloading info file. {0}")]
+  #[error("Resolving latest version for package.json entry of {name}")]
+  ResolveLatestForPackageJson {
+    name: String,
+    #[source]
+    err: NpmResolutionError,
+  },
+  #[error("Failed parsing {}", path.display())]
+  ParsePackageJson {
+    path: PathBuf,
+    #[source]
+    err: jsonc_parser::errors::ParseError,
+  },
+  #[error("Failed downloading info file. {}", error_to_string(.0))]
   DownloadInfoFile(ReadInfoFileError),
   #[error("Cannot specify plugins for this sub command. Sorry, too much work for me.")]
   CannotSpecifyPluginsForUpdate,
-  #[error("Failed running plugin config updates: {0}")]
-  RunPluginConfigUpdates(Box<ConfigCommandError>),
+  #[error("Failed running plugin config updates")]
+  RunPluginConfigUpdates(#[source] Box<ConfigCommandError>),
   #[error("Plugin had {0} diagnostic(s)")]
   PluginHadDiagnostics(usize),
 }
@@ -877,10 +894,7 @@ async fn resolve_npm_plugin_to_add<TEnvironment: Environment>(
         plugin_resolver.downloader(),
       )
       .await
-      .map_err(|err| ConfigCommandError::ResolveLatestForPackageJson {
-        name: name.clone(),
-        err: Box::new(err),
-      })?;
+      .map_err(|err| ConfigCommandError::ResolveLatestForPackageJson { name: name.clone(), err })?;
       Some((name.clone(), format!("^{}", info.version)))
     } else {
       None
@@ -1054,7 +1068,7 @@ fn is_in_package_json_deps(package_name: &str, start_dir: &std::path::Path, envi
         continue;
       }
       Err(err) => {
-        log_warn!(environment, "Skipping {}: failed to parse ({:#}).", pkg_path.display(), err);
+        log_warn!(environment, "Skipping {}: failed to parse ({}).", pkg_path.display(), error_to_string(&err));
         continue;
       }
     };
@@ -1288,7 +1302,12 @@ pub async fn update_plugins_config_file<TEnvironment: Environment>(
           extends_updated_paths.insert(config_path.clone());
         }
         Err(err_info) => {
-          log_warn!(environment, "Failed updating {} in \"extends\": {:#}", err_info.specifier, err_info.error);
+          log_warn!(
+            environment,
+            "Failed updating {} in \"extends\": {}",
+            err_info.specifier,
+            error_to_string(&err_info.error)
+          );
         }
       }
     }
@@ -1376,7 +1395,7 @@ pub async fn update_plugins_config_file<TEnvironment: Environment>(
           }
         }
         Err(err_info) => {
-          log_warn!(environment, "Failed updating plugin {}: {:#}", err_info.name, err_info.error);
+          log_warn!(environment, "Failed updating plugin {}: {}", err_info.name, error_to_string(&err_info.error));
         }
       }
     }
@@ -1447,7 +1466,12 @@ async fn preview_plugin_config_updates<TEnvironment: Environment>(
     let config_map = match deserialize_config_raw(&file_text) {
       Ok(map) => map,
       Err(err) => {
-        log_warn!(environment, "Failed deserializing config file '{}': {:#}", config_path.display(), err);
+        log_warn!(
+          environment,
+          "Failed deserializing config file '{}': {}",
+          config_path.display(),
+          error_to_string(&err)
+        );
         continue;
       }
     };
@@ -1456,7 +1480,7 @@ async fn preview_plugin_config_updates<TEnvironment: Environment>(
       let plugin = match plugin_resolver.resolve_plugin(update_info.new_reference.clone()).await {
         Ok(plugin) => plugin,
         Err(err) => {
-          log_warn!(environment, "Failed resolving {}. {:#}", update_info.name, err);
+          log_warn!(environment, "Failed resolving {}. {}", update_info.name, error_to_string(&err));
           continue;
         }
       };
@@ -1467,7 +1491,7 @@ async fn preview_plugin_config_updates<TEnvironment: Environment>(
       let initialized_plugin = match plugin.initialize().await {
         Ok(plugin) => plugin,
         Err(err) => {
-          log_warn!(environment, "Failed initializing {}. {:#}", update_info.name, err);
+          log_warn!(environment, "Failed initializing {}. {}", update_info.name, error_to_string(&err));
           continue;
         }
       };
@@ -1481,7 +1505,12 @@ async fn preview_plugin_config_updates<TEnvironment: Environment>(
       {
         Ok(changes) => changes,
         Err(err) => {
-          log_warn!(environment, "Failed applying update config changes for {}. {:#}", update_info.name, err);
+          log_warn!(
+            environment,
+            "Failed applying update config changes for {}. {}",
+            update_info.name,
+            error_to_string(&err)
+          );
           continue;
         }
       };
@@ -1558,7 +1587,12 @@ async fn run_plugin_config_updates<TEnvironment: Environment>(
     let config_map = match deserialize_config_raw(&file_text) {
       Ok(map) => map,
       Err(err) => {
-        log_warn!(environment, "Failed deserializing config file '{}': {:#}", config_path.display(), err);
+        log_warn!(
+          environment,
+          "Failed deserializing config file '{}': {}",
+          config_path.display(),
+          error_to_string(&err)
+        );
         continue;
       }
     };
@@ -1579,7 +1613,7 @@ async fn run_plugin_config_updates<TEnvironment: Environment>(
       let initialized_plugin = match plugin.initialize().await {
         Ok(plugin) => plugin,
         Err(err) => {
-          log_warn!(environment, "Failed initializing {}. {:#}", update_info.name, err);
+          log_warn!(environment, "Failed initializing {}. {}", update_info.name, error_to_string(&err));
           continue;
         }
       };
@@ -1593,7 +1627,12 @@ async fn run_plugin_config_updates<TEnvironment: Environment>(
       {
         Ok(changes) => changes,
         Err(err) => {
-          log_warn!(environment, "Failed applying update config changes for {}. {:#}", update_info.name, err);
+          log_warn!(
+            environment,
+            "Failed applying update config changes for {}. {}",
+            update_info.name,
+            error_to_string(&err)
+          );
           continue;
         }
       };
@@ -1822,9 +1861,9 @@ async fn get_plugins_to_update<TEnvironment: Environment>(
         }
         Err(err) => log_warn!(
           environment,
-          "Failed resolving the npm package for {}. Keeping its url. {:#}",
+          "Failed resolving the npm package for {}. Keeping its url. {}",
           plugin.info().name,
-          err
+          error_to_string(&err)
         ),
       }
     }
@@ -1848,7 +1887,7 @@ async fn get_plugins_to_update<TEnvironment: Environment>(
         new_reference,
       })),
       Err(err) => {
-        log_warn!(environment, "Failed reading plugin latest info. {:#}", err);
+        log_warn!(environment, "Failed reading plugin latest info. {}", error_to_string(&err));
         None
       }
     }
@@ -2068,14 +2107,14 @@ async fn read_plugin_latest_info(downloader: &Downloader<impl Environment>, plug
     Ok(update_url) => match read_update_url(downloader, &update_url).await {
       Ok(Some(info)) => Ok(info),
       Ok(None) => Err(format!("Failed downloading {} - 404 Not Found", update_url)),
-      Err(err) => Err(err.to_string()),
+      Err(err) => Err(error_to_string(&err)),
     },
-    Err(err) => Err(err.to_string()),
+    Err(err) => Err(error_to_string(&err)),
   };
   match result {
     Ok(info) => Some(info),
     Err(err) => {
-      log_warn!(environment, "Failed reading plugin latest info. {:#}", err);
+      log_warn!(environment, "Failed reading plugin latest info. {}", err);
       None
     }
   }
@@ -2121,7 +2160,7 @@ async fn get_npm_info_plugins(downloader: &Downloader<impl Environment>) -> Hash
       .map(|plugin| (plugin.name.clone(), plugin))
       .collect(),
     Err(err) => {
-      log_debug!(environment, "Failed reading the plugin info file. {:#}", err);
+      log_debug!(environment, "Failed reading the plugin info file. {}", error_to_string(&err));
       HashMap::new()
     }
   }
@@ -2242,7 +2281,12 @@ async fn get_resolved_config_file_plugins<TEnvironment: Environment>(
     .filter_map(|(plugin_reference, plugin_result)| match plugin_result {
       Ok(plugin) => Some((plugin_reference, plugin)),
       Err(err) => {
-        log_warn!(environment, "Failed resolving plugin: {}\n\n{:#}", plugin_reference.path_source.display(), err);
+        log_warn!(
+          environment,
+          "Failed resolving plugin: {}\n\n{}",
+          plugin_reference.path_source.display(),
+          error_to_string(&err)
+        );
         None
       }
     })
@@ -2277,7 +2321,7 @@ fn select_editor_args(env: &impl Environment) -> Vec<String> {
     match crate::utils::parse_command_line(&var) {
       Ok(value) => Some(value),
       Err(err) => {
-        log_warn!(env, "Failed resolving '{}' env var: {:#}", name, err);
+        log_warn!(env, "Failed resolving '{}' env var: {}", name, error_to_string(&err));
         None
       }
     }
@@ -2302,6 +2346,7 @@ fn select_editor_args(env: &impl Environment) -> Vec<String> {
 #[cfg(test)]
 mod test {
   use crate::utils::Downloader;
+  use crate::utils::PromptError;
   use std::path::Path;
 
   use deno_terminal::colors;
@@ -3877,7 +3922,7 @@ Created {}",
     config_has_process: bool,
     remote_has_wasm_checksum: bool,
     remote_has_process_checksum: bool,
-    confirm_results: Vec<std::result::Result<Option<bool>, crate::utils::PromptError>>,
+    confirm_results: Vec<Result<Option<bool>, PromptError>>,
     expected_logs: Vec<String>,
     expected_urls: Vec<String>,
     always_update: bool,
@@ -5163,7 +5208,7 @@ text",
       .await
       .unwrap_err();
 
-    let message = format!("{err:#}");
+    let message = dprint_core::plugins::error_to_string(&err);
     assert!(message.contains("Resolving latest version for package.json entry of foo"), "got: {message}");
     assert!(
       message.contains("No version of foo at or below 1.1.0 is old enough for the minimum dependency age"),
@@ -5644,7 +5689,7 @@ text",
     let err = call_resolve_npm_plugin_to_add("npm:@dprint/typescript@1.0.0", &config_path, true, false, &environment)
       .await
       .unwrap_err();
-    let msg = format!("{err:#}");
+    let msg = dprint_core::plugins::error_to_string(&err);
     assert!(msg.contains("--no-version cannot be combined with a versioned specifier"), "got: {msg}");
   }
 

@@ -38,24 +38,18 @@ use crate::utils::UntrustedDownloadError;
 
 #[derive(Debug, Error)]
 pub enum ScopeContainerError {
-  #[error("failed resolving --config path: {0}")]
-  ResolveConfigOverride(std::io::Error),
+  #[error("failed resolving --config path")]
+  ResolveConfigOverride(#[source] std::io::Error),
   #[error(transparent)]
   ConfigFileOnAnotherMachine(#[from] ConfigFileOnAnotherMachineError),
   #[error(transparent)]
-  ResolveMainConfigPath(Box<ResolveMainConfigPathError>),
+  ResolveMainConfigPath(#[from] ResolveMainConfigPathError),
   #[error(transparent)]
   ResolveConfig(#[from] ResolveConfigError),
   #[error(transparent)]
   ResolvePlugins(#[from] ResolvePluginsError),
   #[error(transparent)]
   Io(#[from] std::io::Error),
-}
-
-impl From<ResolveMainConfigPathError> for ScopeContainerError {
-  fn from(err: ResolveMainConfigPathError) -> Self {
-    Self::ResolveMainConfigPath(Box::new(err))
-  }
 }
 
 impl ScopeContainerError {
@@ -73,8 +67,7 @@ impl ScopeContainerError {
     match self {
       Self::ConfigFileOnAnotherMachine(err) => Some(err),
       Self::ResolveMainConfigPath(err) => err.as_config_file_on_another_machine(),
-      Self::ResolveConfig(err) => err.as_config_file_on_another_machine(),
-      Self::ResolveConfigOverride(_) | Self::ResolvePlugins(_) | Self::Io(_) => None,
+      Self::ResolveConfigOverride(_) | Self::ResolveConfig(_) | Self::ResolvePlugins(_) | Self::Io(_) => None,
     }
   }
 }

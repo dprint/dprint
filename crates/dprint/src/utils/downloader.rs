@@ -6,6 +6,7 @@ use url::Url;
 
 use super::AllowedHosts;
 use super::DownloadError;
+use super::DownloadErrorKind;
 use crate::env_settings::EnvSettings;
 use crate::environment::DownloadOptions;
 use crate::environment::DownloadProxy;
@@ -45,14 +46,14 @@ pub trait FileDownloader {
       }
       return Ok((current_url, Some(result)));
     }
-    Err(DownloadError::TooManyRedirects { url: url.clone() })
+    Err(DownloadErrorKind::TooManyRedirects { url: url.clone() }.into_box())
   }
 
   /// Downloads a file, following redirects, and errors when not found.
   async fn download_file_err_404<'a>(&self, url: &'a Url, options: DownloadOptions<'_>) -> Result<(Cow<'a, Url>, DownloadedFile), DownloadError> {
     match self.download_file(url, options).await {
       Ok((url, Some(value))) => Ok((url, value)),
-      Ok((url, None)) => Err(DownloadError::NotFound { url: url.into_owned() }),
+      Ok((url, None)) => Err(DownloadErrorKind::NotFound { url: url.into_owned() }.into_box()),
       Err(err) => Err(err),
     }
   }

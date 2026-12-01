@@ -22,6 +22,7 @@ use dprint_core::plugins::FileMatchingInfo;
 use dprint_core::plugins::FormatError;
 use dprint_core::plugins::FormatRange;
 use dprint_core::plugins::HostFormatRequest;
+use dprint_core::plugins::error_to_string;
 use indexmap::IndexMap;
 use tokio_util::sync::CancellationToken;
 
@@ -63,6 +64,7 @@ use crate::commands::scope_container::ScopeContainerError;
 use crate::commands::scope_container::get_config_file_key;
 use crate::configuration::ConfigFileOnAnotherMachineError;
 use crate::configuration::ConfigMapValue;
+use crate::configuration::EditorStateError;
 use crate::configuration::GLOBAL_CONFIG_FILE_NAMES;
 use crate::configuration::POSSIBLE_CONFIG_FILE_NAMES;
 use crate::configuration::ResolvedConfig;
@@ -210,6 +212,17 @@ impl From<ApprovalChangedError> for WorkspaceError {
   fn from(err: ApprovalChangedError) -> Self {
     Self::ApprovalChanged(Box::new(err))
   }
+}
+
+/// The error for storing what the user decided about downloads.
+#[derive(Debug, thiserror::Error)]
+enum StoreDecisionError {
+  #[error(transparent)]
+  Workspace(#[from] WorkspaceError),
+  #[error(transparent)]
+  EditorState(#[from] EditorStateError),
+  #[error(transparent)]
+  Json(#[from] serde_json::Error),
 }
 
 /// The error for approving what isn't pending anymore (ex. what needs to be
@@ -557,13 +570,13 @@ struct ConfigFailure {
 impl ConfigFailure {
   /// The failure of a config file that couldn't be found or loaded, which
   /// isn't known then.
-  fn unknown_config_file(err: &impl std::fmt::Display) -> Self {
+  fn unknown_config_file(err: &(dyn std::error::Error + 'static)) -> Self {
     ConfigFailure {
       config_file: None,
       config_key: None,
       config_target: None,
       reason: NotFormattedReason::ConfigError,
-      message: format!("{:#}", err),
+      message: error_to_string(err),
       downloads: Vec::new(),
     }
   }
@@ -697,7 +710,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
         Err(err) => {
           let reason = match err {
             SessionLockError::InUse => "another dprint language server that's running holds it".to_string(),
-            SessionLockError::Failed(err) => format!("{:#}", err),
+            SessionLockError::Failed(err) => error_to_string(&err),
           };
           log_warn!(
             self.environment,
@@ -1161,7 +1174,12 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
         .store_file_matching_info(plugin, &config_key, &plugin_with_config.file_matching)
         .await
       {
-        log_debug!(self.environment, "Failed storing the files {} matches: {:#}", plugin.display(), err);
+        log_debug!(
+          self.environment,
+          "Failed storing the files {} matches: {}",
+          plugin.display(),
+          error_to_string(&err)
+        );
       }
     }
   }
@@ -1662,11 +1680,14 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
           let result = match self.get_decisions_config_file(&config_file.uri, Some(&config_file.dir_uri)) {
             Ok((config_file, _)) => store_download_allows(&self.environment, &config_file, urls)
               .await
-              .map_err(|err| err.to_string()),
-            Err(err) => Err(err.to_string()),
+              .map_err(StoreDecisionError::from),
+            Err(err) => Err(StoreDecisionError::from(err)),
           };
           if let Err(err) = result {
-            let message = format!("Failed storing the decision, so it's only kept until the editor restarts: {:#}", err);
+            let message = format!(
+              "Failed storing the decision, so it's only kept until the editor restarts: {}",
+              error_to_string(&err)
+            );
             log_warn!(self.environment, "{}", message);
             notice = Some(new_warning_notice(message));
           }
@@ -1675,8 +1696,8 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
             && let Err(err) = remove_download_denials(&self.environment, |denial| replaced_stored.contains(denial)).await
           {
             let message = format!(
-              "Failed forgetting that it was always denied, so it's only allowed until the editor restarts: {:#}",
-              err
+              "Failed forgetting that it was always denied, so it's only allowed until the editor restarts: {}",
+              error_to_string(&err)
             );
             log_warn!(self.environment, "{}", message);
             notice = Some(new_warning_notice(message));
@@ -1703,13 +1724,16 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
               Ok((config_file, _)) => match serde_json::to_value(&denied) {
                 Ok(denial) => store_download_denial(&self.environment, &config_file, denial)
                   .await
-                  .map_err(|err| err.to_string()),
-                Err(err) => Err(err.to_string()),
+                  .map_err(StoreDecisionError::from),
+                Err(err) => Err(StoreDecisionError::from(err)),
               },
-              Err(err) => Err(err.to_string()),
+              Err(err) => Err(StoreDecisionError::from(err)),
             };
             if let Err(err) = result {
-              let message = format!("Failed storing the decision, so it's only kept until the editor restarts: {:#}", err);
+              let message = format!(
+                "Failed storing the decision, so it's only kept until the editor restarts: {}",
+                error_to_string(&err)
+              );
               log_warn!(self.environment, "{}", message);
               notice = Some(new_warning_notice(message));
               denied.always = false;
@@ -1923,7 +1947,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
           "This version of dprint is older than the one that stored the approval decisions in {}, so the ones stored there couldn't be forgotten. Update dprint to forget them.",
           err.file_path.display()
         ),
-        None => format!("Failed forgetting the decisions that were stored: {:#}", err),
+        None => format!("Failed forgetting the decisions that were stored: {}", error_to_string(&err)),
       };
       log_warn!(self.environment, "{}", message);
       new_warning_notice(message)
@@ -2509,7 +2533,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
             pending.extend(workspace.take_unprompted_approvals(&result.config_approvals.approvals));
           }
           Err(err) => {
-            let message = format!("Failed setting up what was allowed: {:#}", err);
+            let message = format!("Failed setting up what was allowed: {}", error_to_string(&err));
             log_error!(workspace.environment, "{}", message);
             workspace.client.log_error(message);
           }
@@ -2647,7 +2671,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
         _ => return,
       };
       if let Err(err) = dismiss_no_config_notification(&workspace.environment, dismissal).await {
-        let message = format!("Failed storing to not show the no configuration file notification: {:#}", err);
+        let message = format!("Failed storing to not show the no configuration file notification: {}", error_to_string(&err));
         log_warn!(workspace.environment, "{}", message);
         workspace.client.log_warn(message);
       }
@@ -2787,7 +2811,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
             vec![get_config_error_diagnostic(&config_file.content, &err)],
           );
         }
-        return failed(NotFormattedReason::ConfigError, format!("{:#}", err), Vec::new());
+        return failed(NotFormattedReason::ConfigError, error_to_string(&err), Vec::new());
       }
     };
     // one that was forgotten while it was resolved (ex. it was deleted) isn't known again, which
@@ -2795,7 +2819,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
     if !self.used_configs.borrow().contains_key(&key) {
       return match scope.ensure_no_global_config_diagnostics() {
         Ok(()) => DocumentConfig::Resolved(scope),
-        Err(err) => failed(NotFormattedReason::ConfigError, format!("{:#}", err), Vec::new()),
+        Err(err) => failed(NotFormattedReason::ConfigError, error_to_string(&err), Vec::new()),
       };
     }
     self.check_config_diagnostics(&key, &config_file, &scope);
@@ -2808,7 +2832,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
       {
         self.register_watch_files();
       }
-      return failed(NotFormattedReason::ConfigError, format!("{:#}", err), Vec::new());
+      return failed(NotFormattedReason::ConfigError, error_to_string(&err), Vec::new());
     }
     self.config_errors.borrow_mut().remove(&key);
     let was_failing = self.failed_configs.borrow_mut().remove(&key);
@@ -3308,8 +3332,8 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
       Err(err) => {
         log_debug!(
           self.environment,
-          "Checking dprint's own files periodically because they can't be watched: {:#}",
-          err
+          "Checking dprint's own files periodically because they can't be watched: {}",
+          error_to_string(&err)
         );
         None
       }
@@ -3660,8 +3684,8 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
   /// Shows the user the error resolving the config file, which is only done
   /// once until it resolves because requests are made without the user doing
   /// anything (ex. when a file is opened).
-  fn show_config_error(&self, key: String, err: &impl std::fmt::Display) {
-    let message = format!("{:#}", err);
+  fn show_config_error(&self, key: String, err: &(dyn std::error::Error + 'static)) {
+    let message = error_to_string(err);
     let previous_message = self.config_errors.borrow_mut().insert(key, message.clone());
     if previous_message.as_ref() != Some(&message) {
       self.show_error(message);
@@ -3670,8 +3694,8 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
 
   /// Shows the user the error finding a config file for the directory, which
   /// is only done when no other directory has the error.
-  fn show_config_find_error(&self, dir_path: &Path, err: &impl std::fmt::Display) {
-    let message = format!("{:#}", err);
+  fn show_config_find_error(&self, dir_path: &Path, err: &(dyn std::error::Error + 'static)) {
+    let message = error_to_string(err);
     let mut config_find_errors = self.config_find_errors.borrow_mut();
     let was_shown = config_find_errors.values().any(|shown_message| *shown_message == message);
     config_find_errors.insert(dir_path.to_path_buf(), message.clone());

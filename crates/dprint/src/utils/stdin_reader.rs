@@ -10,11 +10,11 @@ pub use tests::TestStdInReader;
 pub enum ReadStdInError {
   #[error(transparent)]
   Io(#[from] io::Error),
-  #[error("Failed reading line from stdin: {0}")]
-  ReadLine(io::Error),
+  #[error("Failed reading line from stdin")]
+  ReadLine(#[source] io::Error),
   #[cfg(test)]
-  #[error("Failed reading stdin as UTF-8: {0}")]
-  InvalidUtf8(std::string::FromUtf8Error),
+  #[error("Failed reading stdin as UTF-8")]
+  InvalidUtf8(#[source] std::string::FromUtf8Error),
 }
 
 pub trait StdInReader: Clone + Send + Sync {

@@ -2,6 +2,7 @@ use dprint_core::configuration::ConfigKeyValue;
 use dprint_core::plugins::ConfigChange;
 use dprint_core::plugins::ConfigChangeKind;
 use dprint_core::plugins::ConfigChangePathItem;
+use dprint_core::plugins::error_to_string;
 use jsonc_parser::cst::CstContainerNode;
 use jsonc_parser::cst::CstInputValue;
 use jsonc_parser::cst::CstLeafNode;
@@ -17,7 +18,7 @@ use crate::utils::PluginKind;
 use crate::utils::parse_npm_specifier;
 
 #[derive(Debug, thiserror::Error)]
-#[error("Failed parsing config file: {0}")]
+#[error("Failed parsing config file")]
 pub struct ParseConfigFileError(#[from] pub jsonc_parser::errors::ParseError);
 
 #[derive(Debug)]
@@ -317,7 +318,7 @@ pub fn apply_config_changes(file_text: &str, plugin_key: &str, changes: &[Config
   let root_node = match CstRootNode::parse(file_text, &Default::default()) {
     Ok(root_node) => root_node,
     Err(err) => {
-      diagnostics.push(format!("Failed applying change since config file failed to parse: {:#}", err));
+      diagnostics.push(format!("Failed applying change since config file failed to parse: {}", error_to_string(&err)));
       return ApplyConfigChangesResult {
         new_text: file_text.to_string(),
         diagnostics,

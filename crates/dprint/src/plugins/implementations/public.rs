@@ -5,18 +5,18 @@ use super::WasmModuleCreator;
 use super::process;
 use super::wasm;
 use crate::environment::Environment;
-use crate::plugins::AutoInstallError;
+use crate::plugins::AUTO_INSTALL_ENV_VAR_NAME;
 use crate::plugins::Plugin;
 use crate::plugins::PluginCache;
 use crate::plugins::PluginCacheError;
 use crate::plugins::PluginCacheItem;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::ReceivedPluginInfo;
-use crate::plugins::unusable_plugin_error;
 use crate::utils::Downloader;
 use crate::utils::PathSource;
 use crate::utils::PluginKind;
 use crate::utils::UntrustedDownloadError;
+use dprint_core::plugins::error_to_string;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SetupPluginError {
@@ -51,15 +51,27 @@ pub enum CreatePluginError {
   Cache(#[from] PluginCacheError),
   #[error(transparent)]
   CreateWasm(#[from] CreateWasmPluginError),
+  /// The installed plugin can't be used (ex. its files in the cache are
+  /// corrupt) and may not be installed again automatically.
+  #[error(
+    "The installed plugin can't be used and {AUTO_INSTALL_ENV_VAR_NAME} prevents installing it again automatically. Run `dprint install` to install it again"
+  )]
+  Unusable(#[source] UnusablePluginError),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum UnusablePluginError {
   #[error(transparent)]
-  AutoInstall(#[from] AutoInstallError),
+  CreateWasm(CreateWasmPluginError),
+  #[error("Could not find {}", .0.display())]
+  FileNotFound(PathBuf),
 }
 
 impl CreatePluginError {
   pub fn as_untrusted_download(&self) -> Option<&UntrustedDownloadError> {
     match self {
       Self::Cache(err) => err.as_untrusted_download(),
-      Self::CreateWasm(_) | Self::AutoInstall(_) => None,
+      Self::CreateWasm(_) | Self::Unusable(_) => None,
     }
   }
 }
@@ -133,7 +145,7 @@ pub async fn create_plugin<TEnvironment: Environment>(
       log_debug!(
         environment,
         "Error getting plugin from cache. Forgetting from cache and retrying. Message: {}",
-        err.to_string()
+        error_to_string(&err)
       );
 
       // forget and try again
@@ -149,12 +161,12 @@ pub async fn create_plugin<TEnvironment: Environment>(
       // forget the cache, recompile from source, and try once more.
       let (plugin, was_set_up) = match create_wasm_plugin(&environment, &cache_item, wasm_module_creator).await {
         Ok(plugin) => (plugin, cache_item.was_set_up),
-        Err(err) if !plugin_cache.can_set_up(plugin_reference) => return Err(unusable_plugin_error(err).into()),
+        Err(err) if !plugin_cache.can_set_up(plugin_reference) => return Err(CreatePluginError::Unusable(UnusablePluginError::CreateWasm(err))),
         Err(err) => {
           log_debug!(
             environment,
-            "Error loading Wasm plugin from cache. Forgetting from cache and retrying. Message: {:#}",
-            err
+            "Error loading Wasm plugin from cache. Forgetting from cache and retrying. Message: {}",
+            error_to_string(&err)
           );
 
           // forget and try again
@@ -170,7 +182,7 @@ pub async fn create_plugin<TEnvironment: Environment>(
     PluginKind::Process => {
       let cache_item = if !environment.path_exists(&cache_item.file_path) {
         if !plugin_cache.can_set_up(plugin_reference) {
-          return Err(unusable_plugin_error(format!("Could not find {}", cache_item.file_path.display())).into());
+          return Err(CreatePluginError::Unusable(UnusablePluginError::FileNotFound(cache_item.file_path)));
         }
         log_debug!(
           environment,
@@ -216,7 +228,12 @@ async fn create_wasm_plugin<TEnvironment: Environment>(
           Err(err) => {
             // mapping the file doesn't work in some environments (ex. a cache
             // directory on a file system mounted with noexec)
-            log_debug!(environment, "Failed memory mapping {}. Reading it instead. {:#}", file_path.display(), err);
+            log_debug!(
+              environment,
+              "Failed memory mapping {}. Reading it instead. {}",
+              file_path.display(),
+              error_to_string(&err)
+            );
             read_module()?
           }
         }

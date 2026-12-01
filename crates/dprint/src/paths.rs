@@ -30,10 +30,10 @@ use crate::utils::read_file_shebang_line;
 
 #[derive(Debug, Error)]
 pub enum GetFilePathsError {
-  #[error("Failed running git staged: {0}")]
-  GitStaged(std::io::Error),
-  #[error("Failed running git status: {0}")]
-  GitDirty(std::io::Error),
+  #[error("Failed running git staged")]
+  GitStaged(#[source] std::io::Error),
+  #[error("Failed running git status")]
+  GitDirty(#[source] std::io::Error),
   #[error(transparent)]
   Glob(#[from] GlobError),
 }

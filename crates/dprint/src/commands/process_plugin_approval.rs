@@ -25,6 +25,7 @@ use crate::resolution::get_trusted_config_hash;
 use crate::resolution::get_unpinned_plugin_file_checksum;
 use crate::utils::PluginKind;
 use crate::utils::get_network_path_downloads;
+use dprint_core::plugins::error_to_string;
 
 /// The actions of the message that asks the user whether to allow running the
 /// process plugins of a config file, in the order they're shown.
@@ -172,14 +173,19 @@ pub async fn allow_process_plugins_in_editors<TEnvironment: Environment>(
     return;
   }
   if let Err(err) = try_allow_process_plugins_in_editors(environment, config, plugin_resolver).await {
-    log_debug!(environment, "Failed allowing the process plugins of {} in editors: {:#}", config.display(), err);
+    log_debug!(
+      environment,
+      "Failed allowing the process plugins of {} in editors: {}",
+      config.display(),
+      error_to_string(&err)
+    );
   }
   if let Err(err) = try_allow_network_paths_in_editors(environment, config).await {
     log_debug!(
       environment,
-      "Failed allowing what {} reads from other machines in editors: {:#}",
+      "Failed allowing what {} reads from other machines in editors: {}",
       config.display(),
-      err
+      error_to_string(&err)
     );
   }
 }
@@ -224,7 +230,7 @@ pub async fn set_up_and_allow_process_plugins_in_editors<TEnvironment: Environme
     Ok(config) if config.is_global => return,
     Ok(config) => config,
     Err(err) => {
-      log_debug!(environment, "Not allowing the process plugins in editors. {:#}", err);
+      log_debug!(environment, "Not allowing the process plugins in editors. {}", error_to_string(&err));
       return;
     }
   };
@@ -238,7 +244,12 @@ pub async fn set_up_and_allow_process_plugins_in_editors<TEnvironment: Environme
   if !process_plugins.is_empty()
     && let Err(err) = plugin_resolver.resolve_plugins(process_plugins).await
   {
-    log_debug!(environment, "Not allowing the process plugins of {} in editors. {:#}", config.display(), err);
+    log_debug!(
+      environment,
+      "Not allowing the process plugins of {} in editors. {}",
+      config.display(),
+      error_to_string(&err)
+    );
     return;
   }
   allow_process_plugins_in_editors(environment, &config, plugin_resolver).await;
@@ -255,7 +266,7 @@ pub fn get_process_plugin_store_error_message(err: &EditorStateError) -> String 
       "This version of dprint is older than the one that stored the approval decisions in {}, so this decision is only kept until the editor restarts. Update dprint to remember it.",
       err.file_path.display()
     ),
-    None => format!("Failed storing the decision for the process plugins: {:#}", err),
+    None => format!("Failed storing the decision for the process plugins: {}", error_to_string(err)),
   }
 }
 
@@ -305,7 +316,12 @@ async fn try_allow_process_plugins_in_editors<TEnvironment: Environment>(
   let stored = match read_editor_approvals(environment) {
     Ok(approvals) => approvals,
     Err(err) => {
-      log_debug!(environment, "Not allowing the process plugins of {} in editors. {:#}", config.display(), err);
+      log_debug!(
+        environment,
+        "Not allowing the process plugins of {} in editors. {}",
+        config.display(),
+        error_to_string(&err)
+      );
       return Ok(());
     }
   };

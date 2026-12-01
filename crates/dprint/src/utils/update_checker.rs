@@ -3,6 +3,7 @@ use crate::environment::Environment;
 use crate::utils::DownloadError;
 use crate::utils::Downloader;
 use crate::utils::FileDownloader;
+use dprint_core::plugins::error_to_string;
 use serde_json::Value;
 use thiserror::Error;
 use url::Url;
@@ -42,7 +43,7 @@ pub async fn is_out_of_date(downloader: &Downloader<impl Environment>) -> Option
       }
     }
     Err(err) => {
-      log_debug!(environment, "Error fetching CLI version: {:#}", err);
+      log_debug!(environment, "Error fetching CLI version: {}", error_to_string(&err));
       None
     }
   }

@@ -53,7 +53,7 @@ fn main() {
       }
       Err((err, log_level)) => {
         if log_level != LogLevel::Silent {
-          let result = format!("{:#}", err.inner);
+          let result = err.to_string();
           if !result.is_empty() {
             // ignore an error because there's nowhere left to report it
             let _ = writeln!(std::io::stderr(), "{}", result);

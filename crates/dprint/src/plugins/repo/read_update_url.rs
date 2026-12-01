@@ -51,7 +51,14 @@ impl ReadUpdateUrlError {
   pub fn is_host_not_allowed(&self) -> bool {
     match self {
       Self::Download(err) => err.is_host_not_allowed(),
-      _ => false,
+      Self::Utf8(_)
+      | Self::JsonParse(_)
+      | Self::ParseInt(_)
+      | Self::ExpectedRootObject
+      | Self::MissingSchemaVersion
+      | Self::UnsupportedSchemaVersion { .. }
+      | Self::MissingVersion
+      | Self::MissingUrl => false,
     }
   }
 }

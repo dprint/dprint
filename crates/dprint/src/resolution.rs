@@ -23,6 +23,7 @@ use dprint_core::plugins::FormatError;
 use dprint_core::plugins::FormatRange;
 use dprint_core::plugins::FormatResult;
 use dprint_core::plugins::HostFormatRequest;
+use dprint_core::plugins::error_to_string;
 use dprint_core::plugins::process::HostFormatCallback;
 use indexmap::IndexMap;
 use thiserror::Error;
@@ -38,6 +39,7 @@ use crate::configuration::Permissions;
 use crate::configuration::ProcessPluginApproval;
 use crate::configuration::RawPluginConfigOverride;
 use crate::configuration::ResolveConfigError;
+use crate::configuration::ResolveConfigErrorKind;
 use crate::configuration::ResolveMainConfigPathError;
 use crate::configuration::ResolvedConfig;
 use crate::configuration::ResolvedConfigPathWithText;
@@ -233,7 +235,7 @@ impl PluginWithConfig {
     self.plugin.info()
   }
 
-  pub async fn initialize(self: &Rc<Self>) -> std::result::Result<InitializedPluginWithConfig, FormatError> {
+  pub async fn initialize(self: &Rc<Self>) -> Result<InitializedPluginWithConfig, FormatError> {
     let instance = self.plugin.initialize().await?;
     Ok(InitializedPluginWithConfig {
       instance,
@@ -244,7 +246,7 @@ impl PluginWithConfig {
   pub async fn get_or_create_checking_config_diagnostics<TEnvironment: Environment>(
     self: &Rc<Self>,
     environment: &TEnvironment,
-  ) -> std::result::Result<GetPluginResult, FormatError> {
+  ) -> Result<GetPluginResult, FormatError> {
     // only allow one thread to initialize and output the diagnostics (we don't want the messages being spammed)
     let instance = self.initialize().await?;
     let mut config_diagnostics = self.config_diagnostics.lock().await;
@@ -305,29 +307,29 @@ impl InitializedPluginWithConfig {
     self.plugin.info()
   }
 
-  pub async fn resolved_config(&self) -> std::result::Result<String, FormatError> {
+  pub async fn resolved_config(&self) -> Result<String, FormatError> {
     self.instance.resolved_config(self.plugin.format_config.clone()).await
   }
 
-  pub async fn file_matching_info(&self) -> std::result::Result<FileMatchingInfo, FormatError> {
+  pub async fn file_matching_info(&self) -> Result<FileMatchingInfo, FormatError> {
     self.instance.file_matching_info(self.plugin.format_config.clone()).await
   }
 
-  pub async fn license_text(&self) -> std::result::Result<String, FormatError> {
+  pub async fn license_text(&self) -> Result<String, FormatError> {
     self.instance.license_text().await
   }
 
   pub async fn output_config_diagnostics<TEnvironment: Environment>(
     &self,
     environment: &TEnvironment,
-  ) -> std::result::Result<std::result::Result<(), OutputPluginConfigDiagnosticsError>, FormatError> {
+  ) -> Result<Result<(), OutputPluginConfigDiagnosticsError>, FormatError> {
     output_plugin_config_diagnostics(&self.info().name, &*self.instance, self.plugin.format_config.clone(), environment).await
   }
 
   pub async fn output_override_config_diagnostics<TEnvironment: Environment>(
     &self,
     environment: &TEnvironment,
-  ) -> std::result::Result<std::result::Result<(), OutputPluginConfigDiagnosticsError>, FormatError> {
+  ) -> Result<Result<(), OutputPluginConfigDiagnosticsError>, FormatError> {
     let mut diagnostics = Vec::new();
     for override_config in self.plugin.overrides.iter() {
       let mut plugin_config = self.plugin.format_config.plugin.clone();
@@ -360,7 +362,7 @@ impl InitializedPluginWithConfig {
     }
   }
 
-  pub async fn check_config_updates(&self, message: CheckConfigUpdatesMessage) -> std::result::Result<Vec<ConfigChange>, FormatError> {
+  pub async fn check_config_updates(&self, message: CheckConfigUpdatesMessage) -> Result<Vec<ConfigChange>, FormatError> {
     self.instance.check_config_updates(message).await
   }
 
@@ -387,7 +389,7 @@ impl InitializedPluginWithConfig {
 
   /// Runs the job on the thread the plugin formats on (see
   /// `InitializedPlugin::run_on_format_thread`).
-  pub async fn run_on_format_thread(&self, request: InitializedPluginWithConfigFormatThreadRequest) -> std::result::Result<(), FormatError> {
+  pub async fn run_on_format_thread(&self, request: InitializedPluginWithConfigFormatThreadRequest) -> Result<(), FormatError> {
     self
       .instance
       .run_on_format_thread(FormatThreadRequest {
@@ -549,7 +551,7 @@ impl<TEnvironment: Environment> PluginsScope<TEnvironment> {
     if let Some(config) = &self.config {
       output_text.push_str(&format!(" in {}", config.source));
     }
-    Err(ResolveConfigError::ConfigDiagnostics(output_text))
+    Err(ResolveConfigErrorKind::ConfigDiagnostics(output_text).into_box())
   }
 
   pub fn process_plugin_count(&self) -> usize {
@@ -679,7 +681,7 @@ impl<TEnvironment: Environment> PluginsScope<TEnvironment> {
       ) {
         Ok(matcher) => matcher,
         Err(err) => {
-          log_warn!(self.environment, "Error creating file matcher: {}", err);
+          log_warn!(self.environment, "Error creating file matcher: {}", error_to_string(&err));
           return false;
         }
       };
@@ -913,7 +915,7 @@ pub enum ResolveScopeAndPathsError {
   #[error(transparent)]
   ResolveConfig(#[from] ResolveConfigError),
   #[error(transparent)]
-  ResolveMainConfigPath(Box<ResolveMainConfigPathError>),
+  ResolveMainConfigPath(#[from] ResolveMainConfigPathError),
   #[error(transparent)]
   ResolvePlugins(#[from] ResolvePluginsError),
   #[error(transparent)]
@@ -926,12 +928,6 @@ pub enum ResolveScopeAndPathsError {
     or set up a global config file by running `dprint init --global`."
   )]
   NoConfigFileForOutsidePath { pattern: String },
-}
-
-impl From<ResolveMainConfigPathError> for ResolveScopeAndPathsError {
-  fn from(err: ResolveMainConfigPathError) -> Self {
-    Self::ResolveMainConfigPath(Box::new(err))
-  }
 }
 
 pub struct PluginsScopeAndPathsCollection<TEnvironment: Environment> {
@@ -1370,10 +1366,10 @@ pub async fn get_plugins_scope_from_args<TEnvironment: Environment>(
   match resolve_config_from_args(args, plugin_resolver.downloader()).await {
     Ok(config) => resolve_plugins_scope(Rc::new(config), environment, plugin_resolver).await,
     Err(err) => {
-      match err {
+      match err.as_kind() {
         // these commands don't need one
-        ResolveConfigError::NotFound { .. } | ResolveConfigError::ConfigDiscoveryDisabled => {}
-        err => log_warn!(environment, "Failed resolving the configuration. {:#}", err),
+        ResolveConfigErrorKind::NotFound { .. } | ResolveConfigErrorKind::ConfigDiscoveryDisabled => {}
+        _ => log_warn!(environment, "Failed resolving the configuration. {}", error_to_string(&err)),
       }
       Ok(PluginsScope {
         environment: environment.clone(),

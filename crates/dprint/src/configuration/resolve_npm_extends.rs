@@ -67,10 +67,11 @@ pub enum ResolveNpmExtendsError {
   NotFoundInNodeModules { name: String },
   #[error("Cannot resolve a relative path against an npm specifier without a version: {specifier}")]
   CannotResolveRelativeWithoutVersion { specifier: String },
-  #[error("Failed resolving '{relative_path}' in the \"extends\" of {specifier}: {err}")]
+  #[error("Failed resolving '{relative_path}' in the \"extends\" of {specifier}")]
   InvalidRelativeExtends {
     relative_path: String,
     specifier: String,
+    #[source]
     err: JoinPackagePathError,
   },
   #[error("The \"exports\" of npm package {package_name} has an invalid target for \"{export_key}\": {target}")]
@@ -83,8 +84,12 @@ pub enum ResolveNpmExtendsError {
     in its package.json's \"exports\", or a JSON file as its package.json's \"main\"."
   )]
   CannotDetermineConfigFile { package_name: String },
-  #[error("Failed to parse {}: {err}", path.display())]
-  ParsePackageJson { path: PathBuf, err: serde_json::Error },
+  #[error("Failed to parse {}", path.display())]
+  ParsePackageJson {
+    path: PathBuf,
+    #[source]
+    err: serde_json::Error,
+  },
   #[error("Could not find {path} in npm package {package_name}.")]
   FileNotFoundInPackage { path: String, package_name: String },
 }
@@ -94,7 +99,20 @@ impl ResolveNpmExtendsError {
     match self {
       Self::UntrustedDownload(err) => Some(err),
       Self::NpmResolution(err) => err.as_untrusted_download(),
-      _ => None,
+      Self::ParseNpmSpecifier(_)
+      | Self::AutoInstall(_)
+      | Self::Io(_)
+      | Self::InvalidChecksum { .. }
+      | Self::ChecksumRequiresVersion { .. }
+      | Self::CannotResolveFromNodeModules { .. }
+      | Self::NotFoundInNodeModules { .. }
+      | Self::CannotResolveRelativeWithoutVersion { .. }
+      | Self::InvalidRelativeExtends { .. }
+      | Self::InvalidExportTarget { .. }
+      | Self::ExcludedExport { .. }
+      | Self::CannotDetermineConfigFile { .. }
+      | Self::ParsePackageJson { .. }
+      | Self::FileNotFoundInPackage { .. } => None,
     }
   }
 }

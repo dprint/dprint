@@ -22,6 +22,7 @@ use crate::environment::FileLock;
 use crate::resolution::PROCESS_PLUGIN_CONFIG_HASH_VERSION;
 use crate::utils::LaxSingleProcessFsFlag;
 use crate::utils::get_sha256_checksum;
+use dprint_core::plugins::error_to_string;
 
 use super::Settings;
 use super::SettingsError;
@@ -35,18 +36,34 @@ pub enum EditorStateError {
   NewerApprovalsFile(#[from] NewerApprovalsFileError),
   #[error("Could not find the directory of the settings file to store the decision in.")]
   MissingSettingsDir,
-  #[error("Failed parsing {}: {err}", path.display())]
-  ParseCst { path: PathBuf, err: jsonc_parser::errors::ParseError },
-  #[error("Failed parsing {}: {err}", path.display())]
-  ParseApprovals { path: PathBuf, err: Box<EditorStateError> },
+  #[error("Failed parsing {}", path.display())]
+  ParseCst {
+    path: PathBuf,
+    #[source]
+    err: jsonc_parser::errors::ParseError,
+  },
+  #[error("Failed parsing {}", path.display())]
+  ParseApprovals {
+    path: PathBuf,
+    #[source]
+    err: Box<EditorStateError>,
+  },
   #[error("Expected an object.")]
   ExpectedApprovalsObject,
   #[error("Expected \"{PROCESS_PLUGIN_DECISIONS_PROPERTY}\" to be an array.")]
   ExpectedProcessPluginDecisionsArray,
-  #[error("Failed creating {}: {err}", path.display())]
-  CreateLockDir { path: PathBuf, err: std::io::Error },
-  #[error("Failed locking {}: {err}", path.display())]
-  LockFile { path: PathBuf, err: std::io::Error },
+  #[error("Failed creating {}", path.display())]
+  CreateLockDir {
+    path: PathBuf,
+    #[source]
+    err: std::io::Error,
+  },
+  #[error("Failed locking {}", path.display())]
+  LockFile {
+    path: PathBuf,
+    #[source]
+    err: std::io::Error,
+  },
   #[error("Timed out waiting for another dprint process to release the lock {}.", path.display())]
   LockTimeout { path: PathBuf },
   #[error(transparent)]
@@ -60,7 +77,15 @@ impl EditorStateError {
     match self {
       Self::NewerApprovalsFile(err) => Some(err),
       Self::ParseApprovals { err, .. } => err.as_newer_approvals_file(),
-      _ => None,
+      Self::MissingSettingsDir
+      | Self::ParseCst { .. }
+      | Self::ExpectedApprovalsObject
+      | Self::ExpectedProcessPluginDecisionsArray
+      | Self::CreateLockDir { .. }
+      | Self::LockFile { .. }
+      | Self::LockTimeout { .. }
+      | Self::Json(_)
+      | Self::Io(_) => None,
     }
   }
 }
@@ -692,9 +717,9 @@ impl SessionPermissions {
       let read_number = self.start_stored_decisions_read();
       let read = ApprovalsFileRead::read(environment);
       let approvals = match &read {
-        Ok(Some(read)) => read.approvals().map_err(|err| format!("{:#}", err)),
+        Ok(Some(read)) => read.approvals().map_err(|err| error_to_string(&err)),
         Ok(None) => Ok(Default::default()),
-        Err(err) => Err(format!("{:#}", err)),
+        Err(err) => Err(error_to_string(err)),
       };
       let decisions = match approvals {
         // IMPORTANT: The settings may have a setting of a newer version that the stored allows
@@ -705,7 +730,7 @@ impl SessionPermissions {
         Err(err) => {
           // IMPORTANT: Don't allow what may not have been allowed, but keep denying
           // what the user denied (ex. the file is from a newer version of dprint).
-          self.log_settings_problem(environment, format!("Asking to allow process plugins again in editors. {:#}", err));
+          self.log_settings_problem(environment, format!("Asking to allow process plugins again in editors. {}", err));
           get_read_denials(&read)
         }
       };
@@ -1827,7 +1852,7 @@ fn get_ignored_settings_message(environment: &impl Environment, reason: &str) ->
 fn get_ignored_settings_reason(settings: &Result<Option<Settings>, SettingsError>) -> Option<String> {
   match settings {
     Ok(_) => None,
-    Err(err) => Some(format!("the settings couldn't be read: {:#}", err)),
+    Err(err) => Some(format!("the settings couldn't be read: {}", error_to_string(err))),
   }
 }
 
@@ -2395,7 +2420,7 @@ mod test {
       let err = store_process_plugin_decision(&environment, decision("/a/dprint.json", "1:a", true))
         .await
         .unwrap_err();
-      assert!(format!("{:#}", err).starts_with("Failed locking"), "{:#}", err);
+      assert!(dprint_core::plugins::error_to_string(&err).starts_with("Failed locking"), "{:#}", err);
       assert!(!environment.path_exists(get_editor_approvals_file_path(&environment).unwrap()));
       environment.set_file_lock_fails(&lock_path, false);
       store_process_plugin_decision(&environment, decision("/a/dprint.json", "1:a", true))

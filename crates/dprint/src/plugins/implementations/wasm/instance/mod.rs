@@ -106,8 +106,8 @@ pub enum WasmError {
   SerializeModule(wasmtime::Error),
   #[error("Error deserializing compiled wasm module: {0:#}")]
   DeserializeModule(wasmtime::Error),
-  #[error("Error creating wasm compilation thread pool: {0}")]
-  CreateCompileThreadPool(rayon::ThreadPoolBuildError),
+  #[error("Error creating wasm compilation thread pool")]
+  CreateCompileThreadPool(#[source] rayon::ThreadPoolBuildError),
   #[error(
     "Error instantiating module: The plugin was built as a WASI command (it exports _start), but it must be built as a WASI reactor (exporting _initialize)."
   )]
@@ -140,8 +140,12 @@ pub enum WasmError {
   Io(#[from] std::io::Error),
   #[error(transparent)]
   Json(#[from] serde_json::Error),
-  #[error("{message}: {err}")]
-  JsonWithContext { message: &'static str, err: serde_json::Error },
+  #[error("{message}")]
+  JsonWithContext {
+    message: &'static str,
+    #[source]
+    err: serde_json::Error,
+  },
   #[error(transparent)]
   Utf8(#[from] std::string::FromUtf8Error),
   #[error("{0}")]

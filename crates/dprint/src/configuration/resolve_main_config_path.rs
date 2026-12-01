@@ -1,3 +1,4 @@
+use boxed_error::Boxed;
 use deno_terminal::colors;
 use std::ffi::OsString;
 use std::path::Path;
@@ -15,9 +16,13 @@ use crate::utils::ResolveUrlOrFilePathError;
 use crate::utils::ResolvedFilePathWithTextRef;
 use crate::utils::UntrustedDownloadError;
 use crate::utils::resolve_url_or_file_path_to_file_with_cache;
+use dprint_core::plugins::error_to_string;
+
+#[derive(Debug, Boxed)]
+pub struct ResolveMainConfigPathError(pub Box<ResolveMainConfigPathErrorKind>);
 
 #[derive(Debug, thiserror::Error)]
-pub enum ResolveMainConfigPathError {
+pub enum ResolveMainConfigPathErrorKind {
   #[error(transparent)]
   ConfigFileOnAnotherMachine(#[from] ConfigFileOnAnotherMachineError),
   #[error(transparent)]
@@ -31,24 +36,31 @@ pub enum ResolveMainConfigPathError {
   #[error(
     "Could not find system config directory. \
     Maybe specify the DPRINT_CONFIG_DIR environment \
-    variable to say where to store the global dprint configuration file: {0}"
+    variable to say where to store the global dprint configuration file"
   )]
-  MissingSystemConfigDir(std::io::Error),
+  MissingSystemConfigDir(#[source] std::io::Error),
 }
 
 impl ResolveMainConfigPathError {
   pub fn as_config_file_on_another_machine(&self) -> Option<&ConfigFileOnAnotherMachineError> {
-    match self {
-      Self::ConfigFileOnAnotherMachine(err) => Some(err),
-      _ => None,
+    match self.as_kind() {
+      ResolveMainConfigPathErrorKind::ConfigFileOnAnotherMachine(err) => Some(err),
+      ResolveMainConfigPathErrorKind::ResolvePath(_)
+      | ResolveMainConfigPathErrorKind::Utf8(_)
+      | ResolveMainConfigPathErrorKind::Io(_)
+      | ResolveMainConfigPathErrorKind::GlobalConfigNotFound
+      | ResolveMainConfigPathErrorKind::MissingSystemConfigDir(_) => None,
     }
   }
 
   pub fn as_untrusted_download(&self) -> Option<&UntrustedDownloadError> {
-    match self {
-      Self::ConfigFileOnAnotherMachine(err) => Some(&err.download),
-      Self::ResolvePath(err) => err.as_untrusted_download(),
-      _ => None,
+    match self.as_kind() {
+      ResolveMainConfigPathErrorKind::ConfigFileOnAnotherMachine(err) => Some(&err.download),
+      ResolveMainConfigPathErrorKind::ResolvePath(err) => err.as_untrusted_download(),
+      ResolveMainConfigPathErrorKind::Utf8(_)
+      | ResolveMainConfigPathErrorKind::Io(_)
+      | ResolveMainConfigPathErrorKind::GlobalConfigNotFound
+      | ResolveMainConfigPathErrorKind::MissingSystemConfigDir(_) => None,
     }
   }
 }
@@ -228,8 +240,8 @@ pub async fn resolve_main_config_path_and_bytes<TEnvironment: Environment>(
 fn resolve_global_config_path_or_error(environment: &impl Environment) -> Result<ResolvedConfigPathWithText, ResolveMainConfigPathError> {
   match resolve_global_config_path_and_text_detail(environment)? {
     ResolveGlobalConfigPathResult::Found(resolved_config_path) => Ok(*resolved_config_path),
-    ResolveGlobalConfigPathResult::NotFound => Err(ResolveMainConfigPathError::GlobalConfigNotFound),
-    ResolveGlobalConfigPathResult::FailedResolvingSystemDir(err) => Err(ResolveMainConfigPathError::MissingSystemConfigDir(err)),
+    ResolveGlobalConfigPathResult::NotFound => Err(ResolveMainConfigPathErrorKind::GlobalConfigNotFound.into_box()),
+    ResolveGlobalConfigPathResult::FailedResolvingSystemDir(err) => Err(ResolveMainConfigPathErrorKind::MissingSystemConfigDir(err).into_box()),
   }
 }
 
@@ -303,7 +315,7 @@ pub fn resolve_global_config_dir(environment: &impl Environment) -> std::io::Res
         colors::yellow("Warning"),
         folder.display(),
       );
-      log_debug!(environment, "Reason: {:#}", err);
+      log_debug!(environment, "Reason: {}", error_to_string(err));
     })
   {
     Ok(folder)

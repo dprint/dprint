@@ -24,8 +24,12 @@ use super::unescape_glob_text;
 pub enum GlobMatcherError {
   #[error(transparent)]
   Ignore(#[from] ignore::Error),
-  #[error("{message}: {err}")]
-  TooManyPatterns { message: String, err: ignore::Error },
+  #[error("{message}")]
+  TooManyPatterns {
+    message: String,
+    #[source]
+    err: ignore::Error,
+  },
 }
 
 pub struct GlobMatcherOptions {

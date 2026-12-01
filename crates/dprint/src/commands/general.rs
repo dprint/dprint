@@ -1,6 +1,7 @@
 use std::rc::Rc;
 
 use dprint_core::plugins::FormatError;
+use dprint_core::plugins::error_to_string;
 use serde::Serialize;
 use thiserror::Error;
 
@@ -73,7 +74,7 @@ pub async fn output_help<TEnvironment: Environment>(
       }
     }
     Err(err) => {
-      log_warn!(environment, "Failed resolving the plugins. {:#}", err);
+      log_warn!(environment, "Failed resolving the plugins. {}", error_to_string(&err));
     }
   }
 
@@ -142,7 +143,11 @@ fn remove_cache_dir_killing_processes(environment: &impl Environment, cache_dir:
     match environment.remove_dir_all(cache_dir) {
       Ok(()) => return Ok(()),
       Err(e) => {
-        log_debug!(environment, "Failed deleting cache directory. Killing running processes and retrying. {:#}", e);
+        log_debug!(
+          environment,
+          "Failed deleting cache directory. Killing running processes and retrying. {}",
+          error_to_string(&e)
+        );
         err = e;
         environment.kill_processes_using_dir(cache_dir);
       }

@@ -43,7 +43,9 @@ use super::FilesWatcher;
 use super::PathKind;
 use super::UrlDownloader;
 use crate::plugins::CompilationResult;
+use crate::plugins::WasmError;
 use crate::utils::AllowedRequest;
+use crate::utils::DownloadError;
 use crate::utils::DownloadPolicy;
 use crate::utils::FastInsecureHasher;
 use crate::utils::FileStat;
@@ -54,6 +56,7 @@ use crate::utils::LoggerPromptTerminal;
 use crate::utils::OutputSink;
 use crate::utils::ProgressBars;
 use crate::utils::ProgressBarsCell;
+use crate::utils::PromptError;
 use crate::utils::PromptTerminal;
 use crate::utils::RealUrlDownloader;
 use crate::utils::ShowConfirmStrategy;
@@ -273,7 +276,7 @@ impl SystemTimeNow for RealEnvironment {
 
 #[async_trait(?Send)]
 impl UrlDownloader for RealEnvironment {
-  async fn send_request(&self, request: &AllowedRequest<'_>) -> std::result::Result<Option<DownloadedFile>, crate::utils::DownloadError> {
+  async fn send_request(&self, request: &AllowedRequest<'_>) -> Result<Option<DownloadedFile>, DownloadError> {
     log_debug!(self, "Downloading url: {}", request.url());
     self.url_downloader.download(request).await
   }
@@ -707,7 +710,7 @@ impl Environment for RealEnvironment {
     SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap().as_secs()
   }
 
-  fn get_selection(&self, prompt_message: &str, item_indent_width: u16, items: &[String]) -> std::result::Result<usize, crate::utils::PromptError> {
+  fn get_selection(&self, prompt_message: &str, item_indent_width: u16, items: &[String]) -> Result<usize, PromptError> {
     show_select(&self.logger, "dprint", prompt_message, item_indent_width, items)
   }
 
@@ -715,7 +718,7 @@ impl Environment for RealEnvironment {
     Box::new(LoggerPromptTerminal::new(&self.logger))
   }
 
-  fn confirm_with_strategy(&self, strategy: &dyn ShowConfirmStrategy) -> std::result::Result<bool, crate::utils::PromptError> {
+  fn confirm_with_strategy(&self, strategy: &dyn ShowConfirmStrategy) -> Result<bool, PromptError> {
     show_confirm(&self.logger, "dprint", strategy)
   }
 
@@ -748,7 +751,7 @@ impl Environment for RealEnvironment {
     self.logger.set_log_level(log_level);
   }
 
-  fn compile_wasm(&self, wasm_bytes: &[u8]) -> Result<CompilationResult, crate::plugins::WasmError> {
+  fn compile_wasm(&self, wasm_bytes: &[u8]) -> Result<CompilationResult, WasmError> {
     crate::plugins::compile_wasm(wasm_bytes, self.max_threads())
   }
 

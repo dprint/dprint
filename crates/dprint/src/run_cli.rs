@@ -1,3 +1,4 @@
+use dprint_core::plugins::error_to_string;
 use std::rc::Rc;
 use thiserror::Error;
 
@@ -24,11 +25,17 @@ use crate::resolution::ResolvePluginsError;
 use crate::resolution::ResolveScopeAndPathsError;
 use crate::resolution::ValidateScopeError;
 
+const GENERAL_EXIT_CODE: i32 = 1;
+const PARSE_ARGS_EXIT_CODE: i32 = 10;
+const RESOLVE_CONFIG_EXIT_CODE: i32 = 11;
+const RESOLVE_PLUGINS_EXIT_CODE: i32 = 12;
+const NO_PLUGINS_FOUND_EXIT_CODE: i32 = 13;
+const NO_FILES_FOUND_EXIT_CODE: i32 = 14;
 /// Exit code for when files aren't formatted.
 pub const CHECK_FAILED_EXIT_CODE: i32 = 20;
 
 #[derive(Debug, Error)]
-#[error("{inner}")]
+#[error("{}", error_to_string(.inner.as_ref()))]
 pub struct AppError {
   pub inner: Box<dyn std::error::Error>,
   pub exit_code: i32,
@@ -43,37 +50,37 @@ impl AppError {
   }
 
   fn general(inner: impl std::error::Error + 'static) -> Self {
-    Self::new(inner, 1)
+    Self::new(inner, GENERAL_EXIT_CODE)
   }
 }
 
 impl From<ParseArgsError> for AppError {
   fn from(inner: ParseArgsError) -> Self {
-    Self::new(inner, 10)
+    Self::new(inner, PARSE_ARGS_EXIT_CODE)
   }
 }
 
 impl From<ResolveConfigError> for AppError {
   fn from(inner: ResolveConfigError) -> Self {
-    Self::new(inner, 11)
+    Self::new(inner, RESOLVE_CONFIG_EXIT_CODE)
   }
 }
 
 impl From<ResolvePluginsError> for AppError {
   fn from(inner: ResolvePluginsError) -> Self {
-    Self::new(inner, 12)
+    Self::new(inner, RESOLVE_PLUGINS_EXIT_CODE)
   }
 }
 
 impl From<NoPluginsFoundError> for AppError {
   fn from(inner: NoPluginsFoundError) -> Self {
-    Self::new(inner, 13)
+    Self::new(inner, NO_PLUGINS_FOUND_EXIT_CODE)
   }
 }
 
 impl From<NoFilesFoundError> for AppError {
   fn from(inner: NoFilesFoundError) -> Self {
-    Self::new(inner, 14)
+    Self::new(inner, NO_FILES_FOUND_EXIT_CODE)
   }
 }
 
@@ -98,7 +105,10 @@ impl From<ResolveScopeAndPathsError> for AppError {
     match err {
       ResolveScopeAndPathsError::ResolveConfig(err) => err.into(),
       ResolveScopeAndPathsError::ResolvePlugins(err) => err.into(),
-      err => Self::general(err),
+      err @ (ResolveScopeAndPathsError::ResolveMainConfigPath(_)
+      | ResolveScopeAndPathsError::GetFilePaths(_)
+      | ResolveScopeAndPathsError::Io(_)
+      | ResolveScopeAndPathsError::NoConfigFileForOutsidePath { .. }) => Self::general(err),
     }
   }
 }
@@ -112,23 +122,74 @@ impl From<FormattingCommandError> for AppError {
       FormattingCommandError::ResolveScopeAndPaths(err) => err.into(),
       FormattingCommandError::ValidateScope(err) => err.into(),
       FormattingCommandError::Check(err) => err.into(),
-      err => Self::general(err),
+      err @ (FormattingCommandError::RunParallelized(_)
+      | FormattingCommandError::GlobMatcher(_)
+      | FormattingCommandError::Format(_)
+      | FormattingCommandError::Io(_)
+      | FormattingCommandError::LineRangeForGlob { .. }
+      | FormattingCommandError::LineRangeWithoutPathMultipleFiles { .. }
+      | FormattingCommandError::LineRangeForDirectory { .. }) => Self::general(err),
     }
   }
 }
 
 impl From<ConfigCommandError> for AppError {
   fn from(err: ConfigCommandError) -> Self {
-    fn config_command_exit_code(err: &ConfigCommandError) -> i32 {
+    fn resolve_scope_exit_code(err: &ResolveScopeAndPathsError) -> i32 {
       match err {
-        ConfigCommandError::ResolveConfig(_) => 11,
-        ConfigCommandError::ResolvePlugins(_) => 12,
-        ConfigCommandError::ResolveScopeAndPaths(ResolveScopeAndPathsError::ResolveConfig(_)) => 11,
-        ConfigCommandError::ResolveScopeAndPaths(ResolveScopeAndPathsError::ResolvePlugins(_)) => 12,
-        ConfigCommandError::RunPluginConfigUpdates(inner) => config_command_exit_code(inner),
-        _ => 1,
+        ResolveScopeAndPathsError::ResolveConfig(_) => RESOLVE_CONFIG_EXIT_CODE,
+        ResolveScopeAndPathsError::ResolvePlugins(_) => RESOLVE_PLUGINS_EXIT_CODE,
+        ResolveScopeAndPathsError::ResolveMainConfigPath(_)
+        | ResolveScopeAndPathsError::GetFilePaths(_)
+        | ResolveScopeAndPathsError::Io(_)
+        | ResolveScopeAndPathsError::NoConfigFileForOutsidePath { .. } => GENERAL_EXIT_CODE,
       }
     }
+
+    fn config_command_exit_code(err: &ConfigCommandError) -> i32 {
+      match err {
+        ConfigCommandError::ResolveConfig(_) => RESOLVE_CONFIG_EXIT_CODE,
+        ConfigCommandError::ResolvePlugins(_) => RESOLVE_PLUGINS_EXIT_CODE,
+        ConfigCommandError::ResolveScopeAndPaths(err) => resolve_scope_exit_code(err),
+        ConfigCommandError::RunPluginConfigUpdates(err) => config_command_exit_code(err),
+        ConfigCommandError::ResolveMainConfigPath(_)
+        | ConfigCommandError::InitConfig(_)
+        | ConfigCommandError::ParseConfigFile(_)
+        | ConfigCommandError::WriteInitPreferences(_)
+        | ConfigCommandError::Prompt(_)
+        | ConfigCommandError::ResolveNpmPlugin(_)
+        | ConfigCommandError::PluginCache(_)
+        | ConfigCommandError::NpmResolution(_)
+        | ConfigCommandError::ParseNpmSpecifier(_)
+        | ConfigCommandError::ReadUpdateUrl(_)
+        | ConfigCommandError::UrlParse(_)
+        | ConfigCommandError::Format(_)
+        | ConfigCommandError::Json(_)
+        | ConfigCommandError::Io(_)
+        | ConfigCommandError::SystemConfigDirNotFound(_)
+        | ConfigCommandError::ConfigFileAlreadyExists(_)
+        | ConfigCommandError::PreferencesNeedInteractiveTerminal
+        | ConfigCommandError::ConfigNotFoundForEdit { .. }
+        | ConfigCommandError::CannotEditRemoteConfig(_)
+        | ConfigCommandError::CannotEditNpmConfig(_)
+        | ConfigCommandError::LaunchEditor { .. }
+        | ConfigCommandError::EditorExitedWithCode(_)
+        | ConfigCommandError::CannotUpdateRemoteConfig
+        | ConfigCommandError::NoVersionRequiresNpmSpecifier
+        | ConfigCommandError::NoPluginsToAdd
+        | ConfigCommandError::NoVersionOnlyForNpm(_)
+        | ConfigCommandError::FindPluginByNameHostNotAllowed { .. }
+        | ConfigCommandError::PluginNameNotFound { .. }
+        | ConfigCommandError::ConfigPathHasNoParent(_)
+        | ConfigCommandError::NoVersionWithVersionedSpecifier(_)
+        | ConfigCommandError::ResolveLatestForPackageJson { .. }
+        | ConfigCommandError::ParsePackageJson { .. }
+        | ConfigCommandError::DownloadInfoFile(_)
+        | ConfigCommandError::CannotSpecifyPluginsForUpdate
+        | ConfigCommandError::PluginHadDiagnostics(_) => GENERAL_EXIT_CODE,
+      }
+    }
+
     let exit_code = config_command_exit_code(&err);
     Self::new(err, exit_code)
   }
@@ -138,7 +199,7 @@ impl From<OutputLicenseError> for AppError {
   fn from(err: OutputLicenseError) -> Self {
     match err {
       OutputLicenseError::ResolvePlugins(err) => err.into(),
-      err => Self::general(err),
+      err @ OutputLicenseError::Format(_) => Self::general(err),
     }
   }
 }
@@ -148,7 +209,7 @@ impl From<IncrementalStateError> for AppError {
     match err {
       IncrementalStateError::ResolveScopeAndPaths(err) => err.into(),
       IncrementalStateError::ValidateScope(err) => err.into(),
-      err => Self::general(err),
+      err @ IncrementalStateError::Serialize(_) => Self::general(err),
     }
   }
 }
@@ -158,7 +219,7 @@ impl From<EditorInfoError> for AppError {
     match err {
       EditorInfoError::ResolveConfig(err) => err.into(),
       EditorInfoError::ResolvePlugins(err) => err.into(),
-      err => Self::general(err),
+      err @ (EditorInfoError::Format(_) | EditorInfoError::Serialize(_)) => Self::general(err),
     }
   }
 }
@@ -305,5 +366,44 @@ pub async fn run_cli<TEnvironment: Environment>(
       crate::arg_parser::HiddenSubCommand::WindowsInstall(install_path) => Ok(commands::handle_windows_install(environment, install_path)?),
       crate::arg_parser::HiddenSubCommand::WindowsUninstall(install_path) => Ok(commands::handle_windows_uninstall(environment, install_path)?),
     },
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use std::path::PathBuf;
+
+  use super::*;
+  use crate::commands::replace_executable::ReplaceExecutableError;
+  use crate::utils::DownloadError;
+
+  #[test]
+  fn should_display_each_cause_once() {
+    // each of these has its cause only as its source
+    let err = deno_semver::Version::parse_standard("1.x.y").unwrap_err();
+    let text = AppError::from(UpgradeError::from(err)).to_string();
+    assert!(text.starts_with("Invalid version: "), "{}", text);
+    let err = reqwest::Proxy::all("http://").unwrap_err();
+    let text = AppError::general(DownloadError::from(err)).to_string();
+    assert!(text.starts_with("builder error: "), "{}", text);
+    // wrapped multiple times
+    let err = ReplaceExecutableError::WriteTempFile {
+      path: PathBuf::from("file"),
+      err: std::io::Error::other("failed"),
+    };
+    let err = AppError::from(UpgradeError::ReplaceExecutable(err));
+    assert_eq!(err.to_string(), "Upgrade error: Error writing file: failed");
+  }
+
+  #[test]
+  fn should_have_exit_code_of_nested_config_command_error() {
+    let get_exit_code = |err: ConfigCommandError| AppError::from(ConfigCommandError::RunPluginConfigUpdates(Box::new(err))).exit_code;
+    let resolve_config_err = || ResolveConfigError::from(crate::utils::PromptError::ConfirmationCancelled);
+    assert_eq!(get_exit_code(resolve_config_err().into()), RESOLVE_CONFIG_EXIT_CODE);
+    assert_eq!(
+      get_exit_code(ResolveScopeAndPathsError::from(resolve_config_err()).into()),
+      RESOLVE_CONFIG_EXIT_CODE
+    );
+    assert_eq!(get_exit_code(ConfigCommandError::NoPluginsToAdd), GENERAL_EXIT_CODE);
   }
 }

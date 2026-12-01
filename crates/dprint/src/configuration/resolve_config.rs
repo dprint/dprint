@@ -4,11 +4,13 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use boxed_error::Boxed;
 use deno_terminal::colors;
 use dprint_core::async_runtime::FutureExt;
 use dprint_core::async_runtime::LocalBoxFuture;
 use dprint_core::async_runtime::future;
 use dprint_core::configuration::ConfigKeyValue;
+use dprint_core::plugins::error_to_string;
 use indexmap::IndexMap;
 use thiserror::Error;
 
@@ -53,7 +55,6 @@ use crate::utils::resolve_url_or_file_path_to_file_with_cache;
 use crate::utils::resolve_url_or_file_path_to_path_source;
 use crate::utils::verify_sha256_checksum;
 
-use super::resolve_main_config_path::ConfigFileOnAnotherMachineError;
 use super::resolve_main_config_path::ResolveMainConfigPathError;
 use super::resolve_main_config_path::ResolvedConfigPathWithText;
 use super::resolve_main_config_path::get_config_file_display;
@@ -143,8 +144,11 @@ impl ResolvedConfig {
   }
 }
 
+#[derive(Debug, Boxed)]
+pub struct ResolveConfigError(pub Box<ResolveConfigErrorKind>);
+
 #[derive(Debug, Error)]
-pub enum ResolveConfigError {
+pub enum ResolveConfigErrorKind {
   #[error(
     "No config file found at {}. Did you mean to create (dprint init) or specify one (--config <path>)?\n\n{}",
     .config_path.display(),
@@ -160,11 +164,11 @@ pub enum ResolveConfigError {
   #[error(transparent)]
   Prompt(#[from] PromptError),
   #[error(transparent)]
-  ResolveMainConfigPath(Box<ResolveMainConfigPathError>),
+  ResolveMainConfigPath(#[from] ResolveMainConfigPathError),
   #[error(transparent)]
-  ResolveUrlOrFilePath(Box<ResolveUrlOrFilePathError>),
+  ResolveUrlOrFilePath(#[from] ResolveUrlOrFilePathError),
   #[error(transparent)]
-  ResolveNpmExtends(Box<ResolveNpmExtendsError>),
+  ResolveNpmExtends(#[from] ResolveNpmExtendsError),
   #[error(transparent)]
   ParsePluginSource(#[from] ParsePluginSourceReferenceError),
   #[error(transparent)]
@@ -233,46 +237,48 @@ pub enum ResolveConfigError {
   ExpectedBoolProperty { property_name: String },
   #[error("{0}")]
   ConfigDiagnostics(String),
-  #[error("{err}\n    at {config_source}")]
-  AtSource { err: Box<ResolveConfigError>, config_source: String },
-}
-
-impl From<ResolveMainConfigPathError> for ResolveConfigError {
-  fn from(err: ResolveMainConfigPathError) -> Self {
-    Self::ResolveMainConfigPath(Box::new(err))
-  }
-}
-
-impl From<ResolveUrlOrFilePathError> for ResolveConfigError {
-  fn from(err: ResolveUrlOrFilePathError) -> Self {
-    Self::ResolveUrlOrFilePath(Box::new(err))
-  }
-}
-
-impl From<ResolveNpmExtendsError> for ResolveConfigError {
-  fn from(err: ResolveNpmExtendsError) -> Self {
-    Self::ResolveNpmExtends(Box::new(err))
-  }
+  #[error("{}\n    at {config_source}", error_to_string(err))]
+  AtSource { err: ResolveConfigError, config_source: String },
 }
 
 impl ResolveConfigError {
   pub fn as_untrusted_download(&self) -> Option<&UntrustedDownloadError> {
-    match self {
-      Self::UntrustedDownload(err) => Some(err),
-      Self::ResolveMainConfigPath(err) => err.as_untrusted_download(),
-      Self::ResolveUrlOrFilePath(err) => err.as_untrusted_download(),
-      Self::ResolveNpmExtends(err) => err.as_untrusted_download(),
-      Self::ParsePluginSource(err) => err.as_untrusted_download(),
-      Self::AtSource { err, .. } => err.as_untrusted_download(),
-      _ => None,
-    }
-  }
-
-  pub fn as_config_file_on_another_machine(&self) -> Option<&ConfigFileOnAnotherMachineError> {
-    match self {
-      Self::ResolveMainConfigPath(err) => err.as_config_file_on_another_machine(),
-      Self::AtSource { err, .. } => err.as_config_file_on_another_machine(),
-      _ => None,
+    match self.as_kind() {
+      ResolveConfigErrorKind::UntrustedDownload(err) => Some(err),
+      ResolveConfigErrorKind::ResolveMainConfigPath(err) => err.as_untrusted_download(),
+      ResolveConfigErrorKind::ResolveUrlOrFilePath(err) => err.as_untrusted_download(),
+      ResolveConfigErrorKind::ResolveNpmExtends(err) => err.as_untrusted_download(),
+      ResolveConfigErrorKind::ParsePluginSource(err) => err.as_untrusted_download(),
+      ResolveConfigErrorKind::AtSource { err, .. } => err.as_untrusted_download(),
+      ResolveConfigErrorKind::NotFound { .. }
+      | ResolveConfigErrorKind::ConfigDiscoveryDisabled
+      | ResolveConfigErrorKind::NonInteractiveGlobalConfig
+      | ResolveConfigErrorKind::ConfirmationCancelled
+      | ResolveConfigErrorKind::Prompt(_)
+      | ResolveConfigErrorKind::ParseNpmSpecifier(_)
+      | ResolveConfigErrorKind::Utf8(_)
+      | ResolveConfigErrorKind::Deserialize(_)
+      | ResolveConfigErrorKind::GlobalConfigCannotInherit
+      | ResolveConfigErrorKind::CircularExtends { .. }
+      | ResolveConfigErrorKind::CircularInherit { .. }
+      | ResolveConfigErrorKind::InvalidExtendsChecksum { .. }
+      | ResolveConfigErrorKind::MissingExtendsChecksum { .. }
+      | ResolveConfigErrorKind::DisallowedNpmRegistryExtends { .. }
+      | ResolveConfigErrorKind::LockedPluginConfig { .. }
+      | ResolveConfigErrorKind::InvalidExtendsProperty
+      | ResolveConfigErrorKind::ConfigDirInRemote
+      | ResolveConfigErrorKind::OriginConfigDirInRemote { .. }
+      | ResolveConfigErrorKind::OriginConfigDirInNpm { .. }
+      | ResolveConfigErrorKind::UnknownTemplateLiteral { .. }
+      | ResolveConfigErrorKind::ExpectedArrayProperty { .. }
+      | ResolveConfigErrorKind::InvalidShebangsObject
+      | ResolveConfigErrorKind::InvalidShebangKey { .. }
+      | ResolveConfigErrorKind::InvalidShebangExtension { .. }
+      | ResolveConfigErrorKind::ExpectedShebangExtensionString { .. }
+      | ResolveConfigErrorKind::ExpectedShebangsObject
+      | ResolveConfigErrorKind::InvalidIncrementalProperty
+      | ResolveConfigErrorKind::ExpectedBoolProperty { .. }
+      | ResolveConfigErrorKind::ConfigDiagnostics(_) => None,
     }
   }
 
@@ -281,10 +287,11 @@ impl ResolveConfigError {
     if self.as_untrusted_download().is_some() {
       self
     } else {
-      Self::AtSource {
-        err: Box::new(self),
+      ResolveConfigErrorKind::AtSource {
+        err: self,
         config_source: source.display(),
       }
+      .into_box()
     }
   }
 }
@@ -329,11 +336,11 @@ pub async fn resolve_config_from_args(args: &CliArgs, downloader: &Downloader<im
         && !(args.config_discovery_arg_set() && matches!(args.config_discovery(environment), ConfigDiscovery::Global))
       {
         if !environment.is_terminal_interactive() {
-          return Err(ResolveConfigError::NonInteractiveGlobalConfig);
+          return Err(ResolveConfigErrorKind::NonInteractiveGlobalConfig.into_box());
         } else if !environment.confirm_with_strategy(&ConfirmFormatGlobalConfigStrategy {
           directory: resolved_config_path.base_path.as_ref(),
         })? {
-          return Err(ResolveConfigError::ConfirmationCancelled);
+          return Err(ResolveConfigErrorKind::ConfirmationCancelled.into_box());
         }
       }
       resolve_config_from_path_with_ancestors(&resolved_config_path, args.extends_remote_cache_mode(), downloader).await?
@@ -359,11 +366,14 @@ pub async fn resolve_config_from_args(args: &CliArgs, downloader: &Downloader<im
           plugins: Vec::new(),
         }
       } else if args.config_discovery(environment).traverse_ancestors() {
-        return Err(ResolveConfigError::NotFound {
-          config_path: environment.cwd().join_panic_relative("dprint.json"),
-        });
+        return Err(
+          ResolveConfigErrorKind::NotFound {
+            config_path: environment.cwd().join_panic_relative("dprint.json"),
+          }
+          .into_box(),
+        );
       } else {
-        return Err(ResolveConfigError::ConfigDiscoveryDisabled);
+        return Err(ResolveConfigErrorKind::ConfigDiscoveryDisabled.into_box());
       }
     }
   };
@@ -500,7 +510,11 @@ async fn resolve_config_from_path_with_bytes_inner<TEnvironment: Environment>(
   let shebangs = take_shebangs_from_config_map(&mut config_map).map_err(with_source)?;
   let inherit = take_bool_from_config_map(&mut config_map, "inherit").map_err(with_source)?;
   if inherit == Some(true) && config_path_and_text.is_global_config {
-    return Err(ResolveConfigError::GlobalConfigCannotInherit.with_source(&config_path_and_text.source));
+    return Err(
+      ResolveConfigErrorKind::GlobalConfigCannotInherit
+        .into_box()
+        .with_source(&config_path_and_text.source),
+    );
   }
   config_map.shift_remove("projectType"); // this was an old config property that's no longer used
   let extends = take_extends(&mut config_map).map_err(with_source)?;
@@ -705,10 +719,13 @@ fn resolve_extends<TEnvironment: Environment>(
         add_local_dependency(&mut resolved_config, path.as_ref());
       }
       if context.ancestors.contains(&resolved_file.source) {
-        return Err(ResolveConfigError::CircularExtends {
-          chain: context.ancestors.iter().map(|source| source.display()).collect::<Vec<_>>().join(" -> "),
-          target: resolved_file.source.display(),
-        });
+        return Err(
+          ResolveConfigErrorKind::CircularExtends {
+            chain: context.ancestors.iter().map(|source| source.display()).collect::<Vec<_>>().join(" -> "),
+            target: resolved_file.source.display(),
+          }
+          .into_box(),
+        );
       }
       // only a specifier in trusted configuration can be given a checksum that
       // makes what it extends trusted
@@ -781,11 +798,14 @@ async fn resolve_extends_file_with_checksum(
           RemoteCacheMode::CacheOnly { .. } if !file.source.is_local() => "\n\nIt may be out of date. Run `dprint install` to check for a newer one.",
           _ => "",
         };
-        return Err(ResolveConfigError::InvalidExtendsChecksum {
-          specifier: specifier.to_string(),
-          err,
-          hint,
-        });
+        return Err(
+          ResolveConfigErrorKind::InvalidExtendsChecksum {
+            specifier: specifier.to_string(),
+            err,
+            hint,
+          }
+          .into_box(),
+        );
       }
       Ok(ExtendedConfigFile {
         file,
@@ -818,9 +838,12 @@ async fn resolve_extends_file_with_checksum(
 /// could change what's extended out from under it.
 fn ensure_checksum_if_required(specifier: &str, checksum: Option<&str>, context: &ExtendsContext) -> Result<(), ResolveConfigError> {
   if checksum.is_none() && context.requires_checksum {
-    return Err(ResolveConfigError::MissingExtendsChecksum {
-      specifier: specifier.to_string(),
-    });
+    return Err(
+      ResolveConfigErrorKind::MissingExtendsChecksum {
+        specifier: specifier.to_string(),
+      }
+      .into_box(),
+    );
   }
   Ok(())
 }
@@ -873,9 +896,12 @@ async fn resolve_extends_file(
       // IMPORTANT: Never allow configuration from the npm registry to extend a
       // file on the local machine because that file would be considered local
       // configuration and so wouldn't have the remote configuration restrictions.
-      Err(ResolveConfigError::DisallowedNpmRegistryExtends {
-        specifier: specifier.to_string(),
-      })
+      Err(
+        ResolveConfigErrorKind::DisallowedNpmRegistryExtends {
+          specifier: specifier.to_string(),
+        }
+        .into_box(),
+      )
     }
   } else {
     Ok(resolve_url_or_file_path_to_file_with_cache(specifier, base_path, remote_cache_mode, downloader).await?)
@@ -1089,10 +1115,13 @@ fn find_config_file_to_inherit(
     return Ok(None);
   };
   if inherit_chain.contains(&ancestor_config_file.source) {
-    return Err(ResolveConfigError::CircularInherit {
-      chain: inherit_chain.iter().map(|source| source.display()).collect::<Vec<_>>().join(" -> "),
-      target: ancestor_config_file.source.display(),
-    });
+    return Err(
+      ResolveConfigErrorKind::CircularInherit {
+        chain: inherit_chain.iter().map(|source| source.display()).collect::<Vec<_>>().join(" -> "),
+        target: ancestor_config_file.source.display(),
+      }
+      .into_box(),
+    );
   }
   Ok(Some(ancestor_config_file))
 }
@@ -1124,7 +1153,7 @@ fn merge_config_map_into(target: &mut ConfigMap, source: ConfigMap) -> Result<()
           if let ConfigMapValue::PluginConfig(target_obj) = target_obj {
             // check for locked configuration
             if obj.locked && (!target_obj.properties.is_empty() || !target_obj.overrides.is_empty()) {
-              return Err(ResolveConfigError::LockedPluginConfig { key });
+              return Err(ResolveConfigErrorKind::LockedPluginConfig { key }.into_box());
             }
 
             // now the properties
@@ -1159,7 +1188,7 @@ fn take_extends(config_map: &mut ConfigMap) -> Result<Vec<String>, ResolveConfig
   match config_map.shift_remove("extends") {
     Some(ConfigMapValue::KeyValue(ConfigKeyValue::String(url_or_file_path))) => Ok(vec![url_or_file_path]),
     Some(ConfigMapValue::Vec(url_or_file_paths)) => Ok(url_or_file_paths),
-    Some(_) => Err(ResolveConfigError::InvalidExtendsProperty),
+    Some(_) => Err(ResolveConfigErrorKind::InvalidExtendsProperty.into_box()),
     None => Ok(Vec::new()),
   }
 }
@@ -1176,7 +1205,7 @@ struct ConfigPathContext<'a> {
 }
 
 fn get_config_map_from_path(path: ConfigPathContext) -> Result<ConfigMap, ResolveConfigError> {
-  let mut result = deserialize_config(path.current.content).map_err(ResolveConfigError::Deserialize)?;
+  let mut result = deserialize_config(path.current.content).map_err(|err| ResolveConfigErrorKind::Deserialize(err).into_box())?;
   template_expand(path, &mut result)?;
 
   Ok(result)
@@ -1214,7 +1243,7 @@ fn template_expand(path_ctx: ConfigPathContext, config_map: &mut ConfigMap) -> R
               parts.push(Cow::Owned(source.path.parent().unwrap().to_string_lossy().to_string()));
             }
             PathSource::Remote(_) | PathSource::Npm(_) => {
-              return Err(ResolveConfigError::ConfigDirInRemote);
+              return Err(ResolveConfigErrorKind::ConfigDirInRemote.into_box());
             }
           },
           "originConfigDir" => match &path.origin {
@@ -1222,21 +1251,27 @@ fn template_expand(path_ctx: ConfigPathContext, config_map: &mut ConfigMap) -> R
               parts.push(Cow::Owned(origin.path.parent().unwrap().to_string_lossy().to_string()));
             }
             PathSource::Remote(origin) => {
-              return Err(ResolveConfigError::OriginConfigDirInRemote { url: origin.url.to_string() });
+              return Err(ResolveConfigErrorKind::OriginConfigDirInRemote { url: origin.url.to_string() }.into_box());
             }
             PathSource::Npm(npm) => {
-              return Err(ResolveConfigError::OriginConfigDirInNpm {
-                specifier: npm.specifier.display(),
-              });
+              return Err(
+                ResolveConfigErrorKind::OriginConfigDirInNpm {
+                  specifier: npm.specifier.display(),
+                }
+                .into_box(),
+              );
             }
           },
           "" => {
             // ignore
           }
           _ => {
-            return Err(ResolveConfigError::UnknownTemplateLiteral {
-              name: template_name.to_string(),
-            });
+            return Err(
+              ResolveConfigErrorKind::UnknownTemplateLiteral {
+                name: template_name.to_string(),
+              }
+              .into_box(),
+            );
           }
         }
       }
@@ -1309,9 +1344,12 @@ fn take_plugins_array_from_config_map(
 fn take_array_from_config_map(config_map: &mut ConfigMap, property_name: &str) -> Result<Option<Vec<String>>, ResolveConfigError> {
   match config_map.shift_remove(property_name) {
     Some(ConfigMapValue::Vec(elements)) => Ok(Some(elements)),
-    Some(_) => Err(ResolveConfigError::ExpectedArrayProperty {
-      property_name: property_name.to_string(),
-    }),
+    Some(_) => Err(
+      ResolveConfigErrorKind::ExpectedArrayProperty {
+        property_name: property_name.to_string(),
+      }
+      .into_box(),
+    ),
     None => Ok(None),
   }
 }
@@ -1320,14 +1358,14 @@ fn take_shebangs_from_config_map(config_map: &mut ConfigMap) -> Result<Option<In
   match config_map.shift_remove("shebangs") {
     Some(ConfigMapValue::PluginConfig(plugin_config)) => {
       if plugin_config.locked || !plugin_config.overrides.is_empty() || plugin_config.associations.is_some() {
-        return Err(ResolveConfigError::InvalidShebangsObject);
+        return Err(ResolveConfigErrorKind::InvalidShebangsObject.into_box());
       }
       // the shebangs and extensions are normalized here so the rest of the
       // code (ex. merging, hashing, resolution) can compare them directly
       let mut map = IndexMap::with_capacity(plugin_config.properties.len());
       for (mut shebang, value) in plugin_config.properties {
         if !shebang.starts_with("#!") || shebang.contains(['\r', '\n']) {
-          return Err(ResolveConfigError::InvalidShebangKey { shebang });
+          return Err(ResolveConfigErrorKind::InvalidShebangKey { shebang }.into_box());
         }
         match value {
           ConfigKeyValue::String(extension) => {
@@ -1335,19 +1373,19 @@ fn take_shebangs_from_config_map(config_map: &mut ConfigMap) -> Result<Option<In
             if extension_without_dot.is_empty()
               || extension_without_dot.contains(|c: char| c.is_whitespace() || matches!(c, '.' | '/' | '\\' | '*' | '?' | '[' | ']' | '{' | '}'))
             {
-              return Err(ResolveConfigError::InvalidShebangExtension { shebang, extension });
+              return Err(ResolveConfigErrorKind::InvalidShebangExtension { shebang, extension }.into_box());
             }
             // stored lowercased and without a leading dot so it resolves the
             // same way as a real file extension
             shebang.truncate(shebang.trim_end().len());
             map.insert(shebang, extension_without_dot.to_lowercase());
           }
-          _ => return Err(ResolveConfigError::ExpectedShebangExtensionString { shebang }),
+          _ => return Err(ResolveConfigErrorKind::ExpectedShebangExtensionString { shebang }.into_box()),
         }
       }
       Ok(Some(map))
     }
-    Some(_) => Err(ResolveConfigError::ExpectedShebangsObject),
+    Some(_) => Err(ResolveConfigErrorKind::ExpectedShebangsObject.into_box()),
     None => Ok(None),
   }
 }
@@ -1360,7 +1398,7 @@ fn take_incremental_from_config_map(config_map: &mut ConfigMap) -> Result<Option
     ConfigMapValue::KeyValue(ConfigKeyValue::Bool(value)) => Ok(Some(IncrementalMode::from_bool(value))),
     // the booleans need to be specified as booleans
     ConfigMapValue::KeyValue(ConfigKeyValue::String(value)) if value == "content" || value == "metadata" => Ok(IncrementalMode::parse(&value)),
-    _ => Err(ResolveConfigError::InvalidIncrementalProperty),
+    _ => Err(ResolveConfigErrorKind::InvalidIncrementalProperty.into_box()),
   }
 }
 
@@ -1368,9 +1406,12 @@ fn take_bool_from_config_map(config_map: &mut ConfigMap, property_name: &str) ->
   if let Some(value) = config_map.shift_remove(property_name) {
     match value {
       ConfigMapValue::KeyValue(ConfigKeyValue::Bool(value)) => Ok(Some(value)),
-      _ => Err(ResolveConfigError::ExpectedBoolProperty {
-        property_name: property_name.to_string(),
-      }),
+      _ => Err(
+        ResolveConfigErrorKind::ExpectedBoolProperty {
+          property_name: property_name.to_string(),
+        }
+        .into_box(),
+      ),
     }
   } else {
     Ok(None)

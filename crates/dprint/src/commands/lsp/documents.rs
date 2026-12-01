@@ -8,6 +8,7 @@ use deno_tower_lsp::lsp_types::Uri;
 use thiserror::Error;
 
 use crate::environment::Environment;
+use dprint_core::plugins::error_to_string;
 
 use super::text::LineIndex;
 
@@ -138,9 +139,9 @@ impl<TEnvironment: Environment> Documents<TEnvironment> {
           Err(err) => {
             log_warn!(
               self.environment,
-              "Had error for '{}'. Forgetting document. {:#}",
+              "Had error for '{}'. Forgetting document. {}",
               params.text_document.uri.as_str(),
-              err
+              error_to_string(&err)
             );
             self.docs.remove(&params.text_document.uri);
             return;

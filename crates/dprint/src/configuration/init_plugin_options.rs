@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use dprint_core::async_runtime::async_trait;
 use dprint_core::plugins::FormatError;
+use dprint_core::plugins::error_to_string;
 use url::Url;
 
 use crate::environment::DownloadOptions;
@@ -78,7 +79,12 @@ impl<TEnvironment: Environment> PluginResolverOptionsLoader<TEnvironment> {
     match result {
       Ok(schema) => Some(schema),
       Err(err) => {
-        log_debug!(self.environment, "Failed getting the config schema at {}: {:#}", schema_url, err);
+        log_debug!(
+          self.environment,
+          "Failed getting the config schema at {}: {}",
+          schema_url,
+          error_to_string(&err)
+        );
         None
       }
     }

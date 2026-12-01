@@ -48,8 +48,12 @@ use super::unescape_glob_text;
 pub enum GlobError {
   #[error(transparent)]
   Matcher(#[from] GlobMatcherError),
-  #[error("Error reading dir '{}': {err}", path.display())]
-  ReadDir { path: PathBuf, err: std::io::Error },
+  #[error("Error reading dir '{}'", path.display())]
+  ReadDir {
+    path: PathBuf,
+    #[source]
+    err: std::io::Error,
+  },
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1950,7 +1954,7 @@ mod test {
     )
     .err()
     .unwrap();
-    assert_eq!(err_message.to_string(), "Error reading dir '/': FAILURE");
+    assert_eq!(dprint_core::plugins::error_to_string(&err_message), "Error reading dir '/': FAILURE");
   }
 
   #[tokio::test]

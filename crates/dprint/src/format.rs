@@ -7,6 +7,7 @@ use dprint_core::plugins::CriticalFormatError;
 use dprint_core::plugins::FormatError;
 use dprint_core::plugins::FormatRange;
 use dprint_core::plugins::NullCancellationToken;
+use dprint_core::plugins::error_to_string;
 use dprint_core::plugins::process::HostFormatCallback;
 use parking_lot::Mutex;
 use std::borrow::Cow;
@@ -217,7 +218,7 @@ where
           let result = match plugin.get_or_create_checking_config_diagnostics(&environment).await {
             Ok(result) => result,
             Err(err) => {
-              error_logger.log_error(&format!("Error creating plugin {}. Message: {}", plugin.name(), err));
+              error_logger.log_error(&format!("Error creating plugin {}. Message: {}", plugin.name(), error_to_string(&err)));
               return;
             }
           };
@@ -515,7 +516,7 @@ pub async fn stabilize_format_text<TFuture: Future<Output = Result<Arc<Vec<u8>>,
             "This is most likely a bug in the plugin where the text it produces is not syntatically correct. ",
             "Please report this as a bug to the plugin that formatted this file.\n\n{}"
           ),
-          dprint_core::plugins::error_to_string(&err),
+          error_to_string(&err),
         )));
       }
     }
@@ -722,13 +723,10 @@ async fn run_batch<F, TEnvironment: Environment>(
       // ex. the instance couldn't be created
       None => match err.downcast_ref::<CriticalFormatError>() {
         Some(err) => {
-          error_logger.log_error(&format!(
-            "Critical error formatting. Cannot continue. Message: {}",
-            dprint_core::plugins::error_to_string(err)
-          ));
+          error_logger.log_error(&format!("Critical error formatting. Cannot continue. Message: {}", error_to_string(err)));
           semaphore.close(); // stop formatting
         }
-        None => error_logger.log_error(&format!("Error formatting. Message: {}", dprint_core::plugins::error_to_string(&err))),
+        None => error_logger.log_error(&format!("Error formatting. Message: {}", error_to_string(&err))),
       },
     }
   }
@@ -890,12 +888,7 @@ where
           return Err(err); // keep it as the current file for the retry
         }
         err => {
-          log_error!(
-            self.environment,
-            "Error formatting {}. Message: {}",
-            file.path.display(),
-            dprint_core::plugins::error_to_string(&err)
-          );
+          log_error!(self.environment, "Error formatting {}. Message: {}", file.path.display(), error_to_string(&err));
           self.queue.error_count.inc();
         }
       }
@@ -978,19 +971,15 @@ fn handle_file_error<TEnvironment: Environment>(
         error_logger.log_error(&format!(
           "Critical error formatting {}. Cannot continue. Message: {}",
           file_path.display(),
-          dprint_core::plugins::error_to_string(err)
+          error_to_string(err)
         ));
         semaphore.close(); // stop formatting
       } else {
-        error_logger.log_error(&format!(
-          "Error formatting {}. Message: {}",
-          file_path.display(),
-          dprint_core::plugins::error_to_string(&err)
-        ));
+        error_logger.log_error(&format!("Error formatting {}. Message: {}", file_path.display(), error_to_string(&err)));
       }
     }
     RunForFilePathError::TokioJoin(_) | RunForFilePathError::Io(_) => {
-      error_logger.log_error(&format!("Error formatting {}. Message: {:#}", file_path.display(), err));
+      error_logger.log_error(&format!("Error formatting {}. Message: {}", file_path.display(), error_to_string(&err)));
     }
   }
 }

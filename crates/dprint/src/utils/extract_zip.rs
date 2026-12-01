@@ -15,10 +15,11 @@ pub enum ExtractZipError {
   #[error(transparent)]
   TryReserve(#[from] TryReserveError),
   #[cfg(unix)]
-  #[error("Error setting permissions to {mode} for file {}: {err}", file_path.display())]
+  #[error("Error setting permissions to {mode} for file {}", file_path.display())]
   SetPermissions {
     mode: u32,
     file_path: std::path::PathBuf,
+    #[source]
     err: std::io::Error,
   },
 }

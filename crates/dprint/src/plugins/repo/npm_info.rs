@@ -19,8 +19,12 @@ use crate::utils::validate_safe_version;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ResolveNpmPluginError {
-  #[error("Invalid npm package for plugin: {text}: {err}")]
-  InvalidPackage { text: String, err: ParseNpmSpecifierError },
+  #[error("Invalid npm package for plugin: {text}")]
+  InvalidPackage {
+    text: String,
+    #[source]
+    err: ParseNpmSpecifierError,
+  },
   #[error("Invalid npm package name for plugin: '{name}'")]
   InvalidPackageName { name: String },
   #[error(transparent)]
@@ -33,7 +37,7 @@ impl ResolveNpmPluginError {
   pub fn as_minimum_dependency_age(&self) -> Option<&MinimumDependencyAgeError> {
     match self {
       Self::NpmResolution(err) => err.as_minimum_dependency_age(),
-      _ => None,
+      Self::InvalidPackage { .. } | Self::InvalidPackageName { .. } | Self::ParseNpmSpecifier(_) => None,
     }
   }
 
@@ -233,7 +237,10 @@ mod test {
         name: name.to_string(),
         path: path.map(ToString::to_string),
       };
-      npm.unversioned_specifier(PluginKind::Wasm).err().map(|err| format!("{err:#}"))
+      npm
+        .unversioned_specifier(PluginKind::Wasm)
+        .err()
+        .map(|err| dprint_core::plugins::error_to_string(&err))
     };
 
     // paths that would escape the extracted package

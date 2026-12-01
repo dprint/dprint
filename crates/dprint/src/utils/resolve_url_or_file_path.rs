@@ -1,3 +1,4 @@
+use boxed_error::Boxed;
 use deno_terminal::colors;
 use std::path::Path;
 use thiserror::Error;
@@ -21,11 +22,15 @@ use crate::utils::Downloader;
 use crate::utils::FileDownloader;
 use crate::utils::RemotePathSource;
 use crate::utils::UntrustedDownloadError;
+use dprint_core::plugins::error_to_string;
 
 const MAX_REDIRECTS: usize = 10;
 
+#[derive(Debug, Boxed)]
+pub struct ResolveUrlOrFilePathError(pub Box<ResolveUrlOrFilePathErrorKind>);
+
 #[derive(Debug, Error)]
-pub enum ResolveUrlOrFilePathError {
+pub enum ResolveUrlOrFilePathErrorKind {
   #[error(transparent)]
   Download(#[from] DownloadError),
   #[error(transparent)]
@@ -36,8 +41,12 @@ pub enum ResolveUrlOrFilePathError {
   Io(#[from] std::io::Error),
   #[error(transparent)]
   UrlParse(#[from] url::ParseError),
-  #[error("Failed converting '{source_display}' to string: {err}")]
-  InvalidUtf8 { source_display: String, err: std::string::FromUtf8Error },
+  #[error("Failed converting '{source_display}' to string")]
+  InvalidUtf8 {
+    source_display: String,
+    #[source]
+    err: std::string::FromUtf8Error,
+  },
   #[error("Cannot resolve npm specifier as a URL or file path")]
   NpmSpecifierNotUrlOrFilePath,
   #[error("Cannot fetch bytes directly for an npm specifier")]
@@ -58,14 +67,40 @@ pub enum ResolveUrlOrFilePathError {
 
 impl ResolveUrlOrFilePathError {
   pub fn is_host_not_allowed(&self) -> bool {
-    matches!(self, Self::Download(err) if err.is_host_not_allowed())
+    match self.as_kind() {
+      ResolveUrlOrFilePathErrorKind::Download(err) => err.is_host_not_allowed(),
+      ResolveUrlOrFilePathErrorKind::UntrustedDownload(_)
+      | ResolveUrlOrFilePathErrorKind::AutoInstall(_)
+      | ResolveUrlOrFilePathErrorKind::Io(_)
+      | ResolveUrlOrFilePathErrorKind::UrlParse(_)
+      | ResolveUrlOrFilePathErrorKind::InvalidUtf8 { .. }
+      | ResolveUrlOrFilePathErrorKind::NpmSpecifierNotUrlOrFilePath
+      | ResolveUrlOrFilePathErrorKind::CannotFetchNpmSpecifierBytes
+      | ResolveUrlOrFilePathErrorKind::NotFound { .. }
+      | ResolveUrlOrFilePathErrorKind::TooManyRedirects { .. }
+      | ResolveUrlOrFilePathErrorKind::NotModifiedWithoutCache { .. }
+      | ResolveUrlOrFilePathErrorKind::FileUrlConversion(_)
+      | ResolveUrlOrFilePathErrorKind::NoHomeDir
+      | ResolveUrlOrFilePathErrorKind::RelativePathAgainstNpmSpecifier => false,
+    }
   }
 
   pub fn as_untrusted_download(&self) -> Option<&UntrustedDownloadError> {
-    match self {
-      Self::UntrustedDownload(err) => Some(err),
-      Self::Download(err) => err.as_untrusted_download(),
-      _ => None,
+    match self.as_kind() {
+      ResolveUrlOrFilePathErrorKind::UntrustedDownload(err) => Some(err),
+      ResolveUrlOrFilePathErrorKind::Download(err) => err.as_untrusted_download(),
+      ResolveUrlOrFilePathErrorKind::AutoInstall(_)
+      | ResolveUrlOrFilePathErrorKind::Io(_)
+      | ResolveUrlOrFilePathErrorKind::UrlParse(_)
+      | ResolveUrlOrFilePathErrorKind::InvalidUtf8 { .. }
+      | ResolveUrlOrFilePathErrorKind::NpmSpecifierNotUrlOrFilePath
+      | ResolveUrlOrFilePathErrorKind::CannotFetchNpmSpecifierBytes
+      | ResolveUrlOrFilePathErrorKind::NotFound { .. }
+      | ResolveUrlOrFilePathErrorKind::TooManyRedirects { .. }
+      | ResolveUrlOrFilePathErrorKind::NotModifiedWithoutCache { .. }
+      | ResolveUrlOrFilePathErrorKind::FileUrlConversion(_)
+      | ResolveUrlOrFilePathErrorKind::NoHomeDir
+      | ResolveUrlOrFilePathErrorKind::RelativePathAgainstNpmSpecifier => None,
     }
   }
 }
@@ -80,7 +115,7 @@ pub struct ResolvedFilePathWithBytes {
 impl ResolvedFilePathWithBytes {
   pub fn into_text(self) -> Result<ResolvedFilePathWithText, ResolveUrlOrFilePathError> {
     let source_display = self.source.display().to_string();
-    let content = String::from_utf8(self.content).map_err(|err| ResolveUrlOrFilePathError::InvalidUtf8 { source_display, err })?;
+    let content = String::from_utf8(self.content).map_err(|err| ResolveUrlOrFilePathErrorKind::InvalidUtf8 { source_display, err }.into_box())?;
     Ok(ResolvedFilePathWithText {
       source: self.source,
       content,
@@ -130,7 +165,7 @@ pub async fn resolve_url_or_file_path_to_file_with_cache<TEnvironment: Environme
         content,
       })
     }
-    PathSource::Npm(_) => Err(ResolveUrlOrFilePathError::NpmSpecifierNotUrlOrFilePath),
+    PathSource::Npm(_) => Err(ResolveUrlOrFilePathErrorKind::NpmSpecifierNotUrlOrFilePath.into_box()),
   }
 }
 
@@ -170,7 +205,7 @@ async fn resolve_url_to_file_with_cache<TEnvironment: Environment>(
 
   match download_through_cache(&cache, url, cache_mode, downloader).await {
     Ok(Some(result)) => Ok(result),
-    Ok(None) => Err(ResolveUrlOrFilePathError::NotFound { url: url.clone() }),
+    Ok(None) => Err(ResolveUrlOrFilePathErrorKind::NotFound { url: url.clone() }.into_box()),
     Err(err) => match read_cached_chain(&cache, url, |_| true) {
       // one that needs to be allowed (ex. in an editor) isn't a failure to reach the server, so
       // the next check isn't deferred, which would be for the cli too
@@ -180,10 +215,10 @@ async fn resolve_url_to_file_with_cache<TEnvironment: Environment>(
       Ok(Some(cached)) => {
         log_warn!(
           environment,
-          "{} Failed checking for a newer version of {}, so using the cached one.\n    {:#}",
+          "{} Failed checking for a newer version of {}, so using the cached one.\n    {}",
           colors::yellow("Warning"),
           url,
-          err
+          error_to_string(&err)
         );
         if !err.is_host_not_allowed() {
           defer_next_check(&cache, url);
@@ -226,7 +261,7 @@ fn read_cached_chain<Sys: HttpCacheSys>(
       content: entry.content,
     }));
   }
-  Err(ResolveUrlOrFilePathError::TooManyRedirects { url: url.clone() })
+  Err(ResolveUrlOrFilePathErrorKind::TooManyRedirects { url: url.clone() }.into_box())
 }
 
 /// Refreshes the time of the stale cached responses in the url's chain so the
@@ -302,7 +337,7 @@ async fn download_through_cache<TEnvironment: Environment>(
 
     if result.not_modified {
       let Some(entry) = cached else {
-        return Err(ResolveUrlOrFilePathError::NotModifiedWithoutCache { url: current_url });
+        return Err(ResolveUrlOrFilePathErrorKind::NotModifiedWithoutCache { url: current_url }.into_box());
       };
       // the cached response stays current with the headers of the 304 response,
       // and the ones about when the original response was received don't apply
@@ -336,7 +371,7 @@ async fn download_through_cache<TEnvironment: Environment>(
     }));
   }
 
-  Err(ResolveUrlOrFilePathError::TooManyRedirects { url: url.clone() })
+  Err(ResolveUrlOrFilePathErrorKind::TooManyRedirects { url: url.clone() }.into_box())
 }
 
 pub async fn fetch_file_or_url_bytes(url_or_file_path: &PathSource, downloader: &Downloader<impl Environment>) -> Result<Vec<u8>, ResolveUrlOrFilePathError> {
@@ -344,7 +379,7 @@ pub async fn fetch_file_or_url_bytes(url_or_file_path: &PathSource, downloader: 
   match url_or_file_path {
     PathSource::Remote(path_source) => Ok(downloader.download_file_err_404(&path_source.url, DownloadOptions::default()).await?.1.content),
     PathSource::Local(path_source) => Ok(environment.read_file_bytes(&path_source.path)?),
-    PathSource::Npm(_) => Err(ResolveUrlOrFilePathError::CannotFetchNpmSpecifierBytes),
+    PathSource::Npm(_) => Err(ResolveUrlOrFilePathErrorKind::CannotFetchNpmSpecifierBytes.into_box()),
   }
 }
 
@@ -365,7 +400,7 @@ pub fn resolve_url_or_file_path_to_path_source(
       if url.scheme() == "file" {
         match url.to_file_path() {
           Ok(file_path) => return Ok(PathSource::new_local(canonicalize_allowed_path(&file_path, base, environment)?)),
-          Err(()) => return Err(ResolveUrlOrFilePathError::FileUrlConversion(url_or_file_path.to_string())),
+          Err(()) => return Err(ResolveUrlOrFilePathErrorKind::FileUrlConversion(url_or_file_path.to_string()).into_box()),
         }
       }
       return Ok(PathSource::new_remote(url));
@@ -382,7 +417,7 @@ pub fn resolve_url_or_file_path_to_path_source(
         };
         return Ok(PathSource::new_local(path));
       }
-      None => return Err(ResolveUrlOrFilePathError::NoHomeDir),
+      None => return Err(ResolveUrlOrFilePathErrorKind::NoHomeDir.into_box()),
     }
   }
 
@@ -392,7 +427,7 @@ pub fn resolve_url_or_file_path_to_path_source(
       PathSource::new_remote(url)
     }
     PathSource::Local(local_base) => PathSource::new_local(canonicalize_allowed_path(&local_base.path.join(url_or_file_path), base, environment)?),
-    PathSource::Npm(_) => return Err(ResolveUrlOrFilePathError::RelativePathAgainstNpmSpecifier),
+    PathSource::Npm(_) => return Err(ResolveUrlOrFilePathErrorKind::RelativePathAgainstNpmSpecifier.into_box()),
   })
 }
 

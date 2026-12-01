@@ -22,6 +22,7 @@ use crate::environment::DownloadOptions;
 use crate::environment::Environment;
 use crate::utils::Downloader;
 use crate::utils::FileDownloader;
+use dprint_core::plugins::error_to_string;
 
 use super::text::LineIndex;
 
@@ -529,7 +530,7 @@ async fn download_schema<TEnvironment: Environment>(downloader: &Downloader<TEnv
   let parsed_url = match Url::parse(url) {
     Ok(url) => url,
     Err(err) => {
-      log_debug!(environment, "Failed parsing config schema url {}: {:#}", url, err);
+      log_debug!(environment, "Failed parsing config schema url {}: {}", url, error_to_string(&err));
       return None;
     }
   };
@@ -537,12 +538,12 @@ async fn download_schema<TEnvironment: Environment>(downloader: &Downloader<TEnv
     Ok((_, file)) => match serde_json::from_slice::<Value>(&file.content) {
       Ok(value) => Some(Rc::new(value)),
       Err(err) => {
-        log_debug!(environment, "Failed parsing config schema at {}: {:#}", url, err);
+        log_debug!(environment, "Failed parsing config schema at {}: {}", url, error_to_string(&err));
         None
       }
     },
     Err(err) => {
-      log_debug!(environment, "Failed downloading config schema at {}: {:#}", url, err);
+      log_debug!(environment, "Failed downloading config schema at {}: {}", url, error_to_string(&err));
       None
     }
   }

@@ -199,7 +199,7 @@ fn host_format(
     }
     // ignore critical error as we can just continue formatting
     Err(err) => {
-      env.error_text_store = err.to_string();
+      env.error_text_store = dprint_core::plugins::error_to_string(&err);
       2 // error
     }
   }

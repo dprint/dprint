@@ -71,6 +71,7 @@ use deno_tower_lsp::lsp_types::WorkspaceServerCapabilities;
 use dprint_core::async_runtime::FutureExt;
 use dprint_core::async_runtime::JoinHandle;
 use dprint_core::async_runtime::LocalBoxFuture;
+use dprint_core::plugins::error_to_string;
 use dprint_core::plugins::process::start_parent_process_checker_task;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
@@ -649,7 +650,7 @@ impl<TEnvironment: Environment> Backend<TEnvironment> {
         match self.client.apply_edit(new_workspace_edit(uri, version, edits, supports_document_changes)).await {
           Ok(()) => return,
           Err(err) => {
-            let message = format!("Failed applying the edits for '{}': {:#}", uri.as_str(), err);
+            let message = format!("Failed applying the edits for '{}': {}", uri.as_str(), error_to_string(&err));
             log_error!(self.environment, "{}", message);
             self.client.log_error(message);
             None
@@ -687,7 +688,7 @@ impl<TEnvironment: Environment> Backend<TEnvironment> {
     let ranges = match range {
       Some(range) => {
         if let Err(err) = line_index.get_text_range(range) {
-          self.ok_or_log_format_warning::<(), _>(Err(format!("Invalid range for '{}'. {:#}", uri.as_str(), err)));
+          self.log_format_warning(format!("Invalid range for '{}'. {}", uri.as_str(), error_to_string(&err)));
           return None;
         }
         let range = line_index.offset_utf16(range.start)..line_index.offset_utf16(range.end);
@@ -707,7 +708,7 @@ impl<TEnvironment: Environment> Backend<TEnvironment> {
     match self.format_request(request, token).await {
       Ok((outcome, _)) => Some((line_index, outcome)),
       Err(err) => {
-        self.log_format_failure(uri, &format!("{:#}", err));
+        self.log_format_failure(uri, &error_to_string(&err));
         None
       }
     }
@@ -783,16 +784,19 @@ impl<TEnvironment: Environment> Backend<TEnvironment> {
 
   /// Gets the value or otherwise logs to stderr and the client why the format
   /// request does nothing, which the client can't tell from the response.
-  fn ok_or_log_format_warning<T, E: std::fmt::Display>(&self, result: Result<T, E>) -> Option<T> {
+  fn ok_or_log_format_warning<T, E: std::error::Error + 'static>(&self, result: Result<T, E>) -> Option<T> {
     match result {
       Ok(value) => Some(value),
       Err(err) => {
-        let message = format!("{:#}", err);
-        log_warn!(self.environment, "{}", message);
-        self.client.log_warn(message);
+        self.log_format_warning(error_to_string(&err));
         None
       }
     }
+  }
+
+  fn log_format_warning(&self, message: String) {
+    log_warn!(self.environment, "{}", message);
+    self.client.log_warn(message);
   }
 
   /// Gets the text of a config file document for the completion and hover requests.
@@ -800,7 +804,7 @@ impl<TEnvironment: Environment> Backend<TEnvironment> {
     match self.state.lock().documents.get_content(uri) {
       Ok(content) => Some(content),
       Err(err) => {
-        log_warn!(self.environment, "{:#}", err);
+        log_warn!(self.environment, "{}", error_to_string(&err));
         None
       }
     }
@@ -1701,7 +1705,7 @@ fn to_lsp_error(err: WorkspaceError) -> LspError {
   };
   LspError {
     code,
-    message: format!("{:#}", err).into(),
+    message: error_to_string(&err).into(),
     data,
   }
 }

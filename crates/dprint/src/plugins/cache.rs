@@ -1,3 +1,4 @@
+use boxed_error::Boxed;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -59,26 +60,37 @@ use crate::utils::get_sha256_checksum;
 use crate::utils::resolve_url_or_file_path_to_path_source;
 use crate::utils::verify_sha256_checksum;
 
+#[derive(Debug, Boxed)]
+pub struct PluginCacheError(pub Box<PluginCacheErrorKind>);
+
 #[derive(Debug, thiserror::Error)]
-pub enum PluginCacheError {
+pub enum PluginCacheErrorKind {
   #[error(transparent)]
   UntrustedDownload(#[from] UntrustedDownloadError),
   #[error(transparent)]
   AutoInstall(#[from] AutoInstallError),
   #[error(transparent)]
-  Download(Box<DownloadError>),
+  Download(#[from] DownloadError),
   #[error(transparent)]
-  NpmResolution(Box<NpmResolutionError>),
+  NpmResolution(#[from] NpmResolutionError),
   #[error(transparent)]
-  SetupPlugin(Box<SetupPluginError>),
+  SetupPlugin(#[from] SetupPluginError),
   #[error(transparent)]
   WriteMeta(#[from] WritePluginCacheMetaError),
   #[error(transparent)]
   Io(#[from] std::io::Error),
-  #[error("Resolving {specifier}: {err}")]
-  Resolving { specifier: String, err: Box<NpmResolutionError> },
-  #[error("Setting up {display}: {err}")]
-  SettingUp { display: String, err: Box<PluginCacheError> },
+  #[error("Resolving {specifier}")]
+  Resolving {
+    specifier: String,
+    #[source]
+    err: NpmResolutionError,
+  },
+  #[error("Setting up {display}")]
+  SettingUp {
+    display: String,
+    #[source]
+    err: PluginCacheError,
+  },
   #[error("Internal error: resolve_npm_for_add requires a versioned specifier")]
   AddRequiresVersionedSpecifier,
   #[error("Internal error: registry resolve did not compute a checksum")]
@@ -99,40 +111,34 @@ pub enum PluginCacheError {
     the checksum is or if you trust the source, you may specify: {display}@{actual}"
   )]
   MissingChecksum { display: String, actual: String },
-  #[error("Internal error: expected the process plugin's executable to be in the npm cache: {0}")]
-  ExecutableOutsideNpmCache(std::path::StripPrefixError),
+  #[error("Internal error: expected the process plugin's executable to be in the npm cache")]
+  ExecutableOutsideNpmCache(#[source] std::path::StripPrefixError),
   #[error("Internal error: cache key requested for unversioned npm specifier {specifier} — this should have been mapped to a local path.")]
   UnversionedNpmCacheKey { specifier: String },
 }
 
-impl From<DownloadError> for PluginCacheError {
-  fn from(err: DownloadError) -> Self {
-    Self::Download(Box::new(err))
-  }
-}
-
-impl From<NpmResolutionError> for PluginCacheError {
-  fn from(err: NpmResolutionError) -> Self {
-    Self::NpmResolution(Box::new(err))
-  }
-}
-
-impl From<SetupPluginError> for PluginCacheError {
-  fn from(err: SetupPluginError) -> Self {
-    Self::SetupPlugin(Box::new(err))
-  }
-}
-
 impl PluginCacheError {
   pub fn as_untrusted_download(&self) -> Option<&UntrustedDownloadError> {
-    match self {
-      Self::UntrustedDownload(err) => Some(err),
-      Self::Download(err) => err.as_untrusted_download(),
-      Self::NpmResolution(err) => err.as_untrusted_download(),
-      Self::SetupPlugin(err) => err.as_untrusted_download(),
-      Self::Resolving { err, .. } => err.as_untrusted_download(),
-      Self::SettingUp { err, .. } => err.as_untrusted_download(),
-      _ => None,
+    match self.as_kind() {
+      PluginCacheErrorKind::UntrustedDownload(err) => Some(err),
+      PluginCacheErrorKind::Download(err) => err.as_untrusted_download(),
+      PluginCacheErrorKind::NpmResolution(err) => err.as_untrusted_download(),
+      PluginCacheErrorKind::SetupPlugin(err) => err.as_untrusted_download(),
+      PluginCacheErrorKind::Resolving { err, .. } => err.as_untrusted_download(),
+      PluginCacheErrorKind::SettingUp { err, .. } => err.as_untrusted_download(),
+      PluginCacheErrorKind::AutoInstall(_)
+      | PluginCacheErrorKind::WriteMeta(_)
+      | PluginCacheErrorKind::Io(_)
+      | PluginCacheErrorKind::AddRequiresVersionedSpecifier
+      | PluginCacheErrorKind::AddMissingChecksum
+      | PluginCacheErrorKind::AddRequiresRemoteSource
+      | PluginCacheErrorKind::UnknownPluginKind { .. }
+      | PluginCacheErrorKind::ExpectedLocalPathForNodeModules
+      | PluginCacheErrorKind::UnexpectedNpmPlugin
+      | PluginCacheErrorKind::InvalidChecksum(_)
+      | PluginCacheErrorKind::MissingChecksum { .. }
+      | PluginCacheErrorKind::ExecutableOutsideNpmCache(_)
+      | PluginCacheErrorKind::UnversionedNpmCacheKey { .. } => None,
     }
   }
 }
@@ -476,21 +482,24 @@ where
           let config_dir = base_dir.unwrap_or(fallback_dir.as_ref());
           let resolved = npm_resolution::resolve_npm_from_node_modules(&npm_source.specifier, config_dir, self.auto_install, &self.downloader)
             .await
-            .map_err(|err| PluginCacheError::Resolving {
-              specifier: npm_source.specifier.display(),
-              err: Box::new(err),
+            .map_err(|err| {
+              PluginCacheErrorKind::Resolving {
+                specifier: npm_source.specifier.display(),
+                err,
+              }
+              .into_box()
             })?;
           let local_ref = PluginSourceReference {
             path_source: resolved.local_path,
             checksum: None,
           };
-          self
-            .get_local_plugin(&local_ref, resolved.pre_resolved_executable)
-            .await
-            .map_err(|err| PluginCacheError::SettingUp {
+          self.get_local_plugin(&local_ref, resolved.pre_resolved_executable).await.map_err(|err| {
+            PluginCacheErrorKind::SettingUp {
               display: npm_source.specifier.display(),
-              err: Box::new(err),
-            })
+              err,
+            }
+            .into_box()
+          })
         }
       }
     }
@@ -538,9 +547,12 @@ where
         local_stamps: None,
       })
       .await
-      .map_err(|err| PluginCacheError::SettingUp {
-        display: specifier.display(),
-        err: Box::new(err),
+      .map_err(|err| {
+        PluginCacheErrorKind::SettingUp {
+          display: specifier.display(),
+          err,
+        }
+        .into_box()
       })
   }
 
@@ -555,7 +567,10 @@ where
     path_was_explicit: bool,
     base_dir: Option<&CanonicalizedPathBuf>,
   ) -> Result<NpmAddResolution, PluginCacheError> {
-    let version = specifier.version.as_deref().ok_or(PluginCacheError::AddRequiresVersionedSpecifier)?;
+    let version = specifier
+      .version
+      .as_deref()
+      .ok_or(PluginCacheErrorKind::AddRequiresVersionedSpecifier.into_box())?;
     let base_dir_ref = base_dir.map(|d| d.as_ref());
 
     // fast path: a prior add/format cached this version's tarball checksum, so
@@ -591,7 +606,7 @@ where
       &self.downloader,
     )
     .await?;
-    let checksum = resolved.tarball_checksum.clone().ok_or(PluginCacheError::AddMissingChecksum)?;
+    let checksum = resolved.tarball_checksum.clone().ok_or(PluginCacheErrorKind::AddMissingChecksum.into_box())?;
 
     // warm the compiled cache under the resolved path's key so the first
     // `dprint fmt` is a hit (the key ignores the checksum, so writing it to
@@ -614,9 +629,12 @@ where
           local_stamps: None,
         })
         .await
-        .map_err(|err| PluginCacheError::SettingUp {
-          display: specifier.display(),
-          err: Box::new(err),
+        .map_err(|err| {
+          PluginCacheErrorKind::SettingUp {
+            display: specifier.display(),
+            err,
+          }
+          .into_box()
         })?;
     }
 
@@ -633,10 +651,13 @@ where
   pub async fn resolve_remote_for_add(&self, source_reference: &PluginSourceReference) -> Result<String, PluginCacheError> {
     let remote = match &source_reference.path_source {
       PathSource::Remote(remote) => remote,
-      _ => return Err(PluginCacheError::AddRequiresRemoteSource),
+      _ => return Err(PluginCacheErrorKind::AddRequiresRemoteSource.into_box()),
     };
-    let plugin_kind = source_reference.plugin_kind().ok_or_else(|| PluginCacheError::UnknownPluginKind {
-      display: source_reference.display(),
+    let plugin_kind = source_reference.plugin_kind().ok_or_else(|| {
+      PluginCacheErrorKind::UnknownPluginKind {
+        display: source_reference.display(),
+      }
+      .into_box()
     })?;
     let (resolved_url, file) = self.downloader.download_file_err_404(&remote.url, DownloadOptions::default()).await?;
     let file_bytes = file.content;
@@ -655,9 +676,12 @@ where
           local_stamps: None,
         })
         .await
-        .map_err(|err| PluginCacheError::SettingUp {
-          display: source_reference.display(),
-          err: Box::new(err),
+        .map_err(|err| {
+          PluginCacheErrorKind::SettingUp {
+            display: source_reference.display(),
+            err,
+          }
+          .into_box()
         })?;
     }
 
@@ -673,7 +697,7 @@ where
     let local_path = source_reference
       .path_source
       .maybe_local_path()
-      .ok_or(PluginCacheError::ExpectedLocalPathForNodeModules)?
+      .ok_or(PluginCacheErrorKind::ExpectedLocalPathForNodeModules.into_box())?
       .clone();
 
     let executable_path = pre_resolved_executable.as_ref().map(|executable| executable.executable_path.as_path());
@@ -686,8 +710,11 @@ where
     // caught next run (the stored stamp predates the bytes we compile).
     let primary_stamp = self.stamp_for(&local_path);
     let file_bytes = self.environment.read_file_bytes(&local_path)?;
-    let plugin_kind = source_reference.plugin_kind().ok_or_else(|| PluginCacheError::UnknownPluginKind {
-      display: source_reference.display(),
+    let plugin_kind = source_reference.plugin_kind().ok_or_else(|| {
+      PluginCacheErrorKind::UnknownPluginKind {
+        display: source_reference.display(),
+      }
+      .into_box()
     })?;
 
     // for a process plugin, `build_local_stamps` also stamps its per-platform
@@ -736,7 +763,7 @@ where
         let bytes = self.environment.read_file_bytes(&local.path)?;
         (bytes, source_reference.path_source.clone())
       }
-      PathSource::Npm(_) => return Err(PluginCacheError::UnexpectedNpmPlugin),
+      PathSource::Npm(_) => return Err(PluginCacheErrorKind::UnexpectedNpmPlugin.into_box()),
     };
 
     self
@@ -770,20 +797,26 @@ where
       resolved_source,
       primary_stamp,
     } = options;
-    let plugin_kind = source_reference.plugin_kind().ok_or_else(|| PluginCacheError::UnknownPluginKind {
-      display: source_reference.display(),
+    let plugin_kind = source_reference.plugin_kind().ok_or_else(|| {
+      PluginCacheErrorKind::UnknownPluginKind {
+        display: source_reference.display(),
+      }
+      .into_box()
     })?;
 
     // check checksum only if provided (not required for Wasm plugins)
     if let Some(checksum) = &source_reference.checksum {
       if let Err(err) = verify_sha256_checksum(&file_bytes, checksum) {
-        return Err(PluginCacheError::InvalidChecksum(err));
+        return Err(PluginCacheErrorKind::InvalidChecksum(err).into_box());
       }
     } else if plugin_kind != PluginKind::Wasm {
-      return Err(PluginCacheError::MissingChecksum {
-        display: source_reference.path_source.display(),
-        actual: get_sha256_checksum(&file_bytes),
-      });
+      return Err(
+        PluginCacheErrorKind::MissingChecksum {
+          display: source_reference.path_source.display(),
+          actual: get_sha256_checksum(&file_bytes),
+        }
+        .into_box(),
+      );
     }
 
     // a local source never redirects, so resolved_source == the stamped source;
@@ -859,7 +892,7 @@ where
           let sub_path = executable
             .executable_path
             .strip_prefix(npm_cache_dir(&self.environment))
-            .map_err(PluginCacheError::ExecutableOutsideNpmCache)?;
+            .map_err(|err| PluginCacheErrorKind::ExecutableOutsideNpmCache(err).into_box())?;
           npm_executable_sub_path = Some(sub_path.to_string_lossy().into_owned());
           npm_executable_checksum = Some(tarball_checksum.clone());
         }
@@ -1119,9 +1152,12 @@ where
         // single package can ship plugin.wasm and plugin.json) so distinct
         // specifiers don't share an entry.
         let Some(version) = npm_source.specifier.version.as_deref() else {
-          return Err(PluginCacheError::UnversionedNpmCacheKey {
-            specifier: npm_source.specifier.display(),
-          });
+          return Err(
+            PluginCacheErrorKind::UnversionedNpmCacheKey {
+              specifier: npm_source.specifier.display(),
+            }
+            .into_box(),
+          );
         };
         let start_dir = npm_source.base_dir.as_ref().map(|d| d.as_ref());
         let registry = self.resolve_registry_url(&npm_source.specifier.name, start_dir)?;
@@ -1796,7 +1832,7 @@ mod test {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
-    let chained = format!("{err:#}");
+    let chained = dprint_core::plugins::error_to_string(&err);
     assert!(chained.contains("Resolving npm:nope"), "expected npm-spec context, got: {chained}");
     assert!(chained.contains("Could not find nope in node_modules"), "got: {chained}");
     Ok(())
@@ -1826,7 +1862,7 @@ mod test {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
-    let chained = format!("{err:#}");
+    let chained = dprint_core::plugins::error_to_string(&err);
     assert!(chained.contains("Could not find plugin.wasm"), "got: {chained}");
     Ok(())
   }
@@ -1852,7 +1888,7 @@ mod test {
         };
         match plugin_cache.get_plugin_cache_item(&plugin_source).await {
           Ok(_) => panic!("expected an error"),
-          Err(err) => format!("{err:#}"),
+          Err(err) => dprint_core::plugins::error_to_string(&err),
         }
       }
     };

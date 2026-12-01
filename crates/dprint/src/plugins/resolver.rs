@@ -2,6 +2,7 @@ use dprint_core::async_runtime::future;
 use dprint_core::communication::IdGenerator;
 use dprint_core::plugins::FileMatchingInfo;
 use dprint_core::plugins::FormatConfigId;
+use dprint_core::plugins::error_to_string;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -36,17 +37,29 @@ pub enum ResolvePluginError {
     "Cannot reload plugin {display} because {AUTO_INSTALL_ENV_VAR_NAME} prevents installing it automatically. Run `dprint install --reload` to reload it."
   )]
   CannotReloadAutoInstall { display: String },
-  #[error("Cannot reload plugin {display}: {err}")]
-  CannotReloadHostNotAllowed { display: String, err: HostNotAllowedError },
-  #[error("Error forgetting plugin {display} from the cache to reload it: {err}")]
-  ForgetForReload { display: String, err: Box<PluginCacheError> },
-  #[error("Error resolving plugin {display}: {err}")]
-  ResolvePlugin { display: String, err: Box<CreatePluginError> },
-  #[error("Error resolving plugin {display} and forgetting from cache: {err}\n{forget_err}")]
+  #[error("Cannot reload plugin {display}")]
+  CannotReloadHostNotAllowed {
+    display: String,
+    #[source]
+    err: HostNotAllowedError,
+  },
+  #[error("Error forgetting plugin {display} from the cache to reload it")]
+  ForgetForReload {
+    display: String,
+    #[source]
+    err: PluginCacheError,
+  },
+  #[error("Error resolving plugin {display}")]
+  ResolvePlugin {
+    display: String,
+    #[source]
+    err: Box<CreatePluginError>,
+  },
+  #[error("Error resolving plugin {display} and forgetting from cache: {}\n{}", error_to_string(err.as_ref()), error_to_string(forget_err))]
   ResolveAndForget {
     display: String,
     err: Box<CreatePluginError>,
-    forget_err: Box<PluginCacheError>,
+    forget_err: PluginCacheError,
   },
 }
 
@@ -331,7 +344,7 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
             .await
             .map_err(|err| ResolvePluginError::ForgetForReload {
               display: plugin_reference.display(),
-              err: Box::new(err),
+              err,
             })?;
         }
         match create_plugin(&self.plugin_cache, self.environment.clone(), &plugin_reference, &self.wasm_module_creator).await {
@@ -353,7 +366,7 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
                 return Err(ResolvePluginError::ResolveAndForget {
                   display: plugin_reference.display(),
                   err: Box::new(err),
-                  forget_err: Box::new(inner_err),
+                  forget_err: inner_err,
                 });
               }
             }
@@ -506,7 +519,7 @@ mod test {
         ));
         let err = resolver.resolve_plugins(vec![reference]).await.err().unwrap();
         assert_eq!(
-          format!("{:#}", err),
+          dprint_core::plugins::error_to_string(&err),
           format!("Error resolving plugin {url}: The plugin is not installed and DPRINT_AUTO_INSTALL prevents installing it automatically. Run `dprint install` to install it.")
         );
         assert_eq!(environment.remote_file_request_count(url), 0);

@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::environment::Environment;
+use dprint_core::plugins::error_to_string;
 
 use super::Settings;
 use super::SettingsError;
@@ -87,8 +88,8 @@ pub fn read_init_preferences(environment: &impl Environment) -> InitPreferences 
       Err(err) => {
         log_warn!(
           environment,
-          "Ignoring the preferences in the settings because they couldn't be parsed: {:#}",
-          err
+          "Ignoring the preferences in the settings because they couldn't be parsed: {}",
+          error_to_string(&err)
         );
         Default::default()
       }
@@ -96,7 +97,11 @@ pub fn read_init_preferences(environment: &impl Environment) -> InitPreferences 
     // they're copied to the settings file the next time they're written
     Ok(_) => read_legacy_init_preferences(environment),
     Err(err) => {
-      log_warn!(environment, "Ignoring the preferences because of a problem reading the settings: {:#}", err);
+      log_warn!(
+        environment,
+        "Ignoring the preferences because of a problem reading the settings: {}",
+        error_to_string(&err)
+      );
       Default::default()
     }
   }
@@ -120,8 +125,8 @@ pub fn write_init_preferences(environment: &impl Environment, preferences: &Init
   {
     log_warn!(
       environment,
-      "Not saving the preferences because the ones in the settings couldn't be parsed, which may be from a newer version of dprint: {:#}",
-      err
+      "Not saving the preferences because the ones in the settings couldn't be parsed, which may be from a newer version of dprint: {}",
+      error_to_string(&err)
     );
     return Ok(None);
   }

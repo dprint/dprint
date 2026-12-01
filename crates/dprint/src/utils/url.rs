@@ -3,6 +3,7 @@ use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
+use boxed_error::Boxed;
 use deno_terminal::colors;
 use parking_lot::Mutex;
 use thiserror::Error;
@@ -20,6 +21,7 @@ use super::logging::ProgressBarStyle;
 use super::logging::ProgressBarsCell;
 use crate::environment::DownloadOptions;
 use crate::environment::DownloadedFile;
+use dprint_core::plugins::error_to_string;
 
 const MAX_RETRIES: u8 = 2;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -62,7 +64,14 @@ impl RealUrlDownloader {
         Err(err) if err.is_too_large() => return Err(err),
         Err(err) => {
           if retry_count < max_retries {
-            log_debug!(self.logger, "Error downloading {} ({}/{}): {:#}", url, retry_count, max_retries, err);
+            log_debug!(
+              self.logger,
+              "Error downloading {} ({}/{}): {}",
+              url,
+              retry_count,
+              max_retries,
+              error_to_string(&err)
+            );
           }
           last_error = Some(err);
         }
@@ -83,7 +92,7 @@ impl RealUrlDownloader {
 
   async fn get_client(&self, url: &Url, proxy: Option<&str>) -> Result<ClientWithProxy, DownloadError> {
     if !matches!(url.scheme(), "https" | "http") {
-      return Err(DownloadError::NotImplementedScheme { url: url.clone() });
+      return Err(DownloadErrorKind::NotImplementedScheme { url: url.clone() }.into_box());
     }
     let proxy = proxy.map(|proxy| proxy.to_string());
     // creating a client is expensive because it loads the certificates
@@ -121,10 +130,13 @@ impl RealUrlDownloader {
     let mut resp = match client.client.execute(request).await {
       Ok(resp) => resp,
       Err(err) => {
-        return Err(DownloadError::RequestFailed {
-          url: url.clone(),
-          message: get_request_error_message(url, &err, client.proxy.as_deref()),
-        });
+        return Err(
+          DownloadErrorKind::RequestFailed {
+            url: url.clone(),
+            message: get_request_error_message(url, &err, client.proxy.as_deref()),
+          }
+          .into_box(),
+        );
       }
     };
 
@@ -159,10 +171,13 @@ impl RealUrlDownloader {
     }
     if status.is_redirection() {
       if !headers.contains_key("location") {
-        return Err(DownloadError::RedirectMissingLocation {
-          url: url.clone(),
-          status: status.as_u16(),
-        });
+        return Err(
+          DownloadErrorKind::RedirectMissingLocation {
+            url: url.clone(),
+            status: status.as_u16(),
+          }
+          .into_box(),
+        );
       }
       return Ok(Some(DownloadedFile {
         headers,
@@ -171,11 +186,14 @@ impl RealUrlDownloader {
       }));
     }
     if !status.is_success() {
-      return Err(DownloadError::HttpStatus {
-        url: url.clone(),
-        status: status.as_u16(),
-        reason: status.canonical_reason(),
-      });
+      return Err(
+        DownloadErrorKind::HttpStatus {
+          url: url.clone(),
+          status: status.as_u16(),
+          reason: status.canonical_reason(),
+        }
+        .into_box(),
+      );
     }
 
     let total_size = headers.get("content-length").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
@@ -208,10 +226,13 @@ impl RealUrlDownloader {
         }
         Ok(None) => break,
         Err(err) => {
-          return Err(DownloadError::RequestFailed {
-            url: url.clone(),
-            message: get_request_error_message(url, &err, client.proxy.as_deref()),
-          });
+          return Err(
+            DownloadErrorKind::RequestFailed {
+              url: url.clone(),
+              message: get_request_error_message(url, &err, client.proxy.as_deref()),
+            }
+            .into_box(),
+          );
         }
       }
     }
@@ -228,10 +249,13 @@ impl RealUrlDownloader {
         Ok(Some(content)) => content,
         Ok(None) => return Err(too_large_error().into()),
         Err(err) => {
-          return Err(DownloadError::GzipDecompress {
-            url: url.clone(),
-            message: err.to_string(),
-          });
+          return Err(
+            DownloadErrorKind::GzipDecompress {
+              url: url.clone(),
+              message: err.to_string(),
+            }
+            .into_box(),
+          );
         }
       };
       // these described the compressed content
@@ -261,8 +285,11 @@ pub struct DownloadTooLargeError {
   pub max_size: usize,
 }
 
+#[derive(Debug, Clone, Boxed)]
+pub struct DownloadError(pub Box<DownloadErrorKind>);
+
 #[derive(Debug, Clone, Error)]
-pub enum DownloadError {
+pub enum DownloadErrorKind {
   #[error(transparent)]
   HostNotAllowed(#[from] HostNotAllowedError),
   #[error(transparent)]
@@ -306,48 +333,87 @@ pub enum DownloadError {
 
 impl DownloadError {
   pub fn is_host_not_allowed(&self) -> bool {
-    matches!(self, DownloadError::HostNotAllowed(_))
+    match self.as_kind() {
+      DownloadErrorKind::HostNotAllowed(_) => true,
+      DownloadErrorKind::UntrustedDownload(_)
+      | DownloadErrorKind::TooLarge(_)
+      | DownloadErrorKind::NotFound { .. }
+      | DownloadErrorKind::TooManyRedirects { .. }
+      | DownloadErrorKind::UrlParse(_)
+      | DownloadErrorKind::NotImplementedScheme { .. }
+      | DownloadErrorKind::RequestFailed { .. }
+      | DownloadErrorKind::RedirectMissingLocation { .. }
+      | DownloadErrorKind::HttpStatus { .. }
+      | DownloadErrorKind::GzipDecompress { .. }
+      | DownloadErrorKind::InvalidProxy(_)
+      | DownloadErrorKind::RootCertStore(_)
+      | DownloadErrorKind::TlsVerifier(_)
+      | DownloadErrorKind::Reqwest(_)
+      | DownloadErrorKind::InvalidHeaderValue(_)
+      | DownloadErrorKind::TryReserve(_)
+      | DownloadErrorKind::Join(_) => false,
+      #[cfg(test)]
+      DownloadErrorKind::Test(_) => false,
+    }
   }
 
   pub fn as_untrusted_download(&self) -> Option<&UntrustedDownloadError> {
-    match self {
-      DownloadError::UntrustedDownload(err) => Some(err),
-      _ => None,
+    match self.as_kind() {
+      DownloadErrorKind::UntrustedDownload(err) => Some(err),
+      DownloadErrorKind::HostNotAllowed(_)
+      | DownloadErrorKind::TooLarge(_)
+      | DownloadErrorKind::NotFound { .. }
+      | DownloadErrorKind::TooManyRedirects { .. }
+      | DownloadErrorKind::UrlParse(_)
+      | DownloadErrorKind::NotImplementedScheme { .. }
+      | DownloadErrorKind::RequestFailed { .. }
+      | DownloadErrorKind::RedirectMissingLocation { .. }
+      | DownloadErrorKind::HttpStatus { .. }
+      | DownloadErrorKind::GzipDecompress { .. }
+      | DownloadErrorKind::InvalidProxy(_)
+      | DownloadErrorKind::RootCertStore(_)
+      | DownloadErrorKind::TlsVerifier(_)
+      | DownloadErrorKind::Reqwest(_)
+      | DownloadErrorKind::InvalidHeaderValue(_)
+      | DownloadErrorKind::TryReserve(_)
+      | DownloadErrorKind::Join(_) => None,
+      #[cfg(test)]
+      DownloadErrorKind::Test(_) => None,
     }
   }
 
   pub fn is_too_large(&self) -> bool {
-    matches!(self, DownloadError::TooLarge(_))
+    matches!(self.as_kind(), DownloadErrorKind::TooLarge(_))
   }
 }
 
 impl From<rustls::server::VerifierBuilderError> for DownloadError {
   fn from(err: rustls::server::VerifierBuilderError) -> Self {
-    DownloadError::TlsVerifier(Arc::new(err))
+    DownloadErrorKind::TlsVerifier(Arc::new(err)).into_box()
   }
 }
 
 impl From<reqwest::Error> for DownloadError {
   fn from(err: reqwest::Error) -> Self {
-    DownloadError::Reqwest(Arc::new(err))
+    DownloadErrorKind::Reqwest(Arc::new(err)).into_box()
   }
 }
 
 impl From<reqwest::header::InvalidHeaderValue> for DownloadError {
   fn from(err: reqwest::header::InvalidHeaderValue) -> Self {
-    DownloadError::InvalidHeaderValue(Arc::new(err))
+    DownloadErrorKind::InvalidHeaderValue(Arc::new(err)).into_box()
   }
 }
 
 impl From<std::collections::TryReserveError> for DownloadError {
   fn from(err: std::collections::TryReserveError) -> Self {
-    DownloadError::TryReserve(Arc::new(err))
+    DownloadErrorKind::TryReserve(Arc::new(err)).into_box()
   }
 }
 
 impl From<tokio::task::JoinError> for DownloadError {
   fn from(err: tokio::task::JoinError) -> Self {
-    DownloadError::Join(Arc::new(err))
+    DownloadErrorKind::Join(Arc::new(err)).into_box()
   }
 }
 

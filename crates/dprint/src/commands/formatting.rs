@@ -3,6 +3,7 @@ use dprint_core::communication::AtomicFlag;
 use dprint_core::plugins::FormatError;
 use dprint_core::plugins::HostFormatRequest;
 use dprint_core::plugins::NullCancellationToken;
+use dprint_core::plugins::error_to_string;
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::borrow::Cow;
@@ -368,9 +369,9 @@ fn output_difference(options: OutputDifferenceOptions, environment: &impl Enviro
     Err(err) => {
       log_warn!(
         environment,
-        "Failed outputting difference for {}. Could not get original text as utf-8. {:#}",
+        "Failed outputting difference for {}. Could not get original text as utf-8. {}",
         file_path.display(),
-        err
+        error_to_string(&err)
       );
       return;
     }
@@ -380,9 +381,9 @@ fn output_difference(options: OutputDifferenceOptions, environment: &impl Enviro
     Err(err) => {
       log_warn!(
         environment,
-        "Failed outputting difference for {}. Coult not get formatted text as utf-8. {:#}",
+        "Failed outputting difference for {}. Coult not get formatted text as utf-8. {}",
         file_path.display(),
-        err
+        error_to_string(&err)
       );
       return;
     }

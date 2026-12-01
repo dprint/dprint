@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use dprint_core::async_runtime::FutureExt;
 use dprint_core::async_runtime::future;
+use dprint_core::plugins::error_to_string;
 use dprint_core::plugins::wasm::{self};
 use jsonc_parser::cst::CstInputValue;
 use jsonc_parser::cst::CstRootNode;
@@ -758,8 +759,8 @@ async fn edit_plugin_choices(
             .loaded
             .entry(index, plugin, source.age_cutoff, downloader)
             .await
-            .map_err(|err| format!("{:#}", err))?;
-          let mut options = source.loader.load(&plugin_entry).await.map_err(|err| format!("{:#}", err))?;
+            .map_err(|err| error_to_string(&err))?;
+          let mut options = source.loader.load(&plugin_entry).await.map_err(|err| error_to_string(&err))?;
           source.loaded.options.borrow_mut().insert(index, options.clone());
           apply_config_to_settings_options(&mut options, &config);
           Ok(options)
@@ -871,9 +872,9 @@ async fn resolve_plugin_entry(
     Some(Err(err)) => {
       log_warn!(
         environment,
-        "Failed resolving the npm package for {}. Using its url instead. {:#}",
+        "Failed resolving the npm package for {}. Using its url instead. {}",
         plugin.name,
-        err
+        error_to_string(&err)
       );
       Ok(plugin.full_url_no_wasm_checksum())
     }

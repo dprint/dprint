@@ -23,6 +23,7 @@ use crate::environment::FileLock;
 use crate::environment::PathKind;
 use crate::utils::fs::DirEntry;
 use crate::utils::fs::collect_dir_entries;
+use dprint_core::plugins::error_to_string;
 
 /// How long a session file is kept after it was last written by the wall
 /// clock, which is only for the ones a server didn't delete (ex. it crashed
@@ -325,7 +326,7 @@ impl SessionFile {
       Ok(()) => true,
       Err(SessionLockError::InUse) => false,
       Err(SessionLockError::Failed(err)) => {
-        log_debug!(environment, "Failed locking {}: {:#}", self.lock_path.display(), err);
+        log_debug!(environment, "Failed locking {}: {}", self.lock_path.display(), error_to_string(&err));
         false
       }
     }
@@ -353,7 +354,7 @@ impl SessionFile {
     let text = match environment.maybe_read_file(&self.file_path) {
       Ok(text) => text?,
       Err(err) => {
-        log_warn!(environment, "Failed reading {}: {:#}", self.file_path.display(), err);
+        log_warn!(environment, "Failed reading {}: {}", self.file_path.display(), error_to_string(&err));
         return None;
       }
     };
@@ -408,7 +409,12 @@ impl SessionFile {
       state,
     }) {
       Ok(text) => text,
-      Err(err) => return self.forget_failed_write(environment, format!("Failed serializing what was decided for the session: {:#}", err)),
+      Err(err) => {
+        return self.forget_failed_write(
+          environment,
+          format!("Failed serializing what was decided for the session: {}", error_to_string(&err)),
+        );
+      }
     };
     if !force && !self.write_failed.get() && self.last_text.borrow().as_deref() == Some(text.as_str()) {
       return Ok(());
@@ -431,7 +437,7 @@ impl SessionFile {
         self.write_failed.set(false);
         Ok(())
       }
-      Err(err) => self.forget_failed_write(environment, format!("Failed writing {}: {:#}", self.file_path.display(), err)),
+      Err(err) => self.forget_failed_write(environment, format!("Failed writing {}: {}", self.file_path.display(), error_to_string(&err))),
     }
   }
 
@@ -615,7 +621,7 @@ fn remove_unless_locked(environment: &impl Environment, lock_path: &Path, file_p
       drop(lock);
     }
     Ok(None) => {}
-    Err(err) => log_debug!(environment, "Failed locking {}: {:#}", lock_path.display(), err),
+    Err(err) => log_debug!(environment, "Failed locking {}: {}", lock_path.display(), error_to_string(&err)),
   }
 }
 
@@ -625,7 +631,7 @@ fn remove_session_dir_file(environment: &impl Environment, file_path: &Path) {
   if let Err(err) = environment.remove_file(file_path)
     && err.kind() != std::io::ErrorKind::NotFound
   {
-    log_debug!(environment, "Failed deleting {}: {:#}", file_path.display(), err);
+    log_debug!(environment, "Failed deleting {}: {}", file_path.display(), error_to_string(&err));
   }
 }
 

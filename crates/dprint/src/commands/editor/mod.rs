@@ -5,6 +5,7 @@ use dprint_core::communication::RcIdStore;
 use dprint_core::communication::SingleThreadMessageWriter;
 use dprint_core::plugins::FormatError;
 use dprint_core::plugins::HostFormatRequest;
+use dprint_core::plugins::error_to_string;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
@@ -199,7 +200,7 @@ impl<'a, TEnvironment: Environment> EditorService<'a, TEnvironment> {
             return;
           }
           Err(err) => {
-            log_error!(environment, "Editor service failed reading from stdin: {:#}", err);
+            log_error!(environment, "Editor service failed reading from stdin: {}", error_to_string(&err));
             return;
           }
         };
@@ -294,7 +295,7 @@ impl<'a, TEnvironment: Environment> EditorService<'a, TEnvironment> {
     {
       // respond with the error instead of exiting so the editor can
       // show it and the config file can be fixed without a restart
-      send_error_response(&self.context, message_id, err);
+      send_error_response(&self.context, message_id, error_to_string(&err));
       return;
     }
     let request = HostFormatRequest {
@@ -311,7 +312,11 @@ impl<'a, TEnvironment: Environment> EditorService<'a, TEnvironment> {
         match serde_json::from_slice(&body.override_config) {
           Ok(config) => config,
           Err(err) => {
-            send_error_response(&self.context, message_id, format_args!("Error deserializing override config. {:#}", err));
+            send_error_response(
+              &self.context,
+              message_id,
+              format_args!("Error deserializing override config. {}", error_to_string(&err)),
+            );
             return;
           }
         }
@@ -386,15 +391,15 @@ impl<'a, TEnvironment: Environment> EditorService<'a, TEnvironment> {
   }
 }
 
-fn handle_message<E: std::fmt::Display>(context: &EditorContext, original_message_id: u32, action: impl FnOnce() -> Result<EditorMessageBody, E>) {
+fn handle_message<E: std::error::Error + 'static>(context: &EditorContext, original_message_id: u32, action: impl FnOnce() -> Result<EditorMessageBody, E>) {
   match action() {
     Ok(body) => send_response_body(context, body),
-    Err(err) => send_error_response(context, original_message_id, err),
+    Err(err) => send_error_response(context, original_message_id, error_to_string(&err)),
   };
 }
 
 fn send_error_response(context: &EditorContext, original_message_id: u32, err: impl std::fmt::Display) {
-  let body = EditorMessageBody::Error(original_message_id, format!("{:#}", err).into_bytes());
+  let body = EditorMessageBody::Error(original_message_id, err.to_string().into_bytes());
   send_response_body(context, body)
 }
 
@@ -1259,7 +1264,7 @@ mod test {
           // start and end past the end of the text
           assert_eq!(format_range(50..100).await, format_range(7..7).await);
           // start after the end
-          assert_eq!(format_range(5..2).await, format_range(2..2).await);
+          assert_eq!(format_range(std::ops::Range { start: 5, end: 2 }).await, format_range(2..2).await);
           // the whole text once clamped
           assert_eq!(format_range(0..100).await, "testing_formatted");
 
