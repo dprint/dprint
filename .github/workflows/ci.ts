@@ -611,8 +611,12 @@ const testKnownPluginsJob = job("test_known_plugins", {
 // The installer is left out since installers want the dprint executable.
 //
 // IMPORTANT: `dprint upgrade` requires this, so released versions can't upgrade
-// when the name of the bundle, this workflow's file name (it's in the signing
-// identity), or the format of the tag changes (see release_verification.rs).
+// when the name of the bundle or the format of the tag changes, or when this
+// isn't run by pushing the tag on a GitHub-hosted runner. The name of this
+// workflow may change. (see release_verification.rs)
+//
+// For the same reason, don't give a job with `id-token: write` that runs other
+// code (ex. builds dependencies) a trigger of pushing a tag.
 const createPackslip = step({
   name: "Create packslip",
   id: "packslip",

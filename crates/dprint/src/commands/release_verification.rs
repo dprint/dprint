@@ -2,9 +2,10 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 use serde::Deserialize;
-use sigstore_verify::IdentityMatcher;
+use sigstore_verify::SubjectAltName;
 use sigstore_verify::VerificationPolicy;
 use sigstore_verify::Verifier;
+use sigstore_verify::crypto::FulcioCiClaims;
 use sigstore_verify::trust_root::SIGSTORE_PRODUCTION_TRUSTED_ROOT;
 use sigstore_verify::trust_root::TrustedRoot;
 use sigstore_verify::types::Bundle;
@@ -17,11 +18,14 @@ use crate::utils::get_sha256_checksum;
 pub const RELEASE_BUNDLE_FILE_NAME: &str = "packslip.sigstore.json";
 
 const ISSUER: &str = "https://token.actions.githubusercontent.com";
+/// GitHub's id of the repository, which another repository never has.
+const REPOSITORY_ID: &str = "192136193";
+const WORKFLOWS_URL: &str = "https://github.com/dprint/dprint/.github/workflows/";
 const STATEMENT_TYPE: &str = "https://in-toto.io/Statement/v1";
 const PREDICATE_TYPE: &str = "https://packslip.dev/release/v1";
 const PROJECT: &str = "github.com/dprint/dprint";
 
-/// Verifies that the file was released by dprint's release workflow as the
+/// Verifies that the file was released by dprint's repository as the
 /// file with the provided name in the provided version.
 ///
 /// The roots of trust are compiled into the executable, so nothing that's
@@ -40,14 +44,57 @@ fn verify_release_checksum(bundle: &[u8], version: &str, file_name: &str, checks
 fn verify_signature(bundle: &Bundle, version: &str, checksum: &str) -> Result<()> {
   ring_provider::ensure_installed();
   let trusted_root = TrustedRoot::from_json(SIGSTORE_PRODUCTION_TRUSTED_ROOT)?;
-  // IMPORTANT: The tag is part of the identity, so the bundle of another release
-  // isn't accepted for this version.
-  let identity = format!("https://github.com/dprint/dprint/.github/workflows/ci.generated.yml@refs/tags/{}", version);
-  let policy = VerificationPolicy::new(IdentityMatcher::Uri(identity), ISSUER);
+  // the rest of who signed it is verified by `verify_signer`
+  let policy = VerificationPolicy::any_identity().require_issuer(ISSUER);
   let result = Verifier::new(&trusted_root)?.verify(Sha256Hash::from_hex(checksum)?, bundle, &policy)?;
   // the policy requires all these, but ensure an update of the crate never changes that
   if !result.certificate_verified() || !result.sct_verified() || !result.tlog_verified() || !result.identity_policy_checked() {
     bail!("The signature was not completely verified.");
+  }
+  let (Some(identity), Some(certificate)) = (result.identity(), result.certificate()) else {
+    bail!("The signature does not have an identity.");
+  };
+  verify_signer(identity, &certificate.ci_claims, version)
+}
+
+/// Verifies that it was signed by a workflow in dprint's repository which was
+/// run by pushing the version's tag.
+///
+/// Which workflow isn't checked so that it can be renamed. That wouldn't prevent
+/// much because whoever pushes a tag chooses what the workflows at that tag do.
+fn verify_signer(identity: &SubjectAltName, claims: &FulcioCiClaims, version: &str) -> Result<()> {
+  // IMPORTANT: The tag is checked so that the bundle of another release isn't
+  // accepted for this version.
+  let tag_ref = format!("refs/tags/{}", version);
+  // this is the workflow the job is in, so it's not a reusable one of another repository
+  let workflow_name = match identity {
+    SubjectAltName::Uri(uri) => uri
+      .strip_prefix(WORKFLOWS_URL)
+      .and_then(|text| text.strip_suffix(&tag_ref))
+      .and_then(|text| text.strip_suffix('@')),
+    _ => None,
+  };
+  if !workflow_name.is_some_and(|name| !name.is_empty() && !name.contains(['/', '@'])) {
+    bail!("Unexpected identity {:?} for version {}.", identity.as_str(), version);
+  }
+  let expected_claims = [
+    // another repository could call a reusable workflow of this one
+    ("repository", &claims.source_repository_identifier, REPOSITORY_ID),
+    ("ref", &claims.source_repository_ref, tag_ref.as_str()),
+    // IMPORTANT: The workflows that publish packages are able to sign and run the
+    // code of dependencies, but aren't run by a push.
+    ("trigger", &claims.build_trigger, "push"),
+    ("runner", &claims.runner_environment, "github-hosted"),
+  ];
+  for (name, actual, expected) in expected_claims {
+    if actual.as_deref() != Some(expected) {
+      bail!(
+        "Unexpected {} {:?} in the identity. Expected {:?}.",
+        name,
+        actual.as_deref().unwrap_or_default(),
+        expected
+      );
+    }
   }
   Ok(())
 }
@@ -215,6 +262,58 @@ mod test {
     for version in ["0.65.1", "0.64.0", "0.65.0-alpha", "0.65", ""] {
       let err = verify_release_checksum(BUNDLE.as_bytes(), version, FILE_NAME, CHECKSUM).unwrap_err();
       assert!(format!("{:#}", err).contains("identity"), "{:#}", err);
+    }
+  }
+
+  #[test]
+  fn verifies_signer() {
+    const IDENTITY: &str = "https://github.com/dprint/dprint/.github/workflows/ci.generated.yml@refs/tags/0.65.0";
+    let claims = || {
+      let mut claims = FulcioCiClaims::default();
+      claims.source_repository_identifier = Some("192136193".to_string());
+      claims.source_repository_ref = Some("refs/tags/0.65.0".to_string());
+      claims.build_trigger = Some("push".to_string());
+      claims.runner_environment = Some("github-hosted".to_string());
+      claims
+    };
+    let verify = |identity: &str| verify_signer(&SubjectAltName::Uri(identity.to_string()), &claims(), VERSION);
+    verify(IDENTITY).unwrap();
+    // the workflow may be renamed
+    verify("https://github.com/dprint/dprint/.github/workflows/release.yml@refs/tags/0.65.0").unwrap();
+    for identity in [
+      "",
+      "https://github.com/dprint/dprint/.github/workflows/@refs/tags/0.65.0",
+      "https://github.com/dprint/dprint/.github/workflows/ci.yml",
+      "https://github.com/dprint/dprint/.github/workflows/ci.ymlrefs/tags/0.65.0",
+      "https://github.com/dprint/dprint/.github/workflows/ci.yml@refs/tags/0.65.1",
+      "https://github.com/dprint/dprint/.github/workflows/ci.yml@refs/tags/0.65.0-alpha",
+      "https://github.com/dprint/dprint/.github/workflows/ci.yml@refs/heads/0.65.0",
+      "https://github.com/dprint/dprint/.github/workflows/ci.yml@refs/heads/a@refs/tags/0.65.0",
+      "https://github.com/dprint/dprint/.github/workflows/dir/ci.yml@refs/tags/0.65.0",
+      "https://github.com/dprint/other/.github/workflows/ci.yml@refs/tags/0.65.0",
+      "https://github.com/other/dprint/.github/workflows/ci.yml@refs/tags/0.65.0",
+      "https://example.com/dprint/dprint/.github/workflows/ci.yml@refs/tags/0.65.0",
+    ] {
+      let err = verify(identity).unwrap_err().to_string();
+      assert!(err.starts_with("Unexpected identity"), "{}: {}", identity, err);
+    }
+    assert!(verify_signer(&SubjectAltName::Email(IDENTITY.to_string()), &claims(), VERSION).is_err());
+
+    let uri = SubjectAltName::Uri(IDENTITY.to_string());
+    assert!(verify_signer(&uri, &FulcioCiClaims::default(), VERSION).is_err());
+    let tampers: [(&str, fn(&mut FulcioCiClaims, Option<String>)); 4] = [
+      ("repository", |claims, value| claims.source_repository_identifier = value),
+      ("ref", |claims, value| claims.source_repository_ref = value),
+      ("trigger", |claims, value| claims.build_trigger = value),
+      ("runner", |claims, value| claims.runner_environment = value),
+    ];
+    for (name, tamper) in tampers {
+      for value in [None, Some("other"), Some("release"), Some("refs/tags/0.65.1"), Some("self-hosted")] {
+        let mut claims = claims();
+        tamper(&mut claims, value.map(|value| value.to_string()));
+        let err = verify_signer(&uri, &claims, VERSION).unwrap_err().to_string();
+        assert!(err.starts_with(&format!("Unexpected {} ", name)), "{}", err);
+      }
     }
   }
 

@@ -16,7 +16,7 @@ See [Install](/install) and [Setup](/setup).
 
 ## Upgrade
 
-In versions >= 0.30, you can upgrade to the latest version by running `dprint upgrade`. The download is only installed after verifying that it was signed by the release workflow of the dprint repository.
+In versions >= 0.30, you can upgrade to the latest version by running `dprint upgrade`. The download is only installed after verifying that it was signed by a workflow of the dprint repository for that version.
 
 ## Help
 
