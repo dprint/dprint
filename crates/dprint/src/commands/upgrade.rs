@@ -11,6 +11,7 @@ use crate::arg_parser::UpgradeSubCommand;
 use crate::environment::Environment;
 use crate::plugins::NpmExecutablePackage;
 use crate::plugins::resolve_dependency_age_cutoff;
+use crate::utils::DependencyAgeCutoff;
 use crate::utils::get_running_pids_by_name;
 use crate::utils::kill_process_by_id;
 
@@ -26,55 +27,34 @@ pub async fn upgrade<TEnvironment: Environment>(cmd: &UpgradeSubCommand, environ
   }
 
   let package_name = npm_package_name(env!("TARGET")).with_context(|| format!("dprint is not released for {}. Please open an issue.", env!("TARGET")))?;
-  let age_cutoff = resolve_dependency_age_cutoff(cmd.minimum_dependency_age.as_ref(), None, environment);
   let package = NpmExecutablePackage::resolve_latest(package_name, environment)
     .await
     .context("Error fetching latest CLI version.")?;
-  let latest_version = package.version().to_string();
   let current_version = environment.cli_version();
-  if current_version == latest_version {
-    log_stdout_info!(environment, "Already on latest version {}", latest_version);
-    return Ok(());
-  }
-  if !is_newer_version(&latest_version, &current_version)? {
-    log_stdout_info!(
-      environment,
-      "Not upgrading because the current version {} is newer than {}",
-      current_version,
-      latest_version
-    );
-    return Ok(());
-  }
-
-  // only consider the age when there's something to upgrade to
-  let package = match &age_cutoff {
-    Some(cutoff) => {
-      let package = package.into_old_enough(cutoff, environment)?;
-      let Some(package) = package.filter(|package| is_newer_version(package.version(), &current_version).unwrap_or(false)) else {
-        log_stderr_info!(
-          environment,
-          "Not upgrading to dprint {}, which is newer than the minimum dependency age allows ({}). Pass --minimum-dependency-age=0 to upgrade anyway.",
-          latest_version,
-          cutoff.description(),
-        );
+  let package = match &cmd.version {
+    // it was explicitly asked for, so it may be older than the
+    // current version and doesn't need to be a certain age
+    Some(version) => {
+      let package = package.into_version(version)?;
+      if *version == current_version {
+        log_stdout_info!(environment, "Already on version {}", version);
         return Ok(());
-      };
-      if package.version() != latest_version {
-        log_stderr_info!(
-          environment,
-          "Using dprint {} instead of {}, which is newer than the minimum dependency age allows ({}). Pass --minimum-dependency-age=0 to use the latest version.",
-          package.version(),
-          latest_version,
-          cutoff.description(),
-        );
       }
       package
     }
-    None => package,
+    None => {
+      let age_cutoff = resolve_dependency_age_cutoff(cmd.minimum_dependency_age.as_ref(), None, environment);
+      match select_newer_version(package, age_cutoff.as_ref(), environment)? {
+        Some(package) => package,
+        None => return Ok(()),
+      }
+    }
   };
   let new_version = package.version();
 
-  log_stdout_info!(environment, "Upgrading from {} to {}...", current_version, new_version);
+  let is_upgrade = is_newer_version(new_version, &current_version)?;
+  let action = if is_upgrade { "Upgrading" } else { "Downgrading" };
+  log_stdout_info!(environment, "{} from {} to {}...", action, current_version, new_version);
 
   let exe_path = environment.current_exe()?;
   ensure_not_managed(&exe_path)?;
@@ -105,9 +85,60 @@ pub async fn upgrade<TEnvironment: Environment>(cmd: &UpgradeSubCommand, environ
   })
   .context("Upgrade error")?;
 
-  log_stdout_info!(environment, "Upgraded to dprint {}", new_version);
+  let action = if is_upgrade { "Upgraded" } else { "Downgraded" };
+  log_stdout_info!(environment, "{} to dprint {}", action, new_version);
 
   Ok(())
+}
+
+/// Selects the newer version to upgrade to, or says why there isn't one.
+fn select_newer_version(
+  package: NpmExecutablePackage,
+  age_cutoff: Option<&DependencyAgeCutoff>,
+  environment: &impl Environment,
+) -> Result<Option<NpmExecutablePackage>> {
+  let latest_version = package.version().to_string();
+  let current_version = environment.cli_version();
+  if current_version == latest_version {
+    log_stdout_info!(environment, "Already on latest version {}", latest_version);
+    return Ok(None);
+  }
+  if !is_newer_version(&latest_version, &current_version)? {
+    log_stdout_info!(
+      environment,
+      "Not upgrading because the current version {} is newer than {}",
+      current_version,
+      latest_version
+    );
+    return Ok(None);
+  }
+
+  // only consider the age when there's something to upgrade to
+  match age_cutoff {
+    Some(cutoff) => {
+      let package = package.into_old_enough(cutoff, environment)?;
+      let Some(package) = package.filter(|package| is_newer_version(package.version(), &current_version).unwrap_or(false)) else {
+        log_stderr_info!(
+          environment,
+          "Not upgrading to dprint {}, which is newer than the minimum dependency age allows ({}). Pass --minimum-dependency-age=0 to upgrade anyway.",
+          latest_version,
+          cutoff.description(),
+        );
+        return Ok(None);
+      };
+      if package.version() != latest_version {
+        log_stderr_info!(
+          environment,
+          "Using dprint {} instead of {}, which is newer than the minimum dependency age allows ({}). Pass --minimum-dependency-age=0 to use the latest version.",
+          package.version(),
+          latest_version,
+          cutoff.description(),
+        );
+      }
+      Ok(Some(package))
+    }
+    None => Ok(Some(package)),
+  }
 }
 
 /// Errors when the executable should be upgraded by what installed it.
@@ -295,6 +326,39 @@ mod test {
     let err = run_test_cli(vec!["upgrade"], &environment).err().unwrap();
     assert!(err.to_string().contains("DPRINT_IGNORE_CERTS is set"), "{}", err.to_string());
     assert_eq!(environment.remote_file_request_count(&packument_url()), 0);
+  }
+
+  #[test]
+  fn should_use_specific_version() {
+    const NEW: &str = "2100-01-01T00:00:00.000Z";
+    let run = |version: &str| {
+      let environment = TestEnvironment::new();
+      // the age doesn't apply
+      add_npm_versions(&environment, &[("0.0.0-a", NEW), ("0.0.0", NEW), ("0.1.0", NEW), ("0.2.0", NEW)]);
+      let home_dir = environment.get_home_dir().unwrap();
+      environment.mk_dir_all(&home_dir).unwrap();
+      environment.write_file(home_dir.join(".npmrc"), "min-release-age=3").unwrap();
+      // stops it after it decides on a version
+      environment.set_current_exe_path("/usr/local/Cellar/dprint");
+      let err = run_test_cli(vec!["upgrade", version], &environment).err().map(|err| err.to_string());
+      assert_eq!(environment.take_stderr_messages(), Vec::<String>::new());
+      (environment.take_stdout_messages(), err)
+    };
+    for (version, expected) in [
+      ("0.1.0", "Upgrading from 0.0.0 to 0.1.0..."),
+      ("0.2.0", "Upgrading from 0.0.0 to 0.2.0..."),
+      ("0.0.0-a", "Downgrading from 0.0.0 to 0.0.0-a..."),
+    ] {
+      let (stdout, err) = run(version);
+      assert_eq!(stdout, vec![expected.to_string()]);
+      assert!(err.unwrap().contains("installed via Homebrew"));
+    }
+    assert_eq!(run("0.0.0"), (vec!["Already on version 0.0.0".to_string()], None));
+    assert_eq!(run("0.3.0"), (vec![], Some("Could not find dprint 0.3.0 in the registry.".to_string())));
+    for version in ["latest", "v0.1.0", "0.1", "../0.1.0", "^0.1.0"] {
+      let expected = format!("Invalid version {:?}. Expected a full version (ex. 0.65.0).", version);
+      assert_eq!(run(version), (vec![], Some(expected)));
+    }
   }
 
   #[test]

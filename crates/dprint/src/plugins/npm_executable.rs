@@ -77,6 +77,18 @@ impl NpmExecutablePackage {
     Ok(Some(self))
   }
 
+  /// Changes to the version, which errors when it's not in the registry.
+  pub fn into_version(mut self, version: &str) -> Result<Self> {
+    if !is_strict_version(version) {
+      bail!("Invalid version {:?}. Expected a full version (ex. 0.65.0).", version);
+    }
+    self.version = version.to_string();
+    if self.manifest().is_null() {
+      bail!("Could not find dprint {} in the registry.", version);
+    }
+    Ok(self)
+  }
+
   pub fn version(&self) -> &str {
     &self.version
   }

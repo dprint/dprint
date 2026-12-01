@@ -418,6 +418,8 @@ pub enum ConfigSubCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpgradeSubCommand {
+  /// Version to change to, which may be older, instead of the latest.
+  pub version: Option<String>,
   pub minimum_dependency_age: Option<MinimumDependencyAgeArg>,
 }
 
@@ -712,6 +714,7 @@ fn inner_parse_args<TStdInReader: StdInReader>(args: Vec<String>, std_in_reader:
     ("lsp", _) => SubCommand::Lsp,
     ("completions", matches) => SubCommand::Completions(matches.get_one::<clap_complete::Shell>("shell").unwrap().to_owned()),
     ("upgrade", matches) => SubCommand::Upgrade(UpgradeSubCommand {
+      version: matches.get_one::<String>("version").cloned(),
       minimum_dependency_age: parse_minimum_dependency_age(matches)?,
     }),
     #[cfg(target_os = "windows")]
@@ -1298,6 +1301,14 @@ EXAMPLES:
     .subcommand(
       Command::new("upgrade")
         .about("Upgrades the dprint executable.")
+        .arg(
+          Arg::new("version")
+            .value_name("VERSION")
+            .help("Version to install, which may be older than the current one. Defaults to the latest version.")
+            .value_hint(clap::ValueHint::Other)
+            .conflicts_with("minimum-dependency-age")
+            .required(false)
+        )
         .arg(minimum_dependency_age_arg())
     )
     .subcommand(
@@ -2058,6 +2069,20 @@ mod test {
       }
       _ => unreachable!(),
     }
+  }
+
+  #[test]
+  fn upgrade_version() {
+    let version = |args: Vec<&str>| match test_args(args).unwrap().sub_command {
+      SubCommand::Upgrade(cmd) => cmd.version,
+      _ => unreachable!(),
+    };
+    assert_eq!(version(vec!["upgrade"]), None);
+    assert_eq!(version(vec!["upgrade", "--minimum-dependency-age=0"]), None);
+    assert_eq!(version(vec!["upgrade", "0.65.0"]), Some("0.65.0".to_string()));
+    // the age is only for choosing a version
+    assert!(test_args(vec!["upgrade", "0.65.0", "--minimum-dependency-age=0"]).is_err());
+    assert!(test_args(vec!["upgrade", "0.65.0", "0.66.0"]).is_err());
   }
 
   #[test]
