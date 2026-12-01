@@ -1,0 +1,246 @@
+use std::io::Read;
+
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::bail;
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
+use serde_json::Value;
+use sha2::Digest;
+use sha2::Sha512;
+use url::Url;
+
+use super::npm_resolution::NpmRegistryResolution;
+use super::npm_resolution::fetch_packument_with_options;
+use super::npm_resolution::get_packument_url;
+use super::npm_resolution::get_tarball_url_from_packument;
+use super::npm_resolution::resolve_registry_for_package;
+use super::npm_resolution::select_version_from_packument;
+use crate::environment::DownloadOptions;
+use crate::environment::Environment;
+use crate::utils::DependencyAgeCutoff;
+use crate::utils::is_strict_version;
+
+// several times larger than what's published
+const MAX_PACKUMENT_SIZE: usize = 10 * 1024 * 1024;
+const MAX_TARBALL_SIZE: usize = 100 * 1024 * 1024;
+const MAX_UNPACKED_SIZE: u64 = 256 * 1024 * 1024;
+
+/// A version of an npm package that has a dprint executable.
+pub struct NpmExecutablePackage {
+  name: String,
+  version: String,
+  registry: NpmRegistryResolution,
+  packument: Value,
+  packument_url: Url,
+}
+
+impl NpmExecutablePackage {
+  /// Resolves the latest version that's old enough.
+  ///
+  /// IMPORTANT: This only uses the user's own `.npmrc` and never one found from
+  /// the current directory, because a project must not be able to choose
+  /// where the executable is downloaded from.
+  pub async fn resolve_latest(name: &str, cutoff: Option<&DependencyAgeCutoff>, environment: &impl Environment) -> Result<Self> {
+    let registry = resolve_registry_for_package(name, None, environment)?;
+    let packument_url = Url::parse(&get_packument_url(&registry.url, name)).context("Failed to parse npm registry URL.")?;
+    let options = DownloadOptions {
+      https_only: true,
+      max_size: Some(MAX_PACKUMENT_SIZE),
+      ..registry.packument_download_options(&packument_url)
+    };
+    let packument = fetch_packument_with_options(name, &packument_url, options, environment).await?;
+    let version = select_version_from_packument(&packument, name, cutoff, environment)?;
+    if !is_strict_version(&version) {
+      bail!("The version of {} was not a valid version: {:?}", name, version);
+    }
+    Ok(Self {
+      name: name.to_string(),
+      version,
+      registry,
+      packument,
+      packument_url,
+    })
+  }
+
+  pub fn version(&self) -> &str {
+    &self.version
+  }
+
+  /// Downloads the package and gets the file at the path in it.
+  pub async fn download_file(&self, path: &str, environment: &impl Environment) -> Result<Vec<u8>> {
+    let integrity = self.integrity()?;
+    let tarball_url = Url::parse(&get_tarball_url_from_packument(&self.packument, &self.version, &self.name)?)
+      .with_context(|| format!("Failed to parse tarball URL of {}", self.display()))?;
+    let options = DownloadOptions {
+      https_only: true,
+      max_size: Some(MAX_TARBALL_SIZE),
+      ..self.registry.tarball_download_options(&self.packument_url, &tarball_url)
+    };
+    let (_, tarball) = environment.download_file_err_404(&tarball_url, options).await?;
+    if Sha512::digest(&tarball.content).as_slice() != integrity {
+      bail!("The integrity of the tarball of {} did not match the registry's.", self.display());
+    }
+    read_tarball_file(&tarball.content, path, MAX_UNPACKED_SIZE)
+  }
+
+  fn integrity(&self) -> Result<Vec<u8>> {
+    self
+      .manifest()
+      .pointer("/dist/integrity")
+      .and_then(|v| v.as_str())
+      .and_then(|text| text.split_whitespace().find_map(|hash| hash.strip_prefix("sha512-")))
+      .and_then(|hash| BASE64_STANDARD.decode(hash).ok())
+      .with_context(|| format!("The registry does not have the sha512 integrity of {}", self.display()))
+  }
+
+  fn manifest(&self) -> &Value {
+    // `get` instead of a JSON pointer because the version is a key
+    self
+      .packument
+      .get("versions")
+      .and_then(|versions| versions.get(&self.version))
+      .unwrap_or(&Value::Null)
+  }
+
+  fn display(&self) -> String {
+    format!("{}@{}", self.name, self.version)
+  }
+}
+
+/// Reads a single file in the tarball without extracting anything.
+fn read_tarball_file(tarball: &[u8], path: &str, max_size: u64) -> Result<Vec<u8>> {
+  // limits everything that's decompressed because finding the
+  // file decompresses what's before it
+  let decoder = flate2::read::GzDecoder::new(tarball).take(max_size);
+  let mut archive = tar::Archive::new(decoder);
+  for entry in archive.entries()? {
+    let mut entry = entry?;
+    if entry.header().entry_type().is_file() && entry.path_bytes().as_ref() == path.as_bytes() {
+      let size = entry.size();
+      if size > max_size {
+        bail!("{} in the tarball is larger than the maximum of {} bytes.", path, max_size);
+      }
+      let mut bytes = Vec::new();
+      bytes.try_reserve_exact(size as usize)?;
+      entry.read_to_end(&mut bytes)?;
+      // reading a truncated tarball isn't necessarily an error
+      if bytes.len() as u64 != size {
+        bail!("{} in the tarball was truncated or is too large.", path);
+      }
+      return Ok(bytes);
+    }
+  }
+  bail!("Could not find {} in the tarball.", path)
+}
+
+#[cfg(test)]
+mod test {
+  use serde_json::json;
+
+  use crate::environment::TestEnvironment;
+  use crate::test_helpers::create_test_npm_tarball;
+
+  use super::*;
+
+  const NAME: &str = "@dprint/test-x64";
+  const PACKUMENT_URL: &str = "https://registry.npmjs.org/@dprint/test-x64";
+  const TARBALL_URL: &str = "https://registry.npmjs.org/@dprint/test-x64/-/test-x64-1.0.0.tgz";
+  const FILE_PATH: &str = "package/dprint";
+
+  #[test]
+  fn downloads_file() {
+    let environment = TestEnvironment::new();
+    assert_eq!(download(&environment, |_| {}).unwrap(), b"exe");
+  }
+
+  #[test]
+  fn errors_for_integrity() {
+    let other = format!("sha512-{}", BASE64_STANDARD.encode(Sha512::digest(b"other")));
+    for (value, expected) in [
+      (json!(other), "did not match"),
+      (json!("sha512-"), "did not match"),
+      (json!("sha512-?"), "does not have the sha512 integrity"),
+      (json!("sha1-AAAA"), "does not have the sha512 integrity"),
+      (Value::Null, "does not have the sha512 integrity"),
+    ] {
+      let environment = TestEnvironment::new();
+      let err = download(&environment, |manifest| manifest["dist"]["integrity"] = value.clone()).unwrap_err();
+      assert!(err.to_string().contains(expected), "{}", err);
+    }
+  }
+
+  #[test]
+  fn errors_for_http() {
+    let environment = TestEnvironment::new();
+    let err = download(&environment, |manifest| manifest["dist"]["tarball"] = json!("http://example.com/a.tgz")).unwrap_err();
+    assert!(err.to_string().contains("not an https url"), "{}", err);
+    let environment = TestEnvironment::new();
+    environment.add_remote_file_redirect(TARBALL_URL, "http://example.com/a.tgz");
+    let err = download(&environment, |_| {}).unwrap_err();
+    assert!(err.to_string().contains("not an https url"), "{}", err);
+    assert_eq!(environment.remote_file_request_count("http://example.com/a.tgz"), 0);
+  }
+
+  #[test]
+  fn only_uses_npmrc_of_user() {
+    // the project's is ignored
+    let environment = TestEnvironment::new();
+    environment.mk_dir_all("/project").unwrap();
+    environment.write_file("/project/.npmrc", "registry=https://project.example/").unwrap();
+    environment.set_cwd("/project");
+    download(&environment, |_| {}).unwrap();
+
+    let environment = TestEnvironment::new();
+    let home_dir = environment.get_home_dir().unwrap();
+    environment.mk_dir_all(&home_dir).unwrap();
+    environment.write_file(home_dir.join(".npmrc"), "registry=https://user.example/").unwrap();
+    download(&environment, |_| {}).unwrap_err();
+    assert_eq!(environment.remote_file_request_count("https://user.example/@dprint/test-x64"), 1);
+    assert_eq!(environment.remote_file_request_count(PACKUMENT_URL), 0);
+  }
+
+  #[test]
+  fn errors_for_invalid_version() {
+    let environment = TestEnvironment::new();
+    environment.add_remote_file_bytes(PACKUMENT_URL, json!({ "dist-tags": { "latest": "../1.0.0" } }).to_string().into_bytes());
+    let err = resolve_and_download(&environment).unwrap_err();
+    assert_eq!(err.to_string(), "The version of @dprint/test-x64 was not a valid version: \"../1.0.0\"");
+  }
+
+  #[test]
+  fn reads_tarball_file() {
+    let tarball = create_test_npm_tarball(&[("package/other", &[b'a'; 4096]), (FILE_PATH, &[b'b'; 1000])]);
+    assert_eq!(read_tarball_file(&tarball, FILE_PATH, 100_000).unwrap(), vec![b'b'; 1000]);
+    assert!(read_tarball_file(&tarball, "package/missing", 100_000).is_err());
+    assert!(read_tarball_file(&tarball, FILE_PATH, 999).is_err());
+    // what's before it is too large
+    assert!(read_tarball_file(&tarball, FILE_PATH, 3000).is_err());
+    // its content is past the limit
+    assert!(read_tarball_file(&tarball, FILE_PATH, 512 + 4096 + 512 + 500).is_err());
+    assert!(read_tarball_file(b"invalid", FILE_PATH, 100_000).is_err());
+  }
+
+  fn download(environment: &TestEnvironment, edit: impl FnOnce(&mut Value)) -> Result<Vec<u8>> {
+    let tarball = create_test_npm_tarball(&[("package/package.json", b"{}"), (FILE_PATH, b"exe")]);
+    let mut manifest = json!({
+      "dist": {
+        "tarball": TARBALL_URL,
+        "integrity": format!("sha512-{}", BASE64_STANDARD.encode(Sha512::digest(&tarball))),
+      },
+    });
+    edit(&mut manifest);
+    let packument = json!({ "dist-tags": { "latest": "1.0.0" }, "versions": { "1.0.0": manifest } });
+    environment.add_remote_file_bytes(PACKUMENT_URL, packument.to_string().into_bytes());
+    environment.add_remote_file_bytes(TARBALL_URL, tarball);
+    resolve_and_download(environment)
+  }
+
+  fn resolve_and_download(environment: &TestEnvironment) -> Result<Vec<u8>> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+      let package = NpmExecutablePackage::resolve_latest(NAME, None, environment).await?;
+      package.download_file(FILE_PATH, environment).await
+    })
+  }
+}

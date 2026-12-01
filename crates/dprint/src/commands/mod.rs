@@ -8,6 +8,7 @@ mod lsp;
 mod no_config;
 mod not_formatted_messages;
 mod process_plugin_approval;
+mod replace_executable;
 mod scope_container;
 mod upgrade;
 #[cfg(target_os = "windows")]

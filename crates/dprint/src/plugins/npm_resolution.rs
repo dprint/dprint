@@ -46,23 +46,27 @@ pub struct NpmRegistryResolution {
 }
 
 impl NpmRegistryResolution {
-  fn packument_download_options(&self, packument_url: &url::Url) -> DownloadOptions<'_> {
+  pub fn packument_download_options(&self, packument_url: &url::Url) -> DownloadOptions<'_> {
     DownloadOptions {
       auth: self.auth_header.as_deref(),
       proxy: self.proxy_for(packument_url),
       cache_validators: Default::default(),
       fail_fast: false,
+      https_only: false,
+      max_size: None,
     }
   }
 
   /// Only sends the registry auth if the tarball is on the same origin as the
   /// registry (don't leak credentials to a CDN).
-  fn tarball_download_options(&self, packument_url: &url::Url, tarball_url: &url::Url) -> DownloadOptions<'_> {
+  pub fn tarball_download_options(&self, packument_url: &url::Url, tarball_url: &url::Url) -> DownloadOptions<'_> {
     DownloadOptions {
       auth: same_origin_auth(packument_url, tarball_url, self.auth_header.as_deref()),
       proxy: self.proxy_for(tarball_url),
       cache_validators: Default::default(),
       fail_fast: false,
+      https_only: false,
+      max_size: None,
     }
   }
 
@@ -305,12 +309,21 @@ pub struct MinimumDependencyAgeError {
 async fn fetch_packument(name: &str, registry: &NpmRegistryResolution, environment: &impl Environment) -> Result<(serde_json::Value, url::Url)> {
   let packument_url_str = get_packument_url(&registry.url, name);
   let packument_url = url::Url::parse(&packument_url_str).with_context(|| format!("Failed to parse npm packument URL: {}", packument_url_str))?;
+  let packument = fetch_packument_with_options(name, &packument_url, registry.packument_download_options(&packument_url), environment).await?;
+  Ok((packument, packument_url))
+}
+
+pub async fn fetch_packument_with_options(
+  name: &str,
+  packument_url: &url::Url,
+  options: DownloadOptions<'_>,
+  environment: &impl Environment,
+) -> Result<serde_json::Value> {
   let (_, packument_file) = environment
-    .download_file_err_404(&packument_url, registry.packument_download_options(&packument_url))
+    .download_file_err_404(packument_url, options)
     .await
     .with_context(|| format!("Failed to fetch npm packument for {}", name))?;
-  let packument = serde_json::from_slice(&packument_file.content).with_context(|| format!("Failed to parse npm packument for {}", name))?;
-  Ok((packument, packument_url))
+  serde_json::from_slice(&packument_file.content).with_context(|| format!("Failed to parse npm packument for {}", name))
 }
 
 /// Picks the version of a package to resolve to, which is `dist-tags.latest`
@@ -329,7 +342,7 @@ async fn fetch_packument(name: &str, registry: &NpmRegistryResolution, environme
 /// A version the registry reports no publish date for can't be shown to be
 /// too new, so it stays eligible and the caller is warned. Failing against a
 /// registry that doesn't serve `time` would be worse than saying so.
-fn select_version_from_packument(
+pub fn select_version_from_packument(
   packument: &serde_json::Value,
   name: &str,
   cutoff: Option<&DependencyAgeCutoff>,
@@ -1796,11 +1809,11 @@ fn same_origin_auth<'a>(registry: &url::Url, other: &url::Url, auth: Option<&'a 
   if same { auth } else { None }
 }
 
-fn get_packument_url(registry_url: &str, package_name: &str) -> String {
+pub fn get_packument_url(registry_url: &str, package_name: &str) -> String {
   format!("{}/{}", registry_url, package_name)
 }
 
-fn get_tarball_url_from_packument(packument: &serde_json::Value, version: &str, package_name: &str) -> Result<String> {
+pub fn get_tarball_url_from_packument(packument: &serde_json::Value, version: &str, package_name: &str) -> Result<String> {
   let versions = packument
     .get("versions")
     .and_then(|v| v.as_object())

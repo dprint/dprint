@@ -211,7 +211,7 @@ pub async fn run_cli<TEnvironment: Environment>(args: &CliArgs, environment: &TE
     SubCommand::Check(cmd) => commands::check(cmd, args, environment, plugin_resolver).await,
     SubCommand::Fmt(cmd) => commands::format(cmd, args, environment, plugin_resolver).await,
     SubCommand::Completions(shell) => commands::completions(shell.to_owned(), environment),
-    SubCommand::Upgrade => commands::upgrade(environment).await,
+    SubCommand::Upgrade(cmd) => commands::upgrade(cmd, environment).await,
     #[cfg(target_os = "windows")]
     SubCommand::Hidden(hidden_command) => match hidden_command {
       crate::arg_parser::HiddenSubCommand::WindowsInstall(install_path) => commands::handle_windows_install(environment, install_path),
