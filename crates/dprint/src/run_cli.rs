@@ -7,6 +7,7 @@ use crate::commands::CheckError;
 use crate::commands::InitConfigFileOptions;
 use crate::configuration::ResolveConfigError;
 use crate::environment::Environment;
+use crate::incremental::warn_unknown_incremental_value;
 use crate::paths::NoFilesFoundError;
 use crate::plugins::PluginResolver;
 use crate::plugins::warn_unknown_auto_install_values;
@@ -120,6 +121,9 @@ pub async fn run_cli<TEnvironment: Environment>(args: &CliArgs, environment: &TE
   // the others don't send requests
   if !matches!(args.sub_command, SubCommand::Version | SubCommand::Completions(_) | SubCommand::ClearCache) {
     warn_invalid_allowed_hosts(environment);
+  }
+  if matches!(args.sub_command, SubCommand::Check(_) | SubCommand::Fmt(_)) {
+    warn_unknown_incremental_value(environment);
   }
   match &args.sub_command {
     SubCommand::Help(help_text) => commands::output_help(args, environment, plugin_resolver, help_text).await,

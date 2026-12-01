@@ -5715,6 +5715,49 @@ text2"
   }
 
   #[test]
+  fn should_use_incremental_mode_of_env_var() {
+    // env var, cli arg, config text, whether it's incremental
+    let cases = [
+      ("false", "", "", false),
+      ("0", "", r#""incremental": true,"#, false),
+      ("false", "--incremental", "", true),
+      ("false", "--incremental=content", "", true),
+      ("true", "", r#""incremental": false,"#, true),
+      ("content", "", r#""incremental": false,"#, true),
+      ("content", "--incremental=false", "", false),
+      ("content", "--skip-stable-format", "", false),
+      ("", "", r#""incremental": false,"#, false),
+      ("other", "", r#""incremental": false,"#, false),
+      ("other", "", "", true),
+    ];
+    for (env_var, arg, config_text, expected) in cases {
+      let environment = TestEnvironmentBuilder::with_remote_wasm_plugin()
+        .write_file("/file1.txt", "text1_formatted")
+        .build();
+      let plugin = "https://plugins.dprint.dev/test-plugin.wasm";
+      let text = format!(r#"{{ {} "plugins": ["{}"] }}"#, config_text, plugin);
+      environment.write_file("/dprint.json", &text).unwrap();
+      environment.set_env_var("DPRINT_INCREMENTAL", Some(env_var));
+      let mut cli_args = vec!["fmt"];
+      cli_args.extend(Some(arg).filter(|arg| !arg.is_empty()));
+      run_test_cli(cli_args, &environment).unwrap();
+      let dir = environment.get_cache_dir().join_panic_relative("incremental");
+      assert_eq!(environment.path_exists(&dir), expected, "{:?} {:?} {:?}", env_var, arg, config_text);
+      let messages = environment.take_stderr_messages();
+      let warnings = messages.iter().filter(|msg| msg.contains("DPRINT_INCREMENTAL")).collect::<Vec<_>>();
+      if env_var == "other" {
+        assert_eq!(
+          warnings,
+          vec!["Ignoring unknown value \"other\" in DPRINT_INCREMENTAL. Expected \"true\", \"false\", \"content\", or \"metadata\"."]
+        );
+      } else {
+        assert!(warnings.is_empty(), "{:?}", warnings);
+      }
+      environment.clear_logs();
+    }
+  }
+
+  #[test]
   fn should_store_incremental_files_of_workspace_in_node_modules() {
     let environment = TestEnvironmentBuilder::with_remote_wasm_plugin()
       .with_default_config(|c| {

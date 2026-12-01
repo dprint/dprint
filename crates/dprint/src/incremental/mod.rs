@@ -7,6 +7,7 @@ use incremental_file::INCREMENTAL_FILE_VERSION;
 pub use incremental_file::IncrementalFile;
 use incremental_file::IncrementalFilePath;
 pub use mode::IncrementalMode;
+pub use mode::warn_unknown_incremental_value;
 
 use crate::configuration::ResolvedConfig;
 use crate::environment::CanonicalizedPathBuf;
@@ -27,7 +28,7 @@ pub fn get_incremental_file<TEnvironment: Environment>(
   scope: &PluginsScope<TEnvironment>,
   environment: &TEnvironment,
 ) -> Option<IncrementalFile<TEnvironment>> {
-  let mode = IncrementalMode::resolve(options.incremental_cli_arg, config.incremental);
+  let mode = IncrementalMode::resolve(options.incremental_cli_arg, IncrementalMode::from_env(environment), config.incremental);
   if mode == IncrementalMode::Disabled {
     return None;
   }
