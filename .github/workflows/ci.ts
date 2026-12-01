@@ -3,7 +3,7 @@ import $ from "jsr:@david/dax@0.45.0";
 import { conditions, defineMatrix, expr, type ExpressionValue, fromJSON, isLinting, job, step, workflow } from "jsr:@david/gagen@0.6.0";
 
 enum OperatingSystem {
-  Mac = "macOS-latest",
+  Mac = "macos-latest",
   MacX86 = "macos-15-intel",
   Windows = "windows-latest",
   WindowsArm = "windows-11-arm",
