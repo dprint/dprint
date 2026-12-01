@@ -282,7 +282,7 @@ impl SystemTimeNow for RealEnvironment {
 impl UrlDownloader for RealEnvironment {
   async fn download_file_no_redirects(&self, url: &Url, options: DownloadOptions<'_>) -> Result<Option<DownloadedFile>> {
     // before the download policy so there's nothing to ask about when it's not allowed
-    let allowed_hosts = AllowedHosts::from_env(self);
+    let allowed_hosts = AllowedHosts::for_download(self, &options);
     allowed_hosts.ensure_allows_download(url, options.proxy)?;
     self.download_policy.lock().ensure_allows_download(url, options.proxy)?;
     log_debug!(self, "Downloading url: {}", url);

@@ -3,8 +3,10 @@ use url::Url;
 
 use super::HostPattern;
 use super::get_proxy_url;
+use crate::environment::DownloadOptions;
 use crate::environment::DownloadProxy;
 use crate::environment::Environment;
+use crate::environment::HostRestriction;
 
 pub const ALLOWED_HOSTS_ENV_VAR_NAME: &str = "DPRINT_ALLOWED_HOSTS";
 
@@ -26,6 +28,15 @@ impl AllowedHosts {
 
   pub fn from_env(environment: &impl Environment) -> Self {
     Self::parse_env(environment).0
+  }
+
+  /// Gets the hosts that a request with the options may connect to.
+  pub fn for_download(environment: &impl Environment, options: &DownloadOptions<'_>) -> Self {
+    let allowed_hosts = Self::from_env(environment);
+    match options.host_restriction {
+      HostRestriction::AllowedHosts => allowed_hosts,
+      HostRestriction::Any => AllowedHosts(allowed_hosts.0.map(|_| vec![HostPattern::Any])),
+    }
   }
 
   /// Gets the hosts along with the values that aren't valid, which match nothing.
@@ -150,7 +161,6 @@ mod test {
   use pretty_assertions::assert_eq;
 
   use super::*;
-  use crate::environment::DownloadOptions;
   use crate::environment::TestEnvironment;
   use crate::environment::TestEnvironmentBuilder;
   use crate::environment::UrlDownloader;
@@ -551,6 +561,52 @@ mod test {
     assert!(!text.contains("Latest version"));
     assert_eq!(environment.take_stderr_messages(), Vec::<String>::new());
     assert_eq!(environment.remote_file_request_count(cli_url), 0);
+  }
+
+  #[test]
+  fn should_allow_any_https_host_for_upgrade_options() {
+    let environment = TestEnvironment::new();
+    let options = DownloadOptions {
+      host_restriction: HostRestriction::Any,
+      ..Default::default()
+    };
+    for value in ["registry.npmjs.org", ","] {
+      environment.set_env_var(ENV_VAR, Some(value));
+      let hosts = AllowedHosts::for_download(&environment, &options);
+      let url = parse("https://github.com/file");
+      assert!(hosts.ensure_allows_url(&url).is_ok());
+      assert!(hosts.ensure_allows_proxy(&url, "http://proxy.example:8080").is_ok());
+      assert!(hosts.ensure_allows_url(&parse("http://github.com/file")).is_err());
+      // only when the request asks for it
+      let hosts = AllowedHosts::for_download(&environment, &DownloadOptions::default());
+      assert!(hosts.ensure_allows_url(&url).is_err());
+    }
+    environment.set_env_var(ENV_VAR, None);
+    assert_eq!(AllowedHosts::for_download(&environment, &options), AllowedHosts::any());
+  }
+
+  #[test]
+  fn should_not_restrict_upgrade() {
+    let cli_url = "https://plugins.dprint.dev/cli.json";
+    let redirected_url = "https://other.example/cli.json";
+    let zip_url = format!("https://github.com/dprint/dprint/releases/download/9.9.9/dprint-{}.zip", env!("TARGET"));
+    let environment = TestEnvironmentBuilder::new()
+      .add_remote_file(redirected_url, r#"{ "version": "9.9.9" }"#)
+      .build();
+    environment.add_remote_file_redirect(cli_url, redirected_url);
+    let exe_path = environment.current_exe().unwrap();
+    environment.mk_dir_all(exe_path.parent().unwrap()).unwrap();
+    environment.write_file(&exe_path, "").unwrap();
+    environment
+      .set_file_permissions(&exe_path, crate::environment::FilePermissions::Test(Default::default()))
+      .unwrap();
+    environment.set_env_var(ENV_VAR, Some("registry.npmjs.org"));
+    let err = run_test_cli(vec!["upgrade"], &environment).err().unwrap();
+    // the zip was requested
+    assert!(!err.to_string().contains(ENV_VAR), "{}", err.to_string());
+    assert_eq!(environment.remote_file_request_count(redirected_url), 1);
+    assert_eq!(environment.remote_file_request_count(&zip_url), 1);
+    environment.clear_logs();
   }
 
   #[test]
