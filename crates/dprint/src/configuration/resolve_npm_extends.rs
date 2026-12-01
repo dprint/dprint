@@ -4,14 +4,13 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::bail;
 use url::Url;
 
 use crate::cache::RemoteCacheMode;
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
+use crate::plugins::AutoInstallError;
+use crate::plugins::NpmResolutionError;
 use crate::plugins::NpmrcChain;
 use crate::plugins::config_file_not_installed_error;
 use crate::plugins::ensure_npm_package_extracted;
@@ -21,10 +20,102 @@ use crate::utils::Downloader;
 use crate::utils::NpmPathSource;
 use crate::utils::NpmSpecifier;
 use crate::utils::NpmrcProxy;
+use crate::utils::ParseNpmSpecifierError;
 use crate::utils::PathSource;
 use crate::utils::ResolvedFilePathWithBytes;
 use crate::utils::UntrustedDownloadError;
 use crate::utils::parse_npm_specifier;
+
+#[derive(Debug, thiserror::Error)]
+pub enum JoinPackagePathError {
+  #[error("Expected a relative path with forward slashes.")]
+  InvalidRelativePath,
+  #[error("The path is outside the npm package.")]
+  OutsidePackage,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ResolveNpmExtendsError {
+  #[error(transparent)]
+  ParseNpmSpecifier(#[from] ParseNpmSpecifierError),
+  #[error(transparent)]
+  UntrustedDownload(#[from] UntrustedDownloadError),
+  #[error(transparent)]
+  AutoInstall(#[from] AutoInstallError),
+  #[error(transparent)]
+  NpmResolution(#[from] NpmResolutionError),
+  #[error(transparent)]
+  Io(#[from] std::io::Error),
+  #[error("Invalid checksum for npm package {name}@{version}.\n\nActual: {actual}\nExpected: {expected}")]
+  InvalidChecksum {
+    name: String,
+    version: String,
+    actual: String,
+    expected: String,
+  },
+  #[error("A checksum can only be specified for an npm specifier with a version (ex. npm:{name}@x.x.x) in \"extends\": {text}")]
+  ChecksumRequiresVersion { name: String, text: String },
+  #[error(
+    "Cannot resolve {text} from node_modules because the configuration file extending it is not a local file ({base}). \
+    Specify a version to resolve it from the npm registry (ex. npm:{name}@x.x.x)."
+  )]
+  CannotResolveFromNodeModules { text: String, base: String, name: String },
+  #[error(
+    "Could not find {name} in node_modules. Make sure the package is installed (ex. npm install {name}) \
+    or specify a version to resolve it from the npm registry (ex. npm:{name}@x.x.x)."
+  )]
+  NotFoundInNodeModules { name: String },
+  #[error("Cannot resolve a relative path against an npm specifier without a version: {specifier}")]
+  CannotResolveRelativeWithoutVersion { specifier: String },
+  #[error("Failed resolving '{relative_path}' in the \"extends\" of {specifier}")]
+  InvalidRelativeExtends {
+    relative_path: String,
+    specifier: String,
+    #[source]
+    err: JoinPackagePathError,
+  },
+  #[error("The \"exports\" of npm package {package_name} has an invalid target for \"{export_key}\": {target}")]
+  InvalidExportTarget { package_name: String, export_key: String, target: String },
+  #[error("The \"exports\" of npm package {package_name} excludes \"{export_key}\".")]
+  ExcludedExport { package_name: String, export_key: String },
+  #[error(
+    "Could not determine the configuration file of npm package {package_name}. Specify a file in the package \
+    (ex. npm:{package_name}/config.json) or have the package provide a dprint.json file, a \".\" entry \
+    in its package.json's \"exports\", or a JSON file as its package.json's \"main\"."
+  )]
+  CannotDetermineConfigFile { package_name: String },
+  #[error("Failed to parse {}", path.display())]
+  ParsePackageJson {
+    path: PathBuf,
+    #[source]
+    err: serde_json::Error,
+  },
+  #[error("Could not find {path} in npm package {package_name}.")]
+  FileNotFoundInPackage { path: String, package_name: String },
+}
+
+impl ResolveNpmExtendsError {
+  pub fn as_untrusted_download(&self) -> Option<&UntrustedDownloadError> {
+    match self {
+      Self::UntrustedDownload(err) => Some(err),
+      Self::NpmResolution(err) => err.as_untrusted_download(),
+      Self::ParseNpmSpecifier(_)
+      | Self::AutoInstall(_)
+      | Self::Io(_)
+      | Self::InvalidChecksum { .. }
+      | Self::ChecksumRequiresVersion { .. }
+      | Self::CannotResolveFromNodeModules { .. }
+      | Self::NotFoundInNodeModules { .. }
+      | Self::CannotResolveRelativeWithoutVersion { .. }
+      | Self::InvalidRelativeExtends { .. }
+      | Self::InvalidExportTarget { .. }
+      | Self::ExcludedExport { .. }
+      | Self::CannotDetermineConfigFile { .. }
+      | Self::ParsePackageJson { .. }
+      | Self::FileNotFoundInPackage { .. } => None,
+    }
+  }
+}
 
 /// File names checked at the root of an npm package when it doesn't otherwise
 /// say what its configuration file is.
@@ -73,7 +164,7 @@ impl NpmExtendsResolver {
     base: &PathSource,
     remote_cache_mode: RemoteCacheMode,
     downloader: &Downloader<impl Environment>,
-  ) -> Result<ResolvedFilePathWithBytes> {
+  ) -> Result<ResolvedFilePathWithBytes, ResolveNpmExtendsError> {
     let environment = downloader.environment();
     let parsed = parse_npm_specifier(text)?;
     let checksum = parsed.checksum;
@@ -93,13 +184,12 @@ impl NpmExtendsResolver {
         if let Some(checksum) = &checksum
           && package.tarball_checksum != checksum.to_ascii_lowercase()
         {
-          bail!(
-            "Invalid checksum for npm package {}@{}.\n\nActual: {}\nExpected: {}",
+          return Err(ResolveNpmExtendsError::InvalidChecksum {
             name,
             version,
-            package.tarball_checksum,
-            checksum,
-          );
+            actual: package.tarball_checksum,
+            expected: checksum.clone(),
+          });
         }
         let path = self.resolve_config_path_in_package(&package.dir, &name, sub_path.as_deref(), environment)?;
         let content = read_package_file(&package.dir, &name, &path, environment)?;
@@ -119,33 +209,17 @@ impl NpmExtendsResolver {
       None => {
         if checksum.is_some() {
           // a package in node_modules is local configuration, which doesn't need one
-          bail!(
-            "A checksum can only be specified for an npm specifier with a version (ex. npm:{}@x.x.x) in \"extends\": {}",
-            name,
-            text,
-          );
+          return Err(ResolveNpmExtendsError::ChecksumRequiresVersion { name, text: text.to_string() });
         }
         let PathSource::Local(local_base) = base else {
-          bail!(
-            concat!(
-              "Cannot resolve {} from node_modules because the configuration file extending it is not a local file ({}). ",
-              "Specify a version to resolve it from the npm registry (ex. npm:{}@x.x.x)."
-            ),
-            text,
-            base.display(),
+          return Err(ResolveNpmExtendsError::CannotResolveFromNodeModules {
+            text: text.to_string(),
+            base: base.display(),
             name,
-          );
+          });
         };
         let Some(package_dir) = find_package_in_node_modules(&name, local_base.path.as_ref(), environment)? else {
-          bail!(
-            concat!(
-              "Could not find {} in node_modules. Make sure the package is installed (ex. npm install {}) ",
-              "or specify a version to resolve it from the npm registry (ex. npm:{}@x.x.x)."
-            ),
-            name,
-            name,
-            name,
-          );
+          return Err(ResolveNpmExtendsError::NotFoundInNodeModules { name });
         };
         let path = self.resolve_config_path_in_package(&package_dir, &name, sub_path.as_deref(), environment)?;
         let file_path = get_existing_package_file_path(&package_dir, &name, &path, environment)?;
@@ -206,18 +280,20 @@ impl NpmExtendsResolver {
     base: &NpmPathSource,
     remote_cache_mode: RemoteCacheMode,
     downloader: &Downloader<impl Environment>,
-  ) -> Result<ResolvedFilePathWithBytes> {
+  ) -> Result<ResolvedFilePathWithBytes, ResolveNpmExtendsError> {
     let environment = downloader.environment();
     let specifier = &base.specifier;
     let Some(version) = &specifier.version else {
       // configuration files from node_modules are local files
-      bail!(
-        "Cannot resolve a relative path against an npm specifier without a version: {}",
-        specifier.display()
-      );
+      return Err(ResolveNpmExtendsError::CannotResolveRelativeWithoutVersion {
+        specifier: specifier.display(),
+      });
     };
-    let path = join_package_path(&specifier.path, relative_path)
-      .with_context(|| format!("Failed resolving '{}' in the \"extends\" of {}", relative_path, specifier.display()))?;
+    let path = join_package_path(&specifier.path, relative_path).map_err(|err| ResolveNpmExtendsError::InvalidRelativeExtends {
+      relative_path: relative_path.to_string(),
+      specifier: specifier.display(),
+      err,
+    })?;
     let package = self
       .ensure_registry_package(&specifier.name, version, base.base_dir.as_ref(), remote_cache_mode, downloader)
       .await?;
@@ -256,7 +332,7 @@ impl NpmExtendsResolver {
     base_dir: Option<&CanonicalizedPathBuf>,
     remote_cache_mode: RemoteCacheMode,
     downloader: &Downloader<impl Environment>,
-  ) -> Result<RegistryPackageDir> {
+  ) -> Result<RegistryPackageDir, ResolveNpmExtendsError> {
     let environment = downloader.environment();
     let base_dir = base_dir.map(|d| -> &Path { d.as_ref() });
     let key = RegistryPackageKey {
@@ -272,7 +348,7 @@ impl NpmExtendsResolver {
     }
     let registry = self.npmrc_chain(base_dir, environment).registry_for_package(name, environment)?;
     if matches!(remote_cache_mode, RemoteCacheMode::CacheOnly { .. }) && !is_npm_package_extracted(name, version, &registry, environment) {
-      return Err(config_file_not_installed_error(&format!("npm:{}@{}", name, version)));
+      return Err(config_file_not_installed_error(&format!("npm:{}@{}", name, version)).into());
     }
     let package = ensure_npm_package_extracted(name, version, &registry, downloader).await?;
     let package = RegistryPackageDir {
@@ -297,7 +373,7 @@ impl NpmExtendsResolver {
     chain
   }
 
-  fn read_package_json(&self, package_dir: &Path, environment: &impl Environment) -> Result<Rc<Option<serde_json::Value>>> {
+  fn read_package_json(&self, package_dir: &Path, environment: &impl Environment) -> Result<Rc<Option<serde_json::Value>>, ResolveNpmExtendsError> {
     if let Some(package_json) = self.package_jsons.borrow().get(package_dir) {
       return Ok(package_json.clone());
     }
@@ -316,7 +392,13 @@ impl NpmExtendsResolver {
   /// Falling back when there's no match is more lenient than Node.js, which only
   /// allows what's in the `exports`. It's done because a package's `exports` are
   /// often only written for its JS and don't have its configuration files.
-  fn resolve_config_path_in_package(&self, package_dir: &Path, package_name: &str, sub_path: Option<&str>, environment: &impl Environment) -> Result<String> {
+  fn resolve_config_path_in_package(
+    &self,
+    package_dir: &Path,
+    package_name: &str,
+    sub_path: Option<&str>,
+    environment: &impl Environment,
+  ) -> Result<String, ResolveNpmExtendsError> {
     let package_json = self.read_package_json(package_dir, environment)?;
     let export_key = match sub_path {
       Some(sub_path) => format!("./{}", sub_path),
@@ -329,17 +411,19 @@ impl NpmExtendsResolver {
     match export {
       ExportResolution::Target(target) => {
         let Some(path) = normalize_package_json_path(&target) else {
-          bail!(
-            "The \"exports\" of npm package {} has an invalid target for \"{}\": {}",
-            package_name,
+          return Err(ResolveNpmExtendsError::InvalidExportTarget {
+            package_name: package_name.to_string(),
             export_key,
-            target
-          );
+            target,
+          });
         };
         return Ok(path);
       }
       ExportResolution::Excluded => {
-        bail!("The \"exports\" of npm package {} excludes \"{}\".", package_name, export_key);
+        return Err(ResolveNpmExtendsError::ExcludedExport {
+          package_name: package_name.to_string(),
+          export_key,
+        });
       }
       ExportResolution::NotFound => {}
     }
@@ -351,7 +435,7 @@ impl NpmExtendsResolver {
     // IMPORTANT: Check a file before looking it up because it may be on another
     // machine (see `find_package_in_node_modules`).
     let package_paths = environment.download_policy().ancestor_paths(package_dir);
-    let file_exists = |file: &str| -> Result<bool> {
+    let file_exists = |file: &str| -> Result<bool, UntrustedDownloadError> {
       let path = package_dir.join(file);
       package_paths.ensure_allows(environment, &path, Some(package_dir))?;
       Ok(environment.path_exists(&path))
@@ -375,15 +459,9 @@ impl NpmExtendsResolver {
       }
     }
 
-    bail!(
-      concat!(
-        "Could not determine the configuration file of npm package {}. Specify a file in the package ",
-        "(ex. npm:{}/config.json) or have the package provide a dprint.json file, a \".\" entry ",
-        "in its package.json's \"exports\", or a JSON file as its package.json's \"main\"."
-      ),
-      package_name,
-      package_name,
-    );
+    Err(ResolveNpmExtendsError::CannotDetermineConfigFile {
+      package_name: package_name.to_string(),
+    })
   }
 }
 
@@ -397,7 +475,7 @@ struct RegistryPackageDir {
   is_first_download: bool,
 }
 
-fn read_package_json(package_dir: &Path, environment: &impl Environment) -> Result<Option<serde_json::Value>> {
+fn read_package_json(package_dir: &Path, environment: &impl Environment) -> Result<Option<serde_json::Value>, ResolveNpmExtendsError> {
   let path = package_dir.join("package.json");
   // IMPORTANT: Check this before reading it because a file in the package may be
   // on another machine (see `find_package_in_node_modules`).
@@ -406,7 +484,7 @@ fn read_package_json(package_dir: &Path, environment: &impl Environment) -> Resu
     return Ok(None);
   }
   let text = environment.read_file(&path)?;
-  let value = serde_json::from_str(&text).with_context(|| format!("Failed to parse {}", path.display()))?;
+  let value = serde_json::from_str(&text).map_err(|err| ResolveNpmExtendsError::ParsePackageJson { path, err })?;
   Ok(Some(value))
 }
 
@@ -504,9 +582,9 @@ fn normalize_package_json_path(path: &str) -> Option<String> {
 
 /// Resolves a relative path against the directory of a file in a package,
 /// erroring when the result is outside the package.
-fn join_package_path(from_file_path: &str, relative_path: &str) -> Result<String> {
+fn join_package_path(from_file_path: &str, relative_path: &str) -> Result<String, JoinPackagePathError> {
   if relative_path.starts_with('/') || relative_path.contains('\\') || relative_path.contains(':') {
-    bail!("Expected a relative path with forward slashes.");
+    return Err(JoinPackagePathError::InvalidRelativePath);
   }
   let mut segments = from_file_path.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>();
   segments.pop(); // file name
@@ -515,7 +593,7 @@ fn join_package_path(from_file_path: &str, relative_path: &str) -> Result<String
       "" | "." => {}
       ".." => {
         if segments.pop().is_none() {
-          bail!("The path is outside the npm package.");
+          return Err(JoinPackagePathError::OutsidePackage);
         }
       }
       segment => segments.push(segment),
@@ -524,18 +602,26 @@ fn join_package_path(from_file_path: &str, relative_path: &str) -> Result<String
   Ok(segments.join("/"))
 }
 
-fn read_package_file(package_dir: &Path, package_name: &str, path: &str, environment: &impl Environment) -> Result<Vec<u8>> {
+fn read_package_file(package_dir: &Path, package_name: &str, path: &str, environment: &impl Environment) -> Result<Vec<u8>, ResolveNpmExtendsError> {
   let file_path = get_existing_package_file_path(package_dir, package_name, path, environment)?;
   Ok(environment.read_file_bytes(&file_path)?)
 }
 
-fn get_existing_package_file_path(package_dir: &Path, package_name: &str, path: &str, environment: &impl Environment) -> Result<PathBuf> {
+fn get_existing_package_file_path(
+  package_dir: &Path,
+  package_name: &str,
+  path: &str,
+  environment: &impl Environment,
+) -> Result<PathBuf, ResolveNpmExtendsError> {
   let file_path = package_dir.join(path);
   // IMPORTANT: Check this before reading it because a file in the package may be
   // on another machine (see `find_package_in_node_modules`).
   environment.download_policy().ensure_allows_path(environment, &file_path, Some(package_dir))?;
   if !environment.path_is_file(&file_path) {
-    bail!("Could not find {} in npm package {}.", path, package_name);
+    return Err(ResolveNpmExtendsError::FileNotFoundInPackage {
+      path: path.to_string(),
+      package_name: package_name.to_string(),
+    });
   }
   Ok(file_path)
 }
@@ -798,7 +884,7 @@ mod tests {
     environment.clone().run_in_runtime(async move {
       // the registry is trusted, but not the proxy
       let err = resolve_config("/dprint.json", &environment).await.unwrap_err();
-      assert_eq!(crate::utils::UntrustedDownloadError::find(&err).unwrap().download, npmrc_proxy.to_download());
+      assert_eq!(err.as_untrusted_download().unwrap().download, npmrc_proxy.to_download());
       assert_eq!(environment.remote_file_request_count("https://registry.npmjs.org/config"), 0);
       environment.download_policy().allow(&[npmrc_proxy.to_download()]);
       let result = resolve_config("/dprint.json", &environment).await.unwrap();
@@ -824,7 +910,7 @@ mod tests {
         let err = resolve_config("/dprint.json", &environment).await.unwrap_err();
         let path = Path::new("/").join("node_modules").join("config").join(file_name);
         assert_eq!(
-          crate::utils::UntrustedDownloadError::find(&err).unwrap().download,
+          err.as_untrusted_download().unwrap().download,
           format!(r"{} -> \\server\share\{}", path.display(), file_name)
         );
       });
@@ -1298,14 +1384,14 @@ Expected: wrong",
     assert!(join_package_path("a/index.json", "C:/other.json").is_err());
   }
 
-  async fn resolve_config(config_path: &str, environment: &TestEnvironment) -> Result<ResolvedConfig> {
+  async fn resolve_config(config_path: &str, environment: &TestEnvironment) -> Result<ResolvedConfig, crate::configuration::ResolveConfigError> {
     let args = parse_args(
       vec![String::new(), "check".to_string(), "-c".to_string(), config_path.to_string()],
       TestStdInReader::default(),
       crate::env_settings::EnvSettings::for_testing(environment),
     )
     .unwrap();
-    Ok(resolve_config_from_args(&args, &Downloader::for_testing(environment)).await?)
+    resolve_config_from_args(&args, &Downloader::for_testing(environment)).await
   }
 
   /// Adds a package to the test npm registry, returning its tarball's checksum.

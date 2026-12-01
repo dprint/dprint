@@ -16,13 +16,10 @@ use unicode_general_category::get_general_category;
 use url::Url;
 
 use super::HostPattern;
-use crate::configuration::ConfigFileOnAnotherMachineError;
-use crate::configuration::ResolveConfigError;
 use crate::configuration::read_settings;
 use crate::environment::DownloadProxy;
 use crate::environment::Environment;
 use crate::environment::PathKind;
-use crate::resolution::ResolvePluginsError;
 
 /// The domains that the editors download plugins and configuration files from
 /// without asking, which the `editor.autoDownloadDomains` setting adds to. They're
@@ -584,7 +581,7 @@ impl AncestorPaths {
 
 /// The error for something that needs to be downloaded from where the
 /// download policy doesn't allow without asking the user.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UntrustedDownloadError {
   /// The url, or the proxy of an `.npmrc` file (see `NpmrcProxy::to_download`).
   pub download: String,
@@ -616,23 +613,6 @@ impl std::fmt::Display for UntrustedDownloadError {
 }
 
 impl std::error::Error for UntrustedDownloadError {}
-
-impl UntrustedDownloadError {
-  pub fn find(err: &anyhow::Error) -> Option<&UntrustedDownloadError> {
-    err.chain().find_map(|err| {
-      // a transparent error's source is the source of what it wraps
-      if let Some(ResolveConfigError::Other(inner)) = err.downcast_ref::<ResolveConfigError>() {
-        Self::find(inner)
-      } else if let Some(ResolvePluginsError(inner)) = err.downcast_ref::<ResolvePluginsError>() {
-        Self::find(inner)
-      } else if let Some(err) = err.downcast_ref::<ConfigFileOnAnotherMachineError>() {
-        Some(&err.download)
-      } else {
-        err.downcast_ref::<UntrustedDownloadError>()
-      }
-    })
-  }
-}
 
 /// Gets what the user allows to download npm packages from a registry, which
 /// is one of the downloads of an `UntrustedDownloadError` like a url. Unlike a

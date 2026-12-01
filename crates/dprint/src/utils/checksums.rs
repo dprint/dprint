@@ -1,5 +1,11 @@
-use anyhow::Result;
-use anyhow::bail;
+use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("The checksum did not match the expected checksum.\n\nActual: {actual}\nExpected: {expected}")]
+pub struct VerifyChecksumError {
+  pub actual: String,
+  pub expected: String,
+}
 
 pub fn get_sha256_checksum(bytes: &[u8]) -> String {
   use sha2::Digest;
@@ -9,14 +15,13 @@ pub fn get_sha256_checksum(bytes: &[u8]) -> String {
   format!("{:x}", hasher.finalize())
 }
 
-pub fn verify_sha256_checksum(bytes: &[u8], checksum: &str) -> Result<()> {
+pub fn verify_sha256_checksum(bytes: &[u8], checksum: &str) -> Result<(), VerifyChecksumError> {
   let bytes_checksum = get_sha256_checksum(bytes);
   if bytes_checksum != checksum {
-    bail!(
-      "The checksum did not match the expected checksum.\n\nActual: {}\nExpected: {}",
-      bytes_checksum,
-      checksum
-    )
+    Err(VerifyChecksumError {
+      actual: bytes_checksum,
+      expected: checksum.to_string(),
+    })
   } else {
     Ok(())
   }

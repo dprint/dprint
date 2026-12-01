@@ -1,7 +1,6 @@
 use std::ffi::OsString;
 
-use anyhow::Error;
-use anyhow::anyhow;
+use thiserror::Error;
 
 use crate::env_settings::EnvSetting;
 use crate::plugins::PluginSourceReference;
@@ -100,28 +99,34 @@ impl AutoInstallPlugins {
   }
 }
 
-pub fn not_installed_error() -> Error {
-  anyhow!("The plugin is not installed and {AUTO_INSTALL_ENV_VAR_NAME} prevents installing it automatically. Run `dprint install` to install it.")
-}
-
-pub fn config_file_not_installed_error(specifier: &str) -> Error {
-  anyhow!(
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum AutoInstallError {
+  #[error("The plugin is not installed and {AUTO_INSTALL_ENV_VAR_NAME} prevents installing it automatically. Run `dprint install` to install it.")]
+  PluginNotInstalled,
+  #[error(
     "The configuration file {specifier} is not installed and {AUTO_INSTALL_ENV_VAR_NAME} prevents downloading it automatically. Run `dprint install` to install it."
-  )
-}
-
-pub fn config_file_reload_error(specifier: &str) -> Error {
-  anyhow!(
+  )]
+  ConfigFileNotInstalled { specifier: String },
+  #[error(
     "Cannot reload the configuration file {specifier} because {AUTO_INSTALL_ENV_VAR_NAME} prevents downloading it automatically. Run `dprint install --reload` to reload it."
-  )
+  )]
+  ConfigFileReload { specifier: String },
 }
 
-/// Error for an installed plugin that can't be used (ex. its files in the
-/// cache are corrupt) and that may not be installed again automatically.
-pub fn unusable_plugin_error(err: Error) -> Error {
-  err.context(format!(
-    "The installed plugin can't be used and {AUTO_INSTALL_ENV_VAR_NAME} prevents installing it again automatically. Run `dprint install` to install it again"
-  ))
+pub fn not_installed_error() -> AutoInstallError {
+  AutoInstallError::PluginNotInstalled
+}
+
+pub fn config_file_not_installed_error(specifier: &str) -> AutoInstallError {
+  AutoInstallError::ConfigFileNotInstalled {
+    specifier: specifier.to_string(),
+  }
+}
+
+pub fn config_file_reload_error(specifier: &str) -> AutoInstallError {
+  AutoInstallError::ConfigFileReload {
+    specifier: specifier.to_string(),
+  }
 }
 
 #[cfg(test)]

@@ -3,7 +3,6 @@ use crate::plugins::FormatConfig;
 use crate::plugins::InitializedPluginFormatRequest;
 use crate::utils::AsyncMutex;
 use crate::utils::LogLevel;
-use anyhow::Result;
 use dprint_core::configuration::ConfigurationDiagnostic;
 use dprint_core::plugins::CheckConfigUpdatesMessage;
 use dprint_core::plugins::ConfigChange;
@@ -37,7 +36,7 @@ pub struct InitializedProcessPluginCommunicator<TEnvironment: Environment> {
 }
 
 impl<TEnvironment: Environment> InitializedProcessPluginCommunicator<TEnvironment> {
-  pub async fn new(plugin_name: String, executable_file_path: PathBuf, environment: TEnvironment) -> Result<Self> {
+  pub async fn new(plugin_name: String, executable_file_path: PathBuf, environment: TEnvironment) -> Result<Self, FormatError> {
     let restart_info = ProcessRestartInfo {
       environment,
       plugin_name,
@@ -86,46 +85,30 @@ impl<TEnvironment: Environment> InitializedProcessPluginCommunicator<TEnvironmen
     self.get_inner().await.shutdown().await
   }
 
-  pub async fn get_license_text(&self) -> Result<String> {
-    self.get_inner().await.license_text().await.map_err(anyhow::Error::from)
+  pub async fn get_license_text(&self) -> Result<String, FormatError> {
+    self.get_inner().await.license_text().await
   }
 
-  pub async fn get_resolved_config(&self, config: &FormatConfig) -> Result<String> {
-    self
-      .get_inner_ensure_config(config)
-      .await?
-      .resolved_config(config.id)
-      .await
-      .map_err(anyhow::Error::from)
+  pub async fn get_resolved_config(&self, config: &FormatConfig) -> Result<String, FormatError> {
+    self.get_inner_ensure_config(config).await?.resolved_config(config.id).await
   }
 
-  pub async fn get_file_matching_info(&self, config: &FormatConfig) -> Result<FileMatchingInfo> {
-    self
-      .get_inner_ensure_config(config)
-      .await?
-      .file_matching_info(config.id)
-      .await
-      .map_err(anyhow::Error::from)
+  pub async fn get_file_matching_info(&self, config: &FormatConfig) -> Result<FileMatchingInfo, FormatError> {
+    self.get_inner_ensure_config(config).await?.file_matching_info(config.id).await
   }
 
-  pub async fn get_config_diagnostics(&self, config: &FormatConfig) -> Result<Vec<ConfigurationDiagnostic>> {
-    self
-      .get_inner_ensure_config(config)
-      .await?
-      .config_diagnostics(config.id)
-      .await
-      .map_err(anyhow::Error::from)
+  pub async fn get_config_diagnostics(&self, config: &FormatConfig) -> Result<Vec<ConfigurationDiagnostic>, FormatError> {
+    self.get_inner_ensure_config(config).await?.config_diagnostics(config.id).await
   }
 
-  pub async fn check_config_updates(&self, message: &CheckConfigUpdatesMessage) -> Result<Vec<ConfigChange>> {
-    self.get_inner().await.check_config_updates(message).await.map_err(anyhow::Error::from)
+  pub async fn check_config_updates(&self, message: &CheckConfigUpdatesMessage) -> Result<Vec<ConfigChange>, FormatError> {
+    self.get_inner().await.check_config_updates(message).await
   }
 
   pub async fn format_text(&self, request: InitializedPluginFormatRequest) -> FormatResult {
     match self
       .get_inner_ensure_config(&request.config)
-      .await
-      .map_err(FormatError::new)?
+      .await?
       .format_text(ProcessPluginCommunicatorFormatRequest {
         file_path: request.file_path,
         file_bytes: request.file_text,
@@ -147,7 +130,7 @@ impl<TEnvironment: Environment> InitializedProcessPluginCommunicator<TEnvironmen
         } else {
           *inner = InnerState {
             registered_configs: Default::default(),
-            communicator: Rc::new(create_new_communicator(&self.restart_info).await.map_err(FormatError::new)?),
+            communicator: Rc::new(create_new_communicator(&self.restart_info).await?),
           };
           Err(err)
         }
@@ -159,7 +142,7 @@ impl<TEnvironment: Environment> InitializedProcessPluginCommunicator<TEnvironmen
     self.inner.lock().await.communicator.clone()
   }
 
-  pub async fn get_inner_ensure_config(&self, config: &FormatConfig) -> Result<Rc<ProcessPluginCommunicator>> {
+  pub async fn get_inner_ensure_config(&self, config: &FormatConfig) -> Result<Rc<ProcessPluginCommunicator>, FormatError> {
     let inner = self.inner.lock().await;
     let has_config = inner.registered_configs.borrow_mut().contains(&config.id);
     if !has_config {
@@ -170,7 +153,7 @@ impl<TEnvironment: Environment> InitializedProcessPluginCommunicator<TEnvironmen
   }
 }
 
-async fn create_new_communicator<TEnvironment: Environment>(restart_info: &ProcessRestartInfo<TEnvironment>) -> Result<ProcessPluginCommunicator> {
+async fn create_new_communicator<TEnvironment: Environment>(restart_info: &ProcessRestartInfo<TEnvironment>) -> Result<ProcessPluginCommunicator, FormatError> {
   // ensure it's initialized each time
   let plugin_name = restart_info.plugin_name.to_string();
   let environment = restart_info.environment.clone();

@@ -2,51 +2,76 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
-use anyhow::Context;
-use anyhow::Result;
 use sys_traits::FsFileSyncAll;
 use sys_traits::FsOpen;
 use sys_traits::OpenOptions;
+use thiserror::Error;
 
 use crate::environment::Environment;
 use crate::environment::FilePermissions;
 use crate::utils::fs::get_atomic_path;
 
+#[derive(Debug, Error)]
+pub enum ReplaceExecutableError<E: std::error::Error + 'static> {
+  #[error("Error creating {}. Check the permission of the directory", path.display())]
+  CreateTempFile {
+    path: PathBuf,
+    #[source]
+    err: std::io::Error,
+  },
+  #[error("Error writing {}", path.display())]
+  WriteTempFile {
+    path: PathBuf,
+    #[source]
+    err: std::io::Error,
+  },
+  #[error("Error validating new executable")]
+  Validate(#[source] E),
+  #[error(
+    "Upgrade error: {err:#}\nError upgrading and then error restoring. The previous executable is at {}: {restore_err}",
+    old_path.display()
+  )]
+  RestoreFailed {
+    err: std::io::Error,
+    old_path: PathBuf,
+    restore_err: std::io::Error,
+  },
+  #[error(transparent)]
+  Io(#[from] std::io::Error),
+}
+
 /// Replaces the executable with one that `validate` succeeds for.
 ///
 /// The executable isn't touched until the new one was completely written beside
 /// it and validated, so there's a working one at the path when this fails.
-pub fn replace_executable<TEnvironment: Environment>(
+pub fn replace_executable<TEnvironment: Environment, E: std::error::Error + 'static>(
   environment: &TEnvironment,
   exe_path: &Path,
   bytes: &[u8],
   permissions: FilePermissions,
-  validate: impl FnOnce(&Path) -> Result<()>,
-) -> Result<()> {
+  validate: impl FnOnce(&Path) -> Result<(), E>,
+) -> Result<(), ReplaceExecutableError<E>> {
   let temp_file = TempFile::create(environment, exe_path, bytes)?;
   environment.set_file_permissions(&temp_file.path, permissions)?;
-  validate(&temp_file.path).context("Error validating new executable.")?;
+  validate(&temp_file.path).map_err(ReplaceExecutableError::Validate)?;
   if cfg!(windows) {
     replace_running(environment, &temp_file.path, exe_path)
   } else {
     // this replaces it in a single operation
-    Ok(environment.rename(&temp_file.path, exe_path)?)
+    environment.rename(&temp_file.path, exe_path)?;
+    Ok(())
   }
 }
 
 /// Replaces an executable that may be running on Windows, where it can be renamed
 /// but not replaced.
-fn replace_running(environment: &impl Environment, new_path: &Path, exe_path: &Path) -> Result<()> {
+fn replace_running<E: std::error::Error + 'static>(environment: &impl Environment, new_path: &Path, exe_path: &Path) -> Result<(), ReplaceExecutableError<E>> {
   let old_path = exe_path.with_extension("old.exe");
   environment.rename(exe_path, &old_path)?;
   if let Err(err) = environment.rename(new_path, exe_path) {
-    environment.rename(&old_path, exe_path).with_context(|| {
-      format!(
-        "Upgrade error: {:#}\nError upgrading and then error restoring. The previous executable is at {}",
-        err,
-        old_path.display()
-      )
-    })?;
+    if let Err(restore_err) = environment.rename(&old_path, exe_path) {
+      return Err(ReplaceExecutableError::RestoreFailed { err, old_path, restore_err });
+    }
     return Err(err.into());
   }
   // it would be nice if we could delete the old executable here,
@@ -61,7 +86,7 @@ struct TempFile<'a, TEnvironment: Environment> {
 }
 
 impl<'a, TEnvironment: Environment> TempFile<'a, TEnvironment> {
-  pub fn create(environment: &'a TEnvironment, exe_path: &Path, bytes: &[u8]) -> Result<Self> {
+  pub fn create<E: std::error::Error + 'static>(environment: &'a TEnvironment, exe_path: &Path, bytes: &[u8]) -> Result<Self, ReplaceExecutableError<E>> {
     // in the same directory so that it can be renamed to the executable
     let mut path = get_atomic_path(environment, exe_path);
     if cfg!(windows) {
@@ -76,13 +101,16 @@ impl<'a, TEnvironment: Environment> TempFile<'a, TEnvironment> {
     options.mode = Some(0o700);
     let mut file = environment
       .fs_open(&path, &options)
-      .with_context(|| format!("Error creating {}. Check the permission of the directory.", path.display()))?;
+      .map_err(|err| ReplaceExecutableError::CreateTempFile { path: path.clone(), err })?;
     // created before writing so that it's deleted when that fails
     let temp_file = TempFile { environment, path };
     file
       .write_all(bytes)
       .and_then(|()| file.fs_file_sync_all())
-      .with_context(|| format!("Error writing {}", temp_file.path.display()))?;
+      .map_err(|err| ReplaceExecutableError::WriteTempFile {
+        path: temp_file.path.clone(),
+        err,
+      })?;
     Ok(temp_file)
   }
 }
@@ -96,8 +124,6 @@ impl<TEnvironment: Environment> Drop for TempFile<'_, TEnvironment> {
 
 #[cfg(test)]
 mod test {
-  use anyhow::bail;
-
   use crate::environment::TestEnvironment;
   use crate::environment::TestFilePermissions;
   use crate::utils::fs::DirEntry;
@@ -114,7 +140,7 @@ mod test {
       assert_eq!(path.parent(), Path::new(EXE_PATH).parent());
       assert_eq!(environment.read_file(path).unwrap(), "new");
       assert_eq!(environment.read_file(EXE_PATH).unwrap(), "old");
-      Ok(())
+      Ok::<(), std::io::Error>(())
     })
     .unwrap();
     assert_eq!(environment.read_file(EXE_PATH).unwrap(), "new");
@@ -129,15 +155,17 @@ mod test {
   #[test]
   fn keeps_executable_when_validating_fails() {
     let environment = create_environment();
-    let err = replace(&environment, |_| bail!("Failed.")).unwrap_err();
-    assert_eq!(format!("{:#}", err), "Error validating new executable.: Failed.");
+    let err = replace(&environment, |_| Err(std::io::Error::other("Failed."))).unwrap_err();
+    assert_eq!(dprint_core::plugins::error_to_string(&err), "Error validating new executable: Failed.");
     assert_unchanged(&environment);
   }
 
   #[test]
   fn keeps_executable_when_validating_panics() {
     let environment = create_environment();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replace(&environment, |_| panic!("Failed."))));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      replace(&environment, |_| -> Result<(), std::io::Error> { panic!("Failed.") })
+    }));
     assert!(result.is_err());
     assert_unchanged(&environment);
   }
@@ -146,11 +174,14 @@ mod test {
   fn keeps_executable_when_renaming_fails() {
     let environment = create_environment();
     // causes the rename of the new executable to fail
-    replace(&environment, |path| Ok(environment.remove_file(path)?)).unwrap_err();
+    replace(&environment, |path| environment.remove_file(path)).unwrap_err();
     assert_unchanged(&environment);
   }
 
-  fn replace(environment: &TestEnvironment, validate: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+  fn replace<E: std::error::Error + 'static>(
+    environment: &TestEnvironment,
+    validate: impl FnOnce(&Path) -> Result<(), E>,
+  ) -> Result<(), ReplaceExecutableError<E>> {
     let permissions = FilePermissions::Test(TestFilePermissions { readonly: false });
     replace_executable(environment, Path::new(EXE_PATH), b"new", permissions, validate)
   }

@@ -1,11 +1,10 @@
-use anyhow::Result;
-use anyhow::bail;
 use crossterm::event::Event;
 use crossterm::event::KeyCode;
 
 use super::Logger;
 use super::LoggerRefreshItemKind;
 use super::LoggerTextItem;
+use super::PromptError;
 use crate::utils::terminal::read_terminal_key_press;
 
 struct SelectData<'a> {
@@ -15,7 +14,7 @@ struct SelectData<'a> {
   active_index: usize,
 }
 
-pub fn show_select(logger: &Logger, context_name: &str, prompt: &str, item_hanging_indent: u16, items: &[String]) -> Result<usize> {
+pub fn show_select(logger: &Logger, context_name: &str, prompt: &str, item_hanging_indent: u16, items: &[String]) -> Result<usize, PromptError> {
   let mut data = SelectData {
     prompt,
     item_hanging_indent,
@@ -44,7 +43,7 @@ pub fn show_select(logger: &Logger, context_name: &str, prompt: &str, item_hangi
         }
         KeyCode::Esc | KeyCode::Char('q') => {
           logger.remove_refresh_item(LoggerRefreshItemKind::Selection);
-          bail!("Selection cancelled.");
+          return Err(PromptError::SelectionCancelled);
         }
         _ => {}
       }

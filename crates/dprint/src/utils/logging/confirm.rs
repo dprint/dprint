@@ -1,11 +1,10 @@
-use anyhow::Result;
-use anyhow::bail;
 use crossterm::event::Event;
 use crossterm::event::KeyCode;
 
 use super::Logger;
 use super::LoggerRefreshItemKind;
 use super::LoggerTextItem;
+use super::PromptError;
 use crate::utils::terminal::read_terminal_key_press;
 
 pub trait ShowConfirmStrategy {
@@ -39,7 +38,7 @@ impl ShowConfirmStrategy for BasicShowConfirmStrategy<'_> {
   }
 }
 
-pub fn show_confirm(logger: &Logger, context_name: &str, strategy: &dyn ShowConfirmStrategy) -> Result<bool> {
+pub fn show_confirm(logger: &Logger, context_name: &str, strategy: &dyn ShowConfirmStrategy) -> Result<bool, PromptError> {
   let result = loop {
     let text_items = vec![LoggerTextItem::Text(strategy.render(None))];
     logger.set_refresh_item(LoggerRefreshItemKind::Selection, text_items);
@@ -57,7 +56,7 @@ pub fn show_confirm(logger: &Logger, context_name: &str, strategy: &dyn ShowConf
         }
         KeyCode::Esc => {
           logger.remove_refresh_item(LoggerRefreshItemKind::Selection);
-          bail!("Confirmation cancelled.");
+          return Err(PromptError::ConfirmationCancelled);
         }
         _ => {}
       }

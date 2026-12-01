@@ -4,13 +4,12 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::path::PathBuf;
 
-use anyhow::Context;
-use anyhow::Result;
 use ignore::Match;
 use ignore::gitignore::Gitignore;
 use ignore::gitignore::GitignoreBuilder;
 use ignore::overrides::Override;
 use ignore::overrides::OverrideBuilder;
+use thiserror::Error;
 
 use crate::environment::CanonicalizedPathBuf;
 
@@ -20,6 +19,18 @@ use super::GlobPatterns;
 use super::file_name_filter::FileNameFilter;
 use super::is_pattern;
 use super::unescape_glob_text;
+
+#[derive(Debug, Error)]
+pub enum GlobMatcherError {
+  #[error(transparent)]
+  Ignore(#[from] ignore::Error),
+  #[error("{message}")]
+  TooManyPatterns {
+    message: String,
+    #[source]
+    err: ignore::Error,
+  },
+}
 
 pub struct GlobMatcherOptions {
   pub case_sensitive: bool,
@@ -56,7 +67,7 @@ pub struct GlobMatcher {
 }
 
 impl GlobMatcher {
-  pub fn new(patterns: GlobPatterns, opts: &GlobMatcherOptions) -> Result<GlobMatcher> {
+  pub fn new(patterns: GlobPatterns, opts: &GlobMatcherOptions) -> Result<GlobMatcher, GlobMatcherError> {
     let base_dir = patterns
       .config_includes
       .as_ref()
@@ -344,7 +355,7 @@ impl ExcludeMatcher {
   }
 }
 
-fn build_include_matcher(patterns: &[GlobPattern], opts: &GlobMatcherOptions, base_dir: &CanonicalizedPathBuf) -> Result<IncludeMatcher> {
+fn build_include_matcher(patterns: &[GlobPattern], opts: &GlobMatcherOptions, base_dir: &CanonicalizedPathBuf) -> Result<IncludeMatcher, GlobMatcherError> {
   let use_fast_path = can_use_literal_fast_path(patterns, opts);
   let mut literal_paths = HashSet::new();
   let mut builder = OverrideBuilder::new(base_dir);
@@ -370,15 +381,21 @@ fn build_include_matcher(patterns: &[GlobPattern], opts: &GlobMatcherOptions, ba
 
   Ok(IncludeMatcher {
     literal_paths,
-    matcher: builder.build().with_context(too_many_patterns_message)?,
+    matcher: builder.build().map_err(|err| GlobMatcherError::TooManyPatterns {
+      message: too_many_patterns_message(),
+      err,
+    })?,
     negated_matcher: match negated_builder {
-      Some(builder) => Some(builder.build().with_context(too_many_patterns_message)?),
+      Some(builder) => Some(builder.build().map_err(|err| GlobMatcherError::TooManyPatterns {
+        message: too_many_patterns_message(),
+        err,
+      })?),
       None => None,
     },
   })
 }
 
-fn build_exclude_matcher(patterns: &[GlobPattern], opts: &GlobMatcherOptions, base_dir: &CanonicalizedPathBuf) -> Result<ExcludeMatcher> {
+fn build_exclude_matcher(patterns: &[GlobPattern], opts: &GlobMatcherOptions, base_dir: &CanonicalizedPathBuf) -> Result<ExcludeMatcher, GlobMatcherError> {
   let use_fast_path = can_use_literal_fast_path(patterns, opts);
   let mut literal_paths = HashSet::new();
   let mut builder = GitignoreBuilder::new(base_dir);
@@ -394,7 +411,10 @@ fn build_exclude_matcher(patterns: &[GlobPattern], opts: &GlobMatcherOptions, ba
 
   Ok(ExcludeMatcher {
     literal_paths,
-    matcher: builder.build().with_context(too_many_patterns_message)?,
+    matcher: builder.build().map_err(|err| GlobMatcherError::TooManyPatterns {
+      message: too_many_patterns_message(),
+      err,
+    })?,
   })
 }
 

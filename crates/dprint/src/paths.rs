@@ -1,5 +1,3 @@
-use anyhow::Context;
-use anyhow::Result;
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -20,6 +18,7 @@ use crate::patterns::process_config_patterns;
 use crate::plugins::PluginNameResolutionMaps;
 use crate::plugins::ResolvedPluginNames;
 use crate::resolution::PluginWithConfig;
+use crate::utils::GlobError;
 use crate::utils::GlobOptions;
 use crate::utils::GlobOutput;
 use crate::utils::GlobPattern;
@@ -28,6 +27,16 @@ use crate::utils::GlobPatterns;
 use crate::utils::glob;
 use crate::utils::is_negated_glob;
 use crate::utils::read_file_shebang_line;
+
+#[derive(Debug, Error)]
+pub enum GetFilePathsError {
+  #[error("Failed running git staged")]
+  GitStaged(#[source] std::io::Error),
+  #[error("Failed running git status")]
+  GitDirty(#[source] std::io::Error),
+  #[error(transparent)]
+  Glob(#[from] GlobError),
+}
 
 /// Struct that allows using plugin names as a key
 /// in a hash map.
@@ -117,7 +126,7 @@ pub fn get_file_paths_by_plugins(
   file_paths: Vec<PathBuf>,
   mut shebang_lines: HashMap<PathBuf, Vec<u8>>,
   environment: &impl Environment,
-) -> Result<FilesPathsByPlugins> {
+) -> FilesPathsByPlugins {
   let mut file_paths_by_plugin: HashMap<PluginNames, Vec<PathBuf>> = HashMap::new();
   let mut plugin_names_builder = PluginNamesBuilder::default();
 
@@ -140,7 +149,7 @@ pub fn get_file_paths_by_plugins(
     }
   }
 
-  Ok(FilesPathsByPlugins(file_paths_by_plugin))
+  FilesPathsByPlugins(file_paths_by_plugin)
 }
 
 /// Resolves the plugins for a file on disk, reading its shebang line when it's
@@ -181,15 +190,15 @@ pub async fn get_and_resolve_file_paths<'a>(
   include_scope: IncludeScope,
   plugins: impl Iterator<Item = &'a PluginWithConfig>,
   environment: &impl Environment,
-) -> Result<GlobOutput> {
+) -> Result<GlobOutput, GetFilePathsError> {
   let cwd = environment.cwd();
   let mut file_patterns = get_all_file_patterns(config, args, &cwd, environment);
 
   if args.only_staged {
-    let staged_files = environment.get_staged_files().context("Failed running git staged.")?;
+    let staged_files = environment.get_staged_files().map_err(GetFilePathsError::GitStaged)?;
     file_patterns.arg_includes = Some(process_cli_path_args(&staged_files, &cwd, environment));
   } else if args.only_dirty {
-    let dirty_files = environment.get_dirty_files().context("Failed running git status.")?;
+    let dirty_files = environment.get_dirty_files().map_err(GetFilePathsError::GitDirty)?;
     file_patterns.arg_includes = Some(process_cli_path_args(&dirty_files, &cwd, environment));
   }
 
@@ -227,7 +236,7 @@ pub async fn get_and_resolve_file_paths<'a>(
     file_patterns.config_includes_from_plugins = true;
   }
 
-  get_and_resolve_file_patterns(config, file_patterns, args.no_gitignore, config_discovery, include_scope, environment).await
+  Ok(get_and_resolve_file_patterns(config, file_patterns, args.no_gitignore, config_discovery, include_scope, environment).await?)
 }
 
 /// Where a config file's includes may match files.
@@ -248,7 +257,7 @@ async fn get_and_resolve_file_patterns(
   config_discovery: ConfigDiscovery,
   include_scope: IncludeScope,
   environment: &impl Environment,
-) -> Result<GlobOutput> {
+) -> Result<GlobOutput, GlobError> {
   let cwd = environment.cwd();
   let is_cwd_in_base = cwd.starts_with(&config.base_path);
   let is_in_sub_dir = cwd != config.base_path && is_cwd_in_base;

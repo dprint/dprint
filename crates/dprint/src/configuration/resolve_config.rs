@@ -4,13 +4,13 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use anyhow::Result;
-use anyhow::bail;
+use boxed_error::Boxed;
 use deno_terminal::colors;
 use dprint_core::async_runtime::FutureExt;
 use dprint_core::async_runtime::LocalBoxFuture;
 use dprint_core::async_runtime::future;
 use dprint_core::configuration::ConfigKeyValue;
+use dprint_core::plugins::error_to_string;
 use indexmap::IndexMap;
 use thiserror::Error;
 
@@ -20,6 +20,7 @@ use crate::arg_parser::SubCommand;
 use crate::cache::RemoteCacheMode;
 use crate::configuration::ConfigMap;
 use crate::configuration::ConfigMapValue;
+use crate::configuration::DeserializeConfigError;
 use crate::configuration::deserialize_config;
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
@@ -28,18 +29,23 @@ use crate::patterns::ConfigPatternBases;
 use crate::patterns::new_config_glob_pattern;
 use crate::patterns::process_config_pattern;
 use crate::patterns::relative_to_descendant_dir;
+use crate::plugins::ParsePluginSourceReferenceError;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::parse_plugin_source_reference;
 use crate::utils::DownloadPolicy;
 use crate::utils::Downloader;
 use crate::utils::GlobPatternKind;
+use crate::utils::ParseNpmSpecifierError;
 use crate::utils::PathSource;
 use crate::utils::PluginKind;
+use crate::utils::PromptError;
+use crate::utils::ResolveUrlOrFilePathError;
 use crate::utils::ResolvedFilePathWithBytes;
 use crate::utils::ResolvedFilePathWithText;
 use crate::utils::ResolvedFilePathWithTextRef;
 use crate::utils::ShowConfirmStrategy;
 use crate::utils::UntrustedDownloadError;
+use crate::utils::VerifyChecksumError;
 use crate::utils::get_sha256_checksum;
 use crate::utils::is_negated_glob;
 use crate::utils::is_url_cached;
@@ -49,6 +55,7 @@ use crate::utils::resolve_url_or_file_path_to_file_with_cache;
 use crate::utils::resolve_url_or_file_path_to_path_source;
 use crate::utils::verify_sha256_checksum;
 
+use super::resolve_main_config_path::ResolveMainConfigPathError;
 use super::resolve_main_config_path::ResolvedConfigPathWithText;
 use super::resolve_main_config_path::get_config_file_display;
 use super::resolve_main_config_path::get_config_file_lookup;
@@ -56,6 +63,7 @@ use super::resolve_main_config_path::get_config_file_path;
 use super::resolve_main_config_path::get_default_config_file_in_ancestor_directories;
 use super::resolve_main_config_path::resolve_main_config_path_and_bytes;
 use super::resolve_npm_extends::NpmExtendsResolver;
+use super::resolve_npm_extends::ResolveNpmExtendsError;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedConfig {
@@ -136,22 +144,156 @@ impl ResolvedConfig {
   }
 }
 
+#[derive(Debug, Boxed)]
+pub struct ResolveConfigError(pub Box<ResolveConfigErrorKind>);
+
 #[derive(Debug, Error)]
-#[error(transparent)]
-pub enum ResolveConfigError {
+pub enum ResolveConfigErrorKind {
   #[error(
     "No config file found at {}. Did you mean to create (dprint init) or specify one (--config <path>)?\n\n{}",
     .config_path.display(),
     colors::gray("Note: dprint now supports global configuration. Set it up with `dprint init --global` then edit with `dprint config edit --global`")
   )]
-  NotFound {
-    config_path: CanonicalizedPathBuf,
-    #[source]
-    inner: Option<anyhow::Error>,
-  },
+  NotFound { config_path: CanonicalizedPathBuf },
   #[error("Config discovery was disabled and no plugins (--plugins <url/path>) and/or config (--config <path>) was specified.")]
   ConfigDiscoveryDisabled,
-  Other(#[from] anyhow::Error),
+  #[error("Did not format directory without configuration file. Run `dprint fmt .` or `dprint fmt --config-discovery=global` to bypass this error.")]
+  NonInteractiveGlobalConfig,
+  #[error("Confirmation cancelled.")]
+  ConfirmationCancelled,
+  #[error(transparent)]
+  Prompt(#[from] PromptError),
+  #[error(transparent)]
+  ResolveMainConfigPath(#[from] ResolveMainConfigPathError),
+  #[error(transparent)]
+  ResolveUrlOrFilePath(#[from] ResolveUrlOrFilePathError),
+  #[error(transparent)]
+  ResolveNpmExtends(#[from] ResolveNpmExtendsError),
+  #[error(transparent)]
+  ParsePluginSource(#[from] ParsePluginSourceReferenceError),
+  #[error(transparent)]
+  ParseNpmSpecifier(#[from] ParseNpmSpecifierError),
+  #[error(transparent)]
+  UntrustedDownload(#[from] UntrustedDownloadError),
+  #[error(transparent)]
+  Utf8(#[from] std::string::FromUtf8Error),
+  #[error("Error deserializing. {0}")]
+  Deserialize(DeserializeConfigError),
+  #[error("The global configuration file cannot specify \"inherit\": true because there is no configuration file for it to inherit from.")]
+  GlobalConfigCannotInherit,
+  #[error("Circular extends detected: {chain} -> {target}")]
+  CircularExtends { chain: String, target: String },
+  #[error("Circular inherit detected: {chain} -> {target}")]
+  CircularInherit { chain: String, target: String },
+  #[error("Invalid checksum for extended configuration '{specifier}'.\n\n{err}{hint}")]
+  InvalidExtendsChecksum {
+    specifier: String,
+    err: VerifyChecksumError,
+    hint: &'static str,
+  },
+  #[error(
+    "Expected a checksum for '{specifier}' because it's extended by configuration that was extended with a checksum. \
+    Specify it with an @ followed by the 64 character SHA-256 checksum of the file (ex. {specifier}@<checksum>)."
+  )]
+  MissingExtendsChecksum { specifier: String },
+  #[error(
+    "Cannot extend '{specifier}' in a configuration file from the npm registry. \
+    Only relative paths to files in the package, npm specifiers, and http(s) urls are supported."
+  )]
+  DisallowedNpmRegistryExtends { specifier: String },
+  #[error(
+    "The configuration for \"{key}\" was locked, but a parent configuration specified it. \
+    Locked configurations cannot have their properties overridden."
+  )]
+  LockedPluginConfig { key: String },
+  #[error("Extends in configuration must be a string or an array of strings.")]
+  InvalidExtendsProperty,
+  #[error("Cannot use ${{configDir}} template in remote configuration files. Maybe use ${{originConfigDir}} instead?")]
+  ConfigDirInRemote,
+  #[error("Cannot use ${{originConfigDir}} template when the origin configuration file ({url}) is remote.")]
+  OriginConfigDirInRemote { url: String },
+  #[error("Cannot use ${{originConfigDir}} template when the origin configuration file ({specifier}) is an npm package.")]
+  OriginConfigDirInNpm { specifier: String },
+  #[error(
+    "Unknown template literal ${{{name}}}. Only ${{configDir}} and ${{originConfigDir}} are supported. \
+    If you meant to pass this to a plugin, escape the dollar sign with two back slashes."
+  )]
+  UnknownTemplateLiteral { name: String },
+  #[error("Expected array in '{property_name}' property.")]
+  ExpectedArrayProperty { property_name: String },
+  #[error("The 'shebangs' property must be an object that maps shebang lines to file extensions.")]
+  InvalidShebangsObject,
+  #[error("Expected the key '{shebang}' in the 'shebangs' property to be a shebang line starting with '#!'.")]
+  InvalidShebangKey { shebang: String },
+  #[error("Expected a file extension (ex. \"sh\") for shebang '{shebang}' in the 'shebangs' property, but found '{extension}'.")]
+  InvalidShebangExtension { shebang: String, extension: String },
+  #[error("Expected a string file extension for shebang '{shebang}' in the 'shebangs' property.")]
+  ExpectedShebangExtensionString { shebang: String },
+  #[error("Expected object in 'shebangs' property.")]
+  ExpectedShebangsObject,
+  #[error("Expected a boolean, \"content\", or \"metadata\" in 'incremental' property.")]
+  InvalidIncrementalProperty,
+  #[error("Expected boolean in '{property_name}' property.")]
+  ExpectedBoolProperty { property_name: String },
+  #[error("{0}")]
+  ConfigDiagnostics(String),
+  #[error("{}\n    at {config_source}", error_to_string(err))]
+  AtSource { err: ResolveConfigError, config_source: String },
+}
+
+impl ResolveConfigError {
+  pub fn as_untrusted_download(&self) -> Option<&UntrustedDownloadError> {
+    match self.as_kind() {
+      ResolveConfigErrorKind::UntrustedDownload(err) => Some(err),
+      ResolveConfigErrorKind::ResolveMainConfigPath(err) => err.as_untrusted_download(),
+      ResolveConfigErrorKind::ResolveUrlOrFilePath(err) => err.as_untrusted_download(),
+      ResolveConfigErrorKind::ResolveNpmExtends(err) => err.as_untrusted_download(),
+      ResolveConfigErrorKind::ParsePluginSource(err) => err.as_untrusted_download(),
+      ResolveConfigErrorKind::AtSource { err, .. } => err.as_untrusted_download(),
+      ResolveConfigErrorKind::NotFound { .. }
+      | ResolveConfigErrorKind::ConfigDiscoveryDisabled
+      | ResolveConfigErrorKind::NonInteractiveGlobalConfig
+      | ResolveConfigErrorKind::ConfirmationCancelled
+      | ResolveConfigErrorKind::Prompt(_)
+      | ResolveConfigErrorKind::ParseNpmSpecifier(_)
+      | ResolveConfigErrorKind::Utf8(_)
+      | ResolveConfigErrorKind::Deserialize(_)
+      | ResolveConfigErrorKind::GlobalConfigCannotInherit
+      | ResolveConfigErrorKind::CircularExtends { .. }
+      | ResolveConfigErrorKind::CircularInherit { .. }
+      | ResolveConfigErrorKind::InvalidExtendsChecksum { .. }
+      | ResolveConfigErrorKind::MissingExtendsChecksum { .. }
+      | ResolveConfigErrorKind::DisallowedNpmRegistryExtends { .. }
+      | ResolveConfigErrorKind::LockedPluginConfig { .. }
+      | ResolveConfigErrorKind::InvalidExtendsProperty
+      | ResolveConfigErrorKind::ConfigDirInRemote
+      | ResolveConfigErrorKind::OriginConfigDirInRemote { .. }
+      | ResolveConfigErrorKind::OriginConfigDirInNpm { .. }
+      | ResolveConfigErrorKind::UnknownTemplateLiteral { .. }
+      | ResolveConfigErrorKind::ExpectedArrayProperty { .. }
+      | ResolveConfigErrorKind::InvalidShebangsObject
+      | ResolveConfigErrorKind::InvalidShebangKey { .. }
+      | ResolveConfigErrorKind::InvalidShebangExtension { .. }
+      | ResolveConfigErrorKind::ExpectedShebangExtensionString { .. }
+      | ResolveConfigErrorKind::ExpectedShebangsObject
+      | ResolveConfigErrorKind::InvalidIncrementalProperty
+      | ResolveConfigErrorKind::ExpectedBoolProperty { .. }
+      | ResolveConfigErrorKind::ConfigDiagnostics(_) => None,
+    }
+  }
+
+  fn with_source(self, source: &PathSource) -> Self {
+    // keep untrusted download errors unwrapped at the top level so formatting doesn't add `at ...`
+    if self.as_untrusted_download().is_some() {
+      self
+    } else {
+      ResolveConfigErrorKind::AtSource {
+        err: self,
+        config_source: source.display(),
+      }
+      .into_box()
+    }
+  }
 }
 
 pub async fn resolve_config_from_args(args: &CliArgs, downloader: &Downloader<impl Environment>) -> Result<ResolvedConfig, ResolveConfigError> {
@@ -194,13 +336,11 @@ pub async fn resolve_config_from_args(args: &CliArgs, downloader: &Downloader<im
         && !(args.config_discovery_arg_set() && matches!(args.config_discovery(environment), ConfigDiscovery::Global))
       {
         if !environment.is_terminal_interactive() {
-          return Err(ResolveConfigError::Other(anyhow::anyhow!(
-            "Did not format directory without configuration file. Run `dprint fmt .` or `dprint fmt --config-discovery=global` to bypass this error."
-          )));
+          return Err(ResolveConfigErrorKind::NonInteractiveGlobalConfig.into_box());
         } else if !environment.confirm_with_strategy(&ConfirmFormatGlobalConfigStrategy {
           directory: resolved_config_path.base_path.as_ref(),
         })? {
-          return Err(ResolveConfigError::Other(anyhow::anyhow!("Confirmation cancelled.")));
+          return Err(ResolveConfigErrorKind::ConfirmationCancelled.into_box());
         }
       }
       resolve_config_from_path_with_ancestors(&resolved_config_path, args.extends_remote_cache_mode(), downloader).await?
@@ -226,12 +366,14 @@ pub async fn resolve_config_from_args(args: &CliArgs, downloader: &Downloader<im
           plugins: Vec::new(),
         }
       } else if args.config_discovery(environment).traverse_ancestors() {
-        return Err(ResolveConfigError::NotFound {
-          config_path: environment.cwd().join_panic_relative("dprint.json"),
-          inner: None,
-        });
+        return Err(
+          ResolveConfigErrorKind::NotFound {
+            config_path: environment.cwd().join_panic_relative("dprint.json"),
+          }
+          .into_box(),
+        );
       } else {
-        return Err(ResolveConfigError::ConfigDiscoveryDisabled);
+        return Err(ResolveConfigErrorKind::ConfigDiscoveryDisabled.into_box());
       }
     }
   };
@@ -291,7 +433,7 @@ fn resolve_config_from_path_with_ancestors_inner<'a, TEnvironment: Environment>(
     };
     // the ancestor config file may also inherit
     let ancestor_config = resolve_config_from_path_with_ancestors_inner(&ancestor_config_file, remote_cache_mode, downloader, inherit_chain).await?;
-    Ok(inherit_config(config, &ancestor_config)?)
+    inherit_config(config, &ancestor_config)
   }
   .boxed_local()
 }
@@ -317,11 +459,7 @@ async fn resolve_config_from_path_with_bytes_inner<TEnvironment: Environment>(
   let environment = downloader.environment();
   let base_source = config_path_and_text.source.parent();
   // the errors of the file's contents say which configuration file they're in
-  let with_source = |err: anyhow::Error| match UntrustedDownloadError::find(&err) {
-    // keep this one's type so the editors can ask the user to allow it (ex. a plugin on another machine)
-    Some(_) => err,
-    None => anyhow::anyhow!("{:#}\n    at {}", err, config_path_and_text.source.display()),
-  };
+  let with_source = |err: ResolveConfigError| err.with_source(&config_path_and_text.source);
   let mut config_map = get_config_map_from_path(ConfigPathContext {
     current: config_path_and_text.as_file_path_with_text_ref(),
     origin: &config_path_and_text.source,
@@ -373,12 +511,9 @@ async fn resolve_config_from_path_with_bytes_inner<TEnvironment: Environment>(
   let inherit = take_bool_from_config_map(&mut config_map, "inherit").map_err(with_source)?;
   if inherit == Some(true) && config_path_and_text.is_global_config {
     return Err(
-      anyhow::anyhow!(
-        "The global configuration file cannot specify \"inherit\": true because there is no configuration file for it to inherit from.
-    at {}",
-        config_path_and_text.source.display()
-      )
-      .into(),
+      ResolveConfigErrorKind::GlobalConfigCannotInherit
+        .into_box()
+        .with_source(&config_path_and_text.source),
     );
   }
   config_map.shift_remove("projectType"); // this was an old config property that's no longer used
@@ -417,7 +552,7 @@ async fn resolve_config_from_path_with_bytes_inner<TEnvironment: Environment>(
     requires_checksum: false,
     is_in_pinned_npm_package: false,
   };
-  Ok(resolve_extends(resolved_config, extends, extends_context, downloader.clone()).await?)
+  resolve_extends(resolved_config, extends, extends_context, downloader.clone()).await
 }
 
 /// Merges the ancestor (`parent`) configuration into a nested configuration
@@ -429,7 +564,7 @@ async fn resolve_config_from_path_with_bytes_inner<TEnvironment: Environment>(
 /// merged with the nested config winning on conflicts.
 ///
 /// Note: `includes` are not inherited.
-pub fn inherit_config(mut config: ResolvedConfig, parent: &ResolvedConfig) -> Result<ResolvedConfig> {
+pub fn inherit_config(mut config: ResolvedConfig, parent: &ResolvedConfig) -> Result<ResolvedConfig, ResolveConfigError> {
   // plugins specified in the nested config have precedence over the ancestor's
   config.plugins.extend(parent.plugins.iter().cloned());
   config.plugins = filter_duplicate_plugin_sources(std::mem::take(&mut config.plugins));
@@ -567,7 +702,7 @@ fn resolve_extends<TEnvironment: Environment>(
   extends: Vec<String>,
   context: ExtendsContext,
   downloader: Downloader<TEnvironment>,
-) -> LocalBoxFuture<'static, Result<ResolvedConfig>> {
+) -> LocalBoxFuture<'static, Result<ResolvedConfig, ResolveConfigError>> {
   // boxed because of recursion
   async move {
     // get the files in parallel, then merge them in order of precedence
@@ -584,10 +719,12 @@ fn resolve_extends<TEnvironment: Environment>(
         add_local_dependency(&mut resolved_config, path.as_ref());
       }
       if context.ancestors.contains(&resolved_file.source) {
-        bail!(
-          "Circular extends detected: {} -> {}",
-          context.ancestors.iter().map(|source| source.display()).collect::<Vec<_>>().join(" -> "),
-          resolved_file.source.display(),
+        return Err(
+          ResolveConfigErrorKind::CircularExtends {
+            chain: context.ancestors.iter().map(|source| source.display()).collect::<Vec<_>>().join(" -> "),
+            target: resolved_file.source.display(),
+          }
+          .into_box(),
         );
       }
       // only a specifier in trusted configuration can be given a checksum that
@@ -597,12 +734,9 @@ fn resolve_extends<TEnvironment: Environment>(
       } else {
         None
       };
-      resolved_config = match handle_config_file(&resolved_file, checksum_hint_specifier, resolved_config, pinning, &context, &downloader).await {
-        Ok(resolved_config) => resolved_config,
-        // keep this one's type so the editors can ask the user to allow it
-        Err(err) if UntrustedDownloadError::find(&err).is_some() => return Err(err),
-        Err(err) => bail!("{:#}\n    at {}", err, resolved_file.source.display()),
-      }
+      resolved_config = handle_config_file(&resolved_file, checksum_hint_specifier, resolved_config, pinning, &context, &downloader)
+        .await
+        .map_err(|err| err.with_source(&resolved_file.source))?;
     }
     Ok(resolved_config)
   }
@@ -632,7 +766,7 @@ async fn resolve_extends_file_with_checksum(
   specifier: &str,
   context: &ExtendsContext,
   downloader: &Downloader<impl Environment>,
-) -> Result<ExtendedConfigFile> {
+) -> Result<ExtendedConfigFile, ResolveConfigError> {
   let (specifier_without_checksum, checksum) = parse_extends_checksum(specifier)?;
   if specifier.starts_with("npm:") {
     // the npm resolver verifies the checksum of the package's tarball
@@ -664,7 +798,14 @@ async fn resolve_extends_file_with_checksum(
           RemoteCacheMode::CacheOnly { .. } if !file.source.is_local() => "\n\nIt may be out of date. Run `dprint install` to check for a newer one.",
           _ => "",
         };
-        bail!("Invalid checksum for extended configuration '{}'.\n\n{:#}{}", specifier, err, hint);
+        return Err(
+          ResolveConfigErrorKind::InvalidExtendsChecksum {
+            specifier: specifier.to_string(),
+            err,
+            hint,
+          }
+          .into_box(),
+        );
       }
       Ok(ExtendedConfigFile {
         file,
@@ -695,15 +836,13 @@ async fn resolve_extends_file_with_checksum(
 /// IMPORTANT: Everything a configuration file extended with a checksum extends
 /// must also have a checksum. Otherwise the configuration the checksum is for
 /// could change what's extended out from under it.
-fn ensure_checksum_if_required(specifier: &str, checksum: Option<&str>, context: &ExtendsContext) -> Result<()> {
+fn ensure_checksum_if_required(specifier: &str, checksum: Option<&str>, context: &ExtendsContext) -> Result<(), ResolveConfigError> {
   if checksum.is_none() && context.requires_checksum {
-    bail!(
-      concat!(
-        "Expected a checksum for '{}' because it's extended by configuration that was extended with a checksum. ",
-        "Specify it with an @ followed by the 64 character SHA-256 checksum of the file (ex. {}@<checksum>)."
-      ),
-      specifier,
-      specifier,
+    return Err(
+      ResolveConfigErrorKind::MissingExtendsChecksum {
+        specifier: specifier.to_string(),
+      }
+      .into_box(),
     );
   }
   Ok(())
@@ -711,7 +850,7 @@ fn ensure_checksum_if_required(specifier: &str, checksum: Option<&str>, context:
 
 /// Splits the checksum from the end of an `extends` specifier, which is an @
 /// followed by the SHA-256 checksum of the configuration file.
-fn parse_extends_checksum(specifier: &str) -> Result<(&str, Option<&str>)> {
+fn parse_extends_checksum(specifier: &str) -> Result<(&str, Option<&str>), ParseNpmSpecifierError> {
   let checksum = if specifier.starts_with("npm:") {
     // the npm specifier parser knows an @ for the version from one for a checksum
     parse_npm_specifier(specifier)?
@@ -734,41 +873,45 @@ async fn resolve_extends_file(
   context: &ExtendsContext,
   remote_cache_mode: RemoteCacheMode,
   downloader: &Downloader<impl Environment>,
-) -> Result<ResolvedFilePathWithBytes> {
+) -> Result<ResolvedFilePathWithBytes, ResolveConfigError> {
   // what needs to be downloaded errors instead, so there's nothing to ask about
   if !matches!(remote_cache_mode, RemoteCacheMode::CacheOnly { .. }) {
     ensure_download_allowed(specifier, context, downloader)?;
   }
   let base_path = &context.base_path;
   if specifier.starts_with("npm:") {
-    context.npm_resolver.resolve(specifier, base_path, remote_cache_mode, downloader).await
+    Ok(context.npm_resolver.resolve(specifier, base_path, remote_cache_mode, downloader).await?)
   } else if let PathSource::Npm(npm_base) = base_path {
     if is_http_url(specifier) {
-      resolve_url_or_file_path_to_file_with_cache(specifier, base_path, remote_cache_mode, downloader).await
+      Ok(resolve_url_or_file_path_to_file_with_cache(specifier, base_path, remote_cache_mode, downloader).await?)
     } else if is_relative_path(specifier) {
       // a config file in an npm package extending another file in the package
-      context.npm_resolver.resolve_relative(specifier, npm_base, remote_cache_mode, downloader).await
+      Ok(
+        context
+          .npm_resolver
+          .resolve_relative(specifier, npm_base, remote_cache_mode, downloader)
+          .await?,
+      )
     } else {
       // IMPORTANT: Never allow configuration from the npm registry to extend a
       // file on the local machine because that file would be considered local
       // configuration and so wouldn't have the remote configuration restrictions.
-      bail!(
-        concat!(
-          "Cannot extend '{}' in a configuration file from the npm registry. ",
-          "Only relative paths to files in the package, npm specifiers, and http(s) urls are supported."
-        ),
-        specifier,
-      );
+      Err(
+        ResolveConfigErrorKind::DisallowedNpmRegistryExtends {
+          specifier: specifier.to_string(),
+        }
+        .into_box(),
+      )
     }
   } else {
-    resolve_url_or_file_path_to_file_with_cache(specifier, base_path, remote_cache_mode, downloader).await
+    Ok(resolve_url_or_file_path_to_file_with_cache(specifier, base_path, remote_cache_mode, downloader).await?)
   }
 }
 
 /// Errors when the extended configuration file needs to be downloaded from
 /// where the download policy doesn't allow without asking the user (ex. a
 /// domain that isn't trusted). One that was downloaded before may be used.
-fn ensure_download_allowed(specifier: &str, context: &ExtendsContext, downloader: &Downloader<impl Environment>) -> Result<()> {
+fn ensure_download_allowed(specifier: &str, context: &ExtendsContext, downloader: &Downloader<impl Environment>) -> Result<(), UntrustedDownloadError> {
   let environment = downloader.environment();
   let download_policy = environment.download_policy();
   if matches!(download_policy, DownloadPolicy::All) {
@@ -811,7 +954,7 @@ async fn handle_config_file<TEnvironment: Environment>(
   pinning: ExtendsPinning,
   extends_context: &ExtendsContext,
   downloader: &Downloader<TEnvironment>,
-) -> Result<ResolvedConfig> {
+) -> Result<ResolvedConfig, ResolveConfigError> {
   let environment = downloader.environment();
   let mut new_config_map = get_config_map_from_path(ConfigPathContext {
     current: config_path_and_text.as_ref(),
@@ -958,7 +1101,11 @@ async fn handle_config_file<TEnvironment: Environment>(
 
 /// Finds the closest config file in the ancestor directories of the directory
 /// a config file that has specified `"inherit": true` applies to.
-fn find_config_file_to_inherit(config_dir: &Path, environment: &impl Environment, inherit_chain: &[PathSource]) -> Result<Option<ResolvedConfigPathWithText>> {
+fn find_config_file_to_inherit(
+  config_dir: &Path,
+  environment: &impl Environment,
+  inherit_chain: &[PathSource],
+) -> Result<Option<ResolvedConfigPathWithText>, ResolveConfigError> {
   // what's above the root of a share isn't on it (ex. `/net/dprint.json` is a host named `dprint.json`)
   let ancestor_paths = environment.download_policy().ancestor_paths(config_dir);
   let Some(ancestor_dir) = ancestor_paths.parent_on_share(environment, config_dir) else {
@@ -968,10 +1115,12 @@ fn find_config_file_to_inherit(config_dir: &Path, environment: &impl Environment
     return Ok(None);
   };
   if inherit_chain.contains(&ancestor_config_file.source) {
-    bail!(
-      "Circular inherit detected: {} -> {}",
-      inherit_chain.iter().map(|source| source.display()).collect::<Vec<_>>().join(" -> "),
-      ancestor_config_file.source.display(),
+    return Err(
+      ResolveConfigErrorKind::CircularInherit {
+        chain: inherit_chain.iter().map(|source| source.display()).collect::<Vec<_>>().join(" -> "),
+        target: ancestor_config_file.source.display(),
+      }
+      .into_box(),
     );
   }
   Ok(Some(ancestor_config_file))
@@ -990,7 +1139,7 @@ fn warn_no_config_to_inherit(config_source: &PathSource, environment: &impl Envi
 /// This is used both when resolving `extends` (the extended config is the lower
 /// precedence `source`) and when a nested config `inherit`s its ancestor (the
 /// ancestor config is the lower precedence `source`).
-fn merge_config_map_into(target: &mut ConfigMap, source: ConfigMap) -> Result<()> {
+fn merge_config_map_into(target: &mut ConfigMap, source: ConfigMap) -> Result<(), ResolveConfigError> {
   for (key, value) in source {
     match value {
       ConfigMapValue::KeyValue(key_value) => {
@@ -1004,13 +1153,7 @@ fn merge_config_map_into(target: &mut ConfigMap, source: ConfigMap) -> Result<()
           if let ConfigMapValue::PluginConfig(target_obj) = target_obj {
             // check for locked configuration
             if obj.locked && (!target_obj.properties.is_empty() || !target_obj.overrides.is_empty()) {
-              bail!(
-                concat!(
-                  "The configuration for \"{}\" was locked, but a parent configuration specified it. ",
-                  "Locked configurations cannot have their properties overridden."
-                ),
-                key
-              );
+              return Err(ResolveConfigErrorKind::LockedPluginConfig { key }.into_box());
             }
 
             // now the properties
@@ -1041,11 +1184,11 @@ fn merge_config_map_into(target: &mut ConfigMap, source: ConfigMap) -> Result<()
   Ok(())
 }
 
-fn take_extends(config_map: &mut ConfigMap) -> Result<Vec<String>> {
+fn take_extends(config_map: &mut ConfigMap) -> Result<Vec<String>, ResolveConfigError> {
   match config_map.shift_remove("extends") {
     Some(ConfigMapValue::KeyValue(ConfigKeyValue::String(url_or_file_path))) => Ok(vec![url_or_file_path]),
     Some(ConfigMapValue::Vec(url_or_file_paths)) => Ok(url_or_file_paths),
-    Some(_) => bail!("Extends in configuration must be a string or an array of strings."),
+    Some(_) => Err(ResolveConfigErrorKind::InvalidExtendsProperty.into_box()),
     None => Ok(Vec::new()),
   }
 }
@@ -1061,18 +1204,15 @@ struct ConfigPathContext<'a> {
   origin: &'a PathSource,
 }
 
-fn get_config_map_from_path(path: ConfigPathContext) -> Result<ConfigMap> {
-  let mut result = match deserialize_config(path.current.content) {
-    Ok(map) => map,
-    Err(e) => bail!("Error deserializing. {}", e),
-  };
+fn get_config_map_from_path(path: ConfigPathContext) -> Result<ConfigMap, ResolveConfigError> {
+  let mut result = deserialize_config(path.current.content).map_err(|err| ResolveConfigErrorKind::Deserialize(err).into_box())?;
   template_expand(path, &mut result)?;
 
   Ok(result)
 }
 
-fn template_expand(path_ctx: ConfigPathContext, config_map: &mut ConfigMap) -> Result<()> {
-  fn handle_string(path: ConfigPathContext, value: &mut String) -> Result<()> {
+fn template_expand(path_ctx: ConfigPathContext, config_map: &mut ConfigMap) -> Result<(), ResolveConfigError> {
+  fn handle_string(path: ConfigPathContext, value: &mut String) -> Result<(), ResolveConfigError> {
     let mut parts = Vec::with_capacity(16); // unlikely to be more than this
     let mut last_index = 0;
     let mut chars = value.char_indices().peekable();
@@ -1103,7 +1243,7 @@ fn template_expand(path_ctx: ConfigPathContext, config_map: &mut ConfigMap) -> R
               parts.push(Cow::Owned(source.path.parent().unwrap().to_string_lossy().to_string()));
             }
             PathSource::Remote(_) | PathSource::Npm(_) => {
-              bail!("Cannot use ${{configDir}} template in remote configuration files. Maybe use ${{originConfigDir}} instead?");
+              return Err(ResolveConfigErrorKind::ConfigDirInRemote.into_box());
             }
           },
           "originConfigDir" => match &path.origin {
@@ -1111,15 +1251,14 @@ fn template_expand(path_ctx: ConfigPathContext, config_map: &mut ConfigMap) -> R
               parts.push(Cow::Owned(origin.path.parent().unwrap().to_string_lossy().to_string()));
             }
             PathSource::Remote(origin) => {
-              bail!(
-                "Cannot use ${{originConfigDir}} template when the origin configuration file ({}) is remote.",
-                origin.url,
-              );
+              return Err(ResolveConfigErrorKind::OriginConfigDirInRemote { url: origin.url.to_string() }.into_box());
             }
             PathSource::Npm(npm) => {
-              bail!(
-                "Cannot use ${{originConfigDir}} template when the origin configuration file ({}) is an npm package.",
-                npm.specifier.display(),
+              return Err(
+                ResolveConfigErrorKind::OriginConfigDirInNpm {
+                  specifier: npm.specifier.display(),
+                }
+                .into_box(),
               );
             }
           },
@@ -1127,12 +1266,11 @@ fn template_expand(path_ctx: ConfigPathContext, config_map: &mut ConfigMap) -> R
             // ignore
           }
           _ => {
-            bail!(
-              concat!(
-                "Unknown template literal ${{{}}}. Only ${{configDir}} and ${{originConfigDir}} are supported. ",
-                "If you meant to pass this to a plugin, escape the dollar sign with two back slashes.",
-              ),
-              template_name,
+            return Err(
+              ResolveConfigErrorKind::UnknownTemplateLiteral {
+                name: template_name.to_string(),
+              }
+              .into_box(),
             );
           }
         }
@@ -1147,7 +1285,7 @@ fn template_expand(path_ctx: ConfigPathContext, config_map: &mut ConfigMap) -> R
     Ok(())
   }
 
-  fn handle_config_key_value(path_ctx: ConfigPathContext, value: &mut ConfigKeyValue) -> Result<()> {
+  fn handle_config_key_value(path_ctx: ConfigPathContext, value: &mut ConfigKeyValue) -> Result<(), ResolveConfigError> {
     match value {
       ConfigKeyValue::String(value) => {
         handle_string(path_ctx, value)?;
@@ -1194,7 +1332,7 @@ fn take_plugins_array_from_config_map(
   config_map: &mut ConfigMap,
   base_path: &PathSource,
   environment: &impl Environment,
-) -> Result<Vec<PluginSourceReference>> {
+) -> Result<Vec<PluginSourceReference>, ResolveConfigError> {
   let plugin_url_or_file_paths = take_array_from_config_map(config_map, "plugins")?.unwrap_or_default();
   let mut plugins = Vec::with_capacity(plugin_url_or_file_paths.len());
   for url_or_file_path in plugin_url_or_file_paths {
@@ -1203,29 +1341,31 @@ fn take_plugins_array_from_config_map(
   Ok(plugins)
 }
 
-fn take_array_from_config_map(config_map: &mut ConfigMap, property_name: &str) -> Result<Option<Vec<String>>> {
+fn take_array_from_config_map(config_map: &mut ConfigMap, property_name: &str) -> Result<Option<Vec<String>>, ResolveConfigError> {
   match config_map.shift_remove(property_name) {
     Some(ConfigMapValue::Vec(elements)) => Ok(Some(elements)),
-    Some(_) => bail!("Expected array in '{}' property.", property_name),
+    Some(_) => Err(
+      ResolveConfigErrorKind::ExpectedArrayProperty {
+        property_name: property_name.to_string(),
+      }
+      .into_box(),
+    ),
     None => Ok(None),
   }
 }
 
-fn take_shebangs_from_config_map(config_map: &mut ConfigMap) -> Result<Option<IndexMap<String, String>>> {
+fn take_shebangs_from_config_map(config_map: &mut ConfigMap) -> Result<Option<IndexMap<String, String>>, ResolveConfigError> {
   match config_map.shift_remove("shebangs") {
     Some(ConfigMapValue::PluginConfig(plugin_config)) => {
       if plugin_config.locked || !plugin_config.overrides.is_empty() || plugin_config.associations.is_some() {
-        bail!("The 'shebangs' property must be an object that maps shebang lines to file extensions.");
+        return Err(ResolveConfigErrorKind::InvalidShebangsObject.into_box());
       }
       // the shebangs and extensions are normalized here so the rest of the
       // code (ex. merging, hashing, resolution) can compare them directly
       let mut map = IndexMap::with_capacity(plugin_config.properties.len());
       for (mut shebang, value) in plugin_config.properties {
         if !shebang.starts_with("#!") || shebang.contains(['\r', '\n']) {
-          bail!(
-            "Expected the key '{}' in the 'shebangs' property to be a shebang line starting with '#!'.",
-            shebang
-          );
+          return Err(ResolveConfigErrorKind::InvalidShebangKey { shebang }.into_box());
         }
         match value {
           ConfigKeyValue::String(extension) => {
@@ -1233,28 +1373,24 @@ fn take_shebangs_from_config_map(config_map: &mut ConfigMap) -> Result<Option<In
             if extension_without_dot.is_empty()
               || extension_without_dot.contains(|c: char| c.is_whitespace() || matches!(c, '.' | '/' | '\\' | '*' | '?' | '[' | ']' | '{' | '}'))
             {
-              bail!(
-                "Expected a file extension (ex. \"sh\") for shebang '{}' in the 'shebangs' property, but found '{}'.",
-                shebang,
-                extension
-              );
+              return Err(ResolveConfigErrorKind::InvalidShebangExtension { shebang, extension }.into_box());
             }
             // stored lowercased and without a leading dot so it resolves the
             // same way as a real file extension
             shebang.truncate(shebang.trim_end().len());
             map.insert(shebang, extension_without_dot.to_lowercase());
           }
-          _ => bail!("Expected a string file extension for shebang '{}' in the 'shebangs' property.", shebang),
+          _ => return Err(ResolveConfigErrorKind::ExpectedShebangExtensionString { shebang }.into_box()),
         }
       }
       Ok(Some(map))
     }
-    Some(_) => bail!("Expected object in 'shebangs' property."),
+    Some(_) => Err(ResolveConfigErrorKind::ExpectedShebangsObject.into_box()),
     None => Ok(None),
   }
 }
 
-fn take_incremental_from_config_map(config_map: &mut ConfigMap) -> Result<Option<IncrementalMode>> {
+fn take_incremental_from_config_map(config_map: &mut ConfigMap) -> Result<Option<IncrementalMode>, ResolveConfigError> {
   let Some(value) = config_map.shift_remove("incremental") else {
     return Ok(None);
   };
@@ -1262,15 +1398,20 @@ fn take_incremental_from_config_map(config_map: &mut ConfigMap) -> Result<Option
     ConfigMapValue::KeyValue(ConfigKeyValue::Bool(value)) => Ok(Some(IncrementalMode::from_bool(value))),
     // the booleans need to be specified as booleans
     ConfigMapValue::KeyValue(ConfigKeyValue::String(value)) if value == "content" || value == "metadata" => Ok(IncrementalMode::parse(&value)),
-    _ => bail!("Expected a boolean, \"content\", or \"metadata\" in 'incremental' property."),
+    _ => Err(ResolveConfigErrorKind::InvalidIncrementalProperty.into_box()),
   }
 }
 
-fn take_bool_from_config_map(config_map: &mut ConfigMap, property_name: &str) -> Result<Option<bool>> {
+fn take_bool_from_config_map(config_map: &mut ConfigMap, property_name: &str) -> Result<Option<bool>, ResolveConfigError> {
   if let Some(value) = config_map.shift_remove(property_name) {
     match value {
       ConfigMapValue::KeyValue(ConfigKeyValue::Bool(value)) => Ok(Some(value)),
-      _ => bail!("Expected boolean in '{}' property.", property_name),
+      _ => Err(
+        ResolveConfigErrorKind::ExpectedBoolProperty {
+          property_name: property_name.to_string(),
+        }
+        .into_box(),
+      ),
     }
   } else {
     Ok(None)
@@ -1464,7 +1605,6 @@ mod tests {
   use crate::environment::TestEnvironmentBuilder;
   use crate::utils::TestStdInReader;
   use crate::utils::get_sha256_checksum;
-  use anyhow::Result;
   use dprint_core::configuration::ConfigKeyMap;
   use pretty_assertions::assert_eq;
 

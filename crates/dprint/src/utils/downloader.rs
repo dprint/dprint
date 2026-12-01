@@ -1,12 +1,12 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use anyhow::Result;
-use anyhow::bail;
 use dprint_core::async_runtime::async_trait;
 use url::Url;
 
 use super::AllowedHosts;
+use super::DownloadError;
+use super::DownloadErrorKind;
 use crate::env_settings::EnvSettings;
 use crate::environment::DownloadOptions;
 use crate::environment::DownloadProxy;
@@ -19,10 +19,10 @@ pub trait FileDownloader {
   /// Downloads a file without following redirects. Returns the raw response
   /// headers and content. A redirect response will have a `location` header
   /// and empty content.
-  async fn download_file_no_redirects(&self, url: &Url, options: DownloadOptions<'_>) -> Result<Option<DownloadedFile>>;
+  async fn download_file_no_redirects(&self, url: &Url, options: DownloadOptions<'_>) -> Result<Option<DownloadedFile>, DownloadError>;
 
   /// Downloads a file, following redirects, and returns `None` on 404.
-  async fn download_file<'a>(&self, url: &'a Url, options: DownloadOptions<'_>) -> Result<(Cow<'a, Url>, Option<DownloadedFile>)> {
+  async fn download_file<'a>(&self, url: &'a Url, options: DownloadOptions<'_>) -> Result<(Cow<'a, Url>, Option<DownloadedFile>), DownloadError> {
     let original_origin = (url.scheme().to_string(), url.host_str().map(|h| h.to_string()), url.port_or_known_default());
     let mut current_url = Cow::Borrowed(url);
     let mut current_options = options;
@@ -46,14 +46,14 @@ pub trait FileDownloader {
       }
       return Ok((current_url, Some(result)));
     }
-    bail!("Too many redirects for {}", url)
+    Err(DownloadErrorKind::TooManyRedirects { url: url.clone() }.into_box())
   }
 
   /// Downloads a file, following redirects, and errors when not found.
-  async fn download_file_err_404<'a>(&self, url: &'a Url, options: DownloadOptions<'_>) -> Result<(Cow<'a, Url>, DownloadedFile)> {
+  async fn download_file_err_404<'a>(&self, url: &'a Url, options: DownloadOptions<'_>) -> Result<(Cow<'a, Url>, DownloadedFile), DownloadError> {
     match self.download_file(url, options).await {
       Ok((url, Some(value))) => Ok((url, value)),
-      Ok((url, None)) => bail!("Error downloading {} - 404 Not Found", url),
+      Ok((url, None)) => Err(DownloadErrorKind::NotFound { url: url.into_owned() }.into_box()),
       Err(err) => Err(err),
     }
   }
@@ -88,7 +88,7 @@ impl<TEnvironment: Environment> Downloader<TEnvironment> {
   }
 
   /// Resolves what would be sent or errors when that's not allowed.
-  fn resolve_request<'b>(&self, url: &'b Url, options: DownloadOptions<'b>) -> Result<AllowedRequest<'b>> {
+  fn resolve_request<'b>(&self, url: &'b Url, options: DownloadOptions<'b>) -> Result<AllowedRequest<'b>, DownloadError> {
     let allowed_hosts = match self.allowed_hosts() {
       AllowedHosts::Any if options.https_only => &AllowedHosts::AnyHttps,
       // these already only allow https
@@ -121,7 +121,7 @@ impl<TEnvironment: Environment> Downloader<TEnvironment> {
 
 #[async_trait(?Send)]
 impl<TEnvironment: Environment> FileDownloader for Downloader<TEnvironment> {
-  async fn download_file_no_redirects(&self, url: &Url, options: DownloadOptions<'_>) -> Result<Option<DownloadedFile>> {
+  async fn download_file_no_redirects(&self, url: &Url, options: DownloadOptions<'_>) -> Result<Option<DownloadedFile>, DownloadError> {
     let request = self.resolve_request(url, options)?;
     self.environment.send_request(&request).await
   }
@@ -164,9 +164,7 @@ mod test {
   use super::*;
   use crate::environment::TestEnvironment;
   use crate::utils::DownloadPolicy;
-  use crate::utils::HostNotAllowedError;
   use crate::utils::NpmrcProxy;
-  use crate::utils::UntrustedDownloadError;
 
   const URL: &str = "https://example.com/file";
   const PROXY: &str = "http://user:pass@proxy.example:8080";
@@ -261,7 +259,7 @@ mod test {
     let download = |url: &str, options: DownloadOptions<'_>| download(&environment, url, options);
     assert!(download("http://example.com/file", DownloadOptions::default()).is_ok());
     assert!(download(URL, https_only).is_ok());
-    assert!(HostNotAllowedError::is_in(&download("http://example.com/file", https_only).unwrap_err()));
+    assert!(download("http://example.com/file", https_only).unwrap_err().is_host_not_allowed());
     // the allowed hosts still apply
     for (value, expected) in [("example.com", true), ("*", true), ("other.com", false), (",", false)] {
       environment.set_env_var("DPRINT_ALLOWED_HOSTS", Some(value));
@@ -277,7 +275,7 @@ mod test {
     environment.add_remote_file_bytes("https://other.com/file", Vec::new());
     environment.set_env_var("DPRINT_ALLOWED_HOSTS", Some("example.com"));
     let err = download(&environment, "https://example.com/redirect", DownloadOptions::default()).unwrap_err();
-    assert!(HostNotAllowedError::is_in(&err));
+    assert!(err.is_host_not_allowed());
     assert_eq!(environment.remote_file_request_count("https://other.com/file"), 0);
   }
 
@@ -305,7 +303,7 @@ mod test {
       match (download(&environment, start, options), expected) {
         (Ok(()), None) => {}
         (Err(err), Some(message)) => {
-          assert!(HostNotAllowedError::is_in(&err), "{}", context);
+          assert!(err.is_host_not_allowed(), "{}", context);
           assert!(err.to_string().ends_with(message), "{}: {}", context, err);
         }
         (result, _) => panic!("{}: {:?}", context, result),
@@ -350,13 +348,13 @@ mod test {
     let environment = new_environment();
     environment.set_download_policy(DownloadPolicy::for_editor(&environment));
     let err = download(&environment, URL, DownloadOptions::default()).unwrap_err();
-    assert!(UntrustedDownloadError::find(&err).is_some());
+    assert!(err.as_untrusted_download().is_some());
     assert_eq!(environment.remote_file_request_count(URL), 0);
     // there's nothing to ask about when it's not an allowed host
     environment.set_env_var("DPRINT_ALLOWED_HOSTS", Some("other.com"));
     let err = download(&environment, URL, DownloadOptions::default()).unwrap_err();
-    assert!(HostNotAllowedError::is_in(&err));
-    assert!(UntrustedDownloadError::find(&err).is_none());
+    assert!(err.is_host_not_allowed());
+    assert!(err.as_untrusted_download().is_none());
   }
 
   fn new_environment() -> TestEnvironment {
@@ -377,13 +375,13 @@ mod test {
   fn assert_not_sent(environment: &TestEnvironment, options: DownloadOptions<'_>, message: &str) {
     let count = environment.remote_file_request_count(URL);
     let err = download(environment, URL, options).unwrap_err();
-    assert!(HostNotAllowedError::is_in(&err));
+    assert!(err.is_host_not_allowed());
     assert!(err.to_string().ends_with(message), "{}", err);
     assert!(!err.to_string().contains("pass"), "{}", err);
     assert_eq!(environment.remote_file_request_count(URL), count);
   }
 
-  fn download(environment: &TestEnvironment, url: &str, options: DownloadOptions<'_>) -> Result<()> {
+  fn download(environment: &TestEnvironment, url: &str, options: DownloadOptions<'_>) -> Result<(), DownloadError> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
     let url = Url::parse(url).unwrap();
     runtime.block_on(Downloader::for_testing(environment).download_file(&url, options)).map(|_| ())

@@ -6,10 +6,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::SystemTime;
 
-use anyhow::Context;
-use anyhow::Error;
-use anyhow::Result;
-use anyhow::bail;
+use boxed_error::Boxed;
 use flate2::read::GzDecoder;
 use tar::Archive;
 
@@ -19,10 +16,14 @@ use deno_semver::Version;
 use crate::environment::DownloadOptions;
 use crate::environment::DownloadProxy;
 use crate::environment::Environment;
+use crate::plugins::AutoInstallError;
 use crate::plugins::AutoInstallPlugins;
+use crate::plugins::implementations::GetOsPathError;
+use crate::plugins::implementations::ParseProcessPluginFileError;
 use crate::plugins::not_installed_error;
 use crate::utils::AllowedHosts;
 use crate::utils::DependencyAgeCutoff;
+use crate::utils::DownloadError;
 use crate::utils::Downloader;
 use crate::utils::FileDownloader;
 use crate::utils::MinimumDependencyAge;
@@ -30,12 +31,294 @@ use crate::utils::MinimumDependencyAgeArg;
 use crate::utils::NoProxy;
 use crate::utils::NpmSpecifier;
 use crate::utils::NpmrcProxy;
+use crate::utils::ParseNpmSpecifierError;
 use crate::utils::PathSource;
 use crate::utils::PluginKind;
 use crate::utils::UntrustedDownloadError;
 use crate::utils::get_sha256_checksum;
 use crate::utils::parse_rfc3339;
 use crate::utils::replace_control_chars;
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+  "Resolving npm dependency for process plugin '{plugin_name}': Invalid checksum for npm package {name}@{version}. \
+  The tarball's contents don't match the expected SHA-256.\n\n\
+  The checksum did not match the expected checksum.\n\nActual: {actual}\nExpected: {expected}"
+)]
+pub struct InvalidDependencyChecksumError {
+  pub plugin_name: String,
+  pub name: String,
+  pub version: String,
+  pub actual: String,
+  pub expected: String,
+}
+
+#[derive(Debug, Boxed)]
+pub struct NpmResolutionError(pub Box<NpmResolutionErrorKind>);
+
+#[derive(Debug, thiserror::Error)]
+pub enum NpmResolutionErrorKind {
+  #[error(transparent)]
+  MinimumDependencyAge(#[from] MinimumDependencyAgeError),
+  #[error(transparent)]
+  UntrustedDownload(#[from] UntrustedDownloadError),
+  #[error(transparent)]
+  AutoInstall(#[from] AutoInstallError),
+  #[error(transparent)]
+  ParseNpmSpecifier(#[from] ParseNpmSpecifierError),
+  #[error(transparent)]
+  GetOsPath(#[from] GetOsPathError),
+  #[error("Failed to parse npm packument URL: {url}")]
+  ParsePackumentUrl {
+    url: String,
+    #[source]
+    err: url::ParseError,
+  },
+  #[error("Failed to parse npm tarball URL: {url}")]
+  ParseTarballUrl {
+    url: String,
+    #[source]
+    err: url::ParseError,
+  },
+  #[error("Failed to fetch npm packument for {name}")]
+  FetchPackument {
+    name: String,
+    #[source]
+    err: DownloadError,
+  },
+  #[error("Failed to parse npm packument for {name}")]
+  ParsePackument {
+    name: String,
+    #[source]
+    err: serde_json::Error,
+  },
+  #[error("Failed to download npm tarball for {name}@{version}")]
+  DownloadTarball {
+    name: String,
+    version: String,
+    #[source]
+    err: DownloadError,
+  },
+  #[error("Missing dist-tags.latest for {name}")]
+  MissingLatestTag { name: String },
+  #[error("Invalid packument for {name}: missing 'versions' object")]
+  MissingVersionsObject { name: String },
+  #[error("Version {version} not found for package {name}")]
+  VersionNotFound { version: String, name: String },
+  #[error("Missing tarball URL for {name}@{version}")]
+  MissingTarballUrl { name: String, version: String },
+  #[error("Cannot resolve npm plugin without a version from the registry")]
+  MissingVersionForRegistry,
+  #[error(
+    "Invalid checksum for npm package {specifier}. Check the plugin's release notes for the expected checksum.\n\nActual: {actual}\nExpected: {expected}"
+  )]
+  InvalidChecksum { specifier: String, actual: String, expected: String },
+  #[error(
+    "The npm plugin must have a checksum specified for security reasons \
+    since it is not a Wasm plugin. Check the plugin's release notes for what \
+    the checksum is or if you trust the source, you may specify: {specifier}@{actual}"
+  )]
+  MissingChecksum { specifier: String, actual: String },
+  #[error("Could not find a plugin.wasm or plugin.json in npm package {name}")]
+  MissingPluginFileInPackage { name: String },
+  #[error("{0}")]
+  MissingPluginFile(String),
+  #[error("Failed to read {}", path.display())]
+  ReadFile {
+    path: PathBuf,
+    #[source]
+    err: std::io::Error,
+  },
+  #[error("Failed to remove {}", path.display())]
+  RemoveDir {
+    path: PathBuf,
+    #[source]
+    err: std::io::Error,
+  },
+  #[error("Failed to read the checksum of {}", path.display())]
+  ReadDirChecksum { path: PathBuf },
+  #[error("{0}")]
+  NodeModulesMissing(String),
+  #[error("Internal error: expected the plugin file to have a parent directory")]
+  MissingParentDir,
+  #[error("Resolving npm dependency for process plugin '{plugin_name}'")]
+  ProcessPluginDependency {
+    plugin_name: String,
+    #[source]
+    err: NpmResolutionError,
+  },
+  #[error("npm reference in plugin '{plugin_name}' must include a version: {specifier}")]
+  MissingNpmReferenceVersion { plugin_name: String, specifier: String },
+  #[error(transparent)]
+  InvalidDependencyChecksum(Box<InvalidDependencyChecksumError>),
+  #[error("npm package {name}@{version} for {plugin_name} did not contain the executable at the path given by the plugin.json reference ({path}).")]
+  MissingDependencyExecutable {
+    name: String,
+    version: String,
+    plugin_name: String,
+    path: String,
+  },
+  #[error(
+    "Could not find {name} in node_modules, which has the executable of process plugin '{plugin_name}' for this platform. \
+    Make sure the optional dependencies of the plugin's package are installed. Failed getting it from the npm registry"
+  )]
+  MissingNodeModulesDependency {
+    name: String,
+    plugin_name: String,
+    #[source]
+    err: NpmResolutionError,
+  },
+  #[error("{} for {plugin_name} did not contain the executable at the path given by the plugin.json reference ({path}).", package_dir.display())]
+  MissingNodeModulesDependencyExecutable { package_dir: PathBuf, plugin_name: String, path: String },
+  #[error("Failed to parse process plugin manifest (plugin.json)")]
+  ParsePluginManifest {
+    #[source]
+    err: ParseProcessPluginFileError,
+  },
+  #[error(
+    "Process plugin '{plugin_name}' was installed via npm but its plugin.json references the platform \
+    binary over the network ({reference}). Network references aren't allowed for npm-installed plugins; \
+    the plugin author needs to ship the binary inside the npm package or as a separate npm package."
+  )]
+  DisallowedNetworkReference { plugin_name: String, reference: String },
+  #[error(
+    "Process plugin '{plugin_name}' was installed via npm but its plugin.json references the platform \
+    binary by a path outside the package ({reference}). npm-installed plugins may only reference a binary \
+    shipped inside the package (a relative path) or another npm package (an npm: specifier); \
+    the plugin author needs to fix the reference."
+  )]
+  DisallowedExternalReference { plugin_name: String, reference: String },
+  #[error("Failed to read npm tarball entries")]
+  ReadTarballEntries(#[source] std::io::Error),
+  #[error("Failed to read npm tarball entry")]
+  ReadTarballEntry(#[source] std::io::Error),
+  #[error("Failed to get entry path")]
+  ReadTarballEntryPath(#[source] std::io::Error),
+  #[error("Refusing to extract npm tarball entry with non-relative top-level component: {}", .0.display())]
+  NonRelativeTarballEntry(PathBuf),
+  #[error("Inconsistent npm tarball: expected all entries under '{expected}/' but found '{}'", found.display())]
+  InconsistentTarballWrapper { expected: String, found: PathBuf },
+  #[error("Refusing to extract tarball entry outside output directory: {}", .0.display())]
+  TarballEntryOutsideDir(PathBuf),
+  #[error("npm tarball contained no extractable files (expected at least one file under a wrapper directory)")]
+  EmptyTarball,
+  #[cfg(unix)]
+  #[error("Failed to set permissions on {}", path.display())]
+  SetPermissions {
+    path: PathBuf,
+    #[source]
+    err: std::io::Error,
+  },
+  #[error(transparent)]
+  Io(#[from] std::io::Error),
+  #[error(transparent)]
+  Join(#[from] tokio::task::JoinError),
+}
+
+impl NpmResolutionError {
+  pub fn as_minimum_dependency_age(&self) -> Option<&MinimumDependencyAgeError> {
+    match self.as_kind() {
+      NpmResolutionErrorKind::MinimumDependencyAge(err) => Some(err),
+      NpmResolutionErrorKind::ProcessPluginDependency { err, .. } | NpmResolutionErrorKind::MissingNodeModulesDependency { err, .. } => {
+        err.as_minimum_dependency_age()
+      }
+      NpmResolutionErrorKind::UntrustedDownload(_)
+      | NpmResolutionErrorKind::AutoInstall(_)
+      | NpmResolutionErrorKind::ParseNpmSpecifier(_)
+      | NpmResolutionErrorKind::GetOsPath(_)
+      | NpmResolutionErrorKind::ParsePackumentUrl { .. }
+      | NpmResolutionErrorKind::ParseTarballUrl { .. }
+      | NpmResolutionErrorKind::FetchPackument { .. }
+      | NpmResolutionErrorKind::ParsePackument { .. }
+      | NpmResolutionErrorKind::DownloadTarball { .. }
+      | NpmResolutionErrorKind::MissingLatestTag { .. }
+      | NpmResolutionErrorKind::MissingVersionsObject { .. }
+      | NpmResolutionErrorKind::VersionNotFound { .. }
+      | NpmResolutionErrorKind::MissingTarballUrl { .. }
+      | NpmResolutionErrorKind::MissingVersionForRegistry
+      | NpmResolutionErrorKind::InvalidChecksum { .. }
+      | NpmResolutionErrorKind::MissingChecksum { .. }
+      | NpmResolutionErrorKind::MissingPluginFileInPackage { .. }
+      | NpmResolutionErrorKind::MissingPluginFile(_)
+      | NpmResolutionErrorKind::ReadFile { .. }
+      | NpmResolutionErrorKind::RemoveDir { .. }
+      | NpmResolutionErrorKind::ReadDirChecksum { .. }
+      | NpmResolutionErrorKind::NodeModulesMissing(_)
+      | NpmResolutionErrorKind::MissingParentDir
+      | NpmResolutionErrorKind::MissingNpmReferenceVersion { .. }
+      | NpmResolutionErrorKind::InvalidDependencyChecksum(_)
+      | NpmResolutionErrorKind::MissingDependencyExecutable { .. }
+      | NpmResolutionErrorKind::MissingNodeModulesDependencyExecutable { .. }
+      | NpmResolutionErrorKind::ParsePluginManifest { .. }
+      | NpmResolutionErrorKind::DisallowedNetworkReference { .. }
+      | NpmResolutionErrorKind::DisallowedExternalReference { .. }
+      | NpmResolutionErrorKind::ReadTarballEntries(_)
+      | NpmResolutionErrorKind::ReadTarballEntry(_)
+      | NpmResolutionErrorKind::ReadTarballEntryPath(_)
+      | NpmResolutionErrorKind::NonRelativeTarballEntry(_)
+      | NpmResolutionErrorKind::InconsistentTarballWrapper { .. }
+      | NpmResolutionErrorKind::TarballEntryOutsideDir(_)
+      | NpmResolutionErrorKind::EmptyTarball
+      | NpmResolutionErrorKind::Io(_)
+      | NpmResolutionErrorKind::Join(_) => None,
+      #[cfg(unix)]
+      NpmResolutionErrorKind::SetPermissions { .. } => None,
+    }
+  }
+
+  pub fn is_minimum_dependency_age(&self) -> bool {
+    self.as_minimum_dependency_age().is_some()
+  }
+
+  pub fn as_untrusted_download(&self) -> Option<&UntrustedDownloadError> {
+    match self.as_kind() {
+      NpmResolutionErrorKind::UntrustedDownload(err) => Some(err),
+      NpmResolutionErrorKind::FetchPackument { err, .. } | NpmResolutionErrorKind::DownloadTarball { err, .. } => err.as_untrusted_download(),
+      NpmResolutionErrorKind::ProcessPluginDependency { err, .. } | NpmResolutionErrorKind::MissingNodeModulesDependency { err, .. } => {
+        err.as_untrusted_download()
+      }
+      NpmResolutionErrorKind::MinimumDependencyAge(_)
+      | NpmResolutionErrorKind::AutoInstall(_)
+      | NpmResolutionErrorKind::ParseNpmSpecifier(_)
+      | NpmResolutionErrorKind::GetOsPath(_)
+      | NpmResolutionErrorKind::ParsePackumentUrl { .. }
+      | NpmResolutionErrorKind::ParseTarballUrl { .. }
+      | NpmResolutionErrorKind::ParsePackument { .. }
+      | NpmResolutionErrorKind::MissingLatestTag { .. }
+      | NpmResolutionErrorKind::MissingVersionsObject { .. }
+      | NpmResolutionErrorKind::VersionNotFound { .. }
+      | NpmResolutionErrorKind::MissingTarballUrl { .. }
+      | NpmResolutionErrorKind::MissingVersionForRegistry
+      | NpmResolutionErrorKind::InvalidChecksum { .. }
+      | NpmResolutionErrorKind::MissingChecksum { .. }
+      | NpmResolutionErrorKind::MissingPluginFileInPackage { .. }
+      | NpmResolutionErrorKind::MissingPluginFile(_)
+      | NpmResolutionErrorKind::ReadFile { .. }
+      | NpmResolutionErrorKind::RemoveDir { .. }
+      | NpmResolutionErrorKind::ReadDirChecksum { .. }
+      | NpmResolutionErrorKind::NodeModulesMissing(_)
+      | NpmResolutionErrorKind::MissingParentDir
+      | NpmResolutionErrorKind::MissingNpmReferenceVersion { .. }
+      | NpmResolutionErrorKind::InvalidDependencyChecksum(_)
+      | NpmResolutionErrorKind::MissingDependencyExecutable { .. }
+      | NpmResolutionErrorKind::MissingNodeModulesDependencyExecutable { .. }
+      | NpmResolutionErrorKind::ParsePluginManifest { .. }
+      | NpmResolutionErrorKind::DisallowedNetworkReference { .. }
+      | NpmResolutionErrorKind::DisallowedExternalReference { .. }
+      | NpmResolutionErrorKind::ReadTarballEntries(_)
+      | NpmResolutionErrorKind::ReadTarballEntry(_)
+      | NpmResolutionErrorKind::ReadTarballEntryPath(_)
+      | NpmResolutionErrorKind::NonRelativeTarballEntry(_)
+      | NpmResolutionErrorKind::InconsistentTarballWrapper { .. }
+      | NpmResolutionErrorKind::TarballEntryOutsideDir(_)
+      | NpmResolutionErrorKind::EmptyTarball
+      | NpmResolutionErrorKind::Io(_)
+      | NpmResolutionErrorKind::Join(_) => None,
+      #[cfg(unix)]
+      NpmResolutionErrorKind::SetPermissions { .. } => None,
+    }
+  }
+}
 
 /// Resolved npm registry for a package, including the auth header to send
 /// with requests (if the configured `.npmrc` provides one) and the proxy to
@@ -180,7 +463,7 @@ pub struct FetchNpmLatestInfo<'a> {
 
 /// Fetches the latest version of an npm-distributed plugin (and, when needed,
 /// the SHA-256 of its tarball). Used by `dprint config update` and `dprint add`.
-pub async fn fetch_npm_latest_info(args: FetchNpmLatestInfo<'_>, downloader: &Downloader<impl Environment>) -> Result<NpmLatestInfo> {
+pub async fn fetch_npm_latest_info(args: FetchNpmLatestInfo<'_>, downloader: &Downloader<impl Environment>) -> Result<NpmLatestInfo, NpmResolutionError> {
   let environment = downloader.environment();
   let FetchNpmLatestInfo {
     specifier,
@@ -196,12 +479,22 @@ pub async fn fetch_npm_latest_info(args: FetchNpmLatestInfo<'_>, downloader: &Do
   let need_tarball_sha = want_tarball_sha || specifier.plugin_kind() != PluginKind::Wasm;
   let tarball_sha256 = if need_tarball_sha {
     let tarball_url_str = get_tarball_url_from_packument(&packument, &latest_version, &specifier.name)?;
-    let tarball_url = url::Url::parse(&tarball_url_str).with_context(|| format!("Failed to parse npm tarball URL: {}", tarball_url_str))?;
+    let tarball_url = url::Url::parse(&tarball_url_str).map_err(|err| {
+      NpmResolutionErrorKind::ParseTarballUrl {
+        url: tarball_url_str.clone(),
+        err,
+      }
+      .into_box()
+    })?;
     let tarball_options = registry.tarball_download_options(&packument_url, &tarball_url);
-    let (_, tarball_file) = downloader
-      .download_file_err_404(&tarball_url, tarball_options)
-      .await
-      .with_context(|| format!("Failed to download npm tarball for {}@{}", specifier.name, latest_version))?;
+    let (_, tarball_file) = downloader.download_file_err_404(&tarball_url, tarball_options).await.map_err(|err| {
+      NpmResolutionErrorKind::DownloadTarball {
+        name: specifier.name.clone(),
+        version: latest_version.clone(),
+        err,
+      }
+      .into_box()
+    })?;
     Some(get_sha256_checksum(&tarball_file.content))
   } else {
     None
@@ -220,7 +513,7 @@ pub async fn resolve_npm_latest_version(
   start_dir: Option<&Path>,
   minimum_dependency_age: Option<&DependencyAgeCutoff>,
   downloader: &Downloader<impl Environment>,
-) -> Result<String> {
+) -> Result<String, NpmResolutionError> {
   let environment = downloader.environment();
   let registry = resolve_registry_for_package(name, start_dir, environment)?;
   let (packument, _) = fetch_packument(name, &registry, downloader).await?;
@@ -310,9 +603,19 @@ pub struct MinimumDependencyAgeError {
 /// Fetches and parses a package's packument, returning it alongside the URL it
 /// was fetched from (needed for the same-origin check when downloading the
 /// tarball).
-async fn fetch_packument(name: &str, registry: &NpmRegistryResolution, downloader: &Downloader<impl Environment>) -> Result<(serde_json::Value, url::Url)> {
+async fn fetch_packument(
+  name: &str,
+  registry: &NpmRegistryResolution,
+  downloader: &Downloader<impl Environment>,
+) -> Result<(serde_json::Value, url::Url), NpmResolutionError> {
   let packument_url_str = get_packument_url(&registry.url, name);
-  let packument_url = url::Url::parse(&packument_url_str).with_context(|| format!("Failed to parse npm packument URL: {}", packument_url_str))?;
+  let packument_url = url::Url::parse(&packument_url_str).map_err(|err| {
+    NpmResolutionErrorKind::ParsePackumentUrl {
+      url: packument_url_str.clone(),
+      err,
+    }
+    .into_box()
+  })?;
   let packument = fetch_packument_with_options(name, &packument_url, registry.packument_download_options(&packument_url), downloader).await?;
   Ok((packument, packument_url))
 }
@@ -322,12 +625,12 @@ pub async fn fetch_packument_with_options(
   packument_url: &url::Url,
   options: DownloadOptions<'_>,
   downloader: &Downloader<impl Environment>,
-) -> Result<serde_json::Value> {
+) -> Result<serde_json::Value, NpmResolutionError> {
   let (_, packument_file) = downloader
     .download_file_err_404(packument_url, options)
     .await
-    .with_context(|| format!("Failed to fetch npm packument for {}", name))?;
-  serde_json::from_slice(&packument_file.content).with_context(|| format!("Failed to parse npm packument for {}", name))
+    .map_err(|err| NpmResolutionErrorKind::FetchPackument { name: name.to_string(), err }.into_box())?;
+  serde_json::from_slice(&packument_file.content).map_err(|err| NpmResolutionErrorKind::ParsePackument { name: name.to_string(), err }.into_box())
 }
 
 /// Picks the version of a package to resolve to, which is `dist-tags.latest`
@@ -351,7 +654,7 @@ fn select_version_from_packument(
   name: &str,
   cutoff: Option<&DependencyAgeCutoff>,
   environment: &impl Environment,
-) -> Result<String> {
+) -> Result<String, NpmResolutionError> {
   let version = find_version_in_packument(packument, name, cutoff, environment)?;
   let latest = latest_version_from_packument(packument, name)?;
   if let Some(cutoff) = cutoff
@@ -376,7 +679,7 @@ pub fn find_version_in_packument(
   name: &str,
   cutoff: Option<&DependencyAgeCutoff>,
   environment: &impl Environment,
-) -> Result<String> {
+) -> Result<String, NpmResolutionError> {
   let latest = latest_version_from_packument(packument, name)?;
   let Some(cutoff) = cutoff else {
     return Ok(latest);
@@ -460,7 +763,7 @@ pub fn find_version_in_packument(
 
 /// The error for a package with nothing left to select once the minimum
 /// dependency age has ruled its newest releases out.
-fn too_new_error(name: &str, latest: &str, cutoff: &DependencyAgeCutoff) -> Error {
+fn too_new_error(name: &str, latest: &str, cutoff: &DependencyAgeCutoff) -> NpmResolutionError {
   MinimumDependencyAgeError {
     name: name.to_string(),
     latest: latest.to_string(),
@@ -476,13 +779,13 @@ fn published_time(times: &serde_json::Map<String, serde_json::Value>, version: &
 }
 
 /// Reads `dist-tags.latest` from a packument.
-pub fn latest_version_from_packument(packument: &serde_json::Value, name: &str) -> Result<String> {
+pub fn latest_version_from_packument(packument: &serde_json::Value, name: &str) -> Result<String, NpmResolutionError> {
   packument
     .get("dist-tags")
     .and_then(|d| d.get("latest"))
     .and_then(|v| v.as_str())
     .map(|s| s.to_string())
-    .ok_or_else(|| anyhow::anyhow!("Missing dist-tags.latest for {}", name))
+    .ok_or_else(|| NpmResolutionErrorKind::MissingLatestTag { name: name.to_string() }.into_box())
 }
 
 thread_local! {
@@ -563,7 +866,10 @@ pub struct ResolveNpmRegistryOptions<'a> {
 /// package is extracted in the npm cache (downloading it when it's not), verifies
 /// (or establishes) its tarball's checksum, reads the plugin file, and resolves
 /// the per-platform binary for process plugins.
-pub async fn resolve_npm_from_registry(options: ResolveNpmRegistryOptions<'_>, downloader: &Downloader<impl Environment>) -> Result<NpmResolvedPlugin> {
+pub async fn resolve_npm_from_registry(
+  options: ResolveNpmRegistryOptions<'_>,
+  downloader: &Downloader<impl Environment>,
+) -> Result<NpmResolvedPlugin, NpmResolutionError> {
   let environment = downloader.environment();
   let ResolveNpmRegistryOptions {
     specifier,
@@ -576,7 +882,7 @@ pub async fn resolve_npm_from_registry(options: ResolveNpmRegistryOptions<'_>, d
   let version = specifier
     .version
     .as_deref()
-    .ok_or_else(|| anyhow::anyhow!("Cannot resolve npm plugin without a version from the registry"))?;
+    .ok_or(NpmResolutionErrorKind::MissingVersionForRegistry.into_box())?;
   let package = ensure_npm_package_extracted(&specifier.name, version, registry, downloader).await?;
   let tarball_sha256 = package.tarball_checksum;
 
@@ -587,22 +893,22 @@ pub async fn resolve_npm_from_registry(options: ResolveNpmRegistryOptions<'_>, d
       if tarball_sha256 != checksum {
         // don't keep what couldn't be verified so that it's downloaded again next time
         remove_npm_package_dir(&package.dir, environment);
-        bail!(
-          "Invalid checksum for npm package {}. Check the plugin's release notes for the expected checksum.\n\nActual: {}\nExpected: {}",
-          specifier.display(),
-          tarball_sha256,
-          checksum,
+        return Err(
+          NpmResolutionErrorKind::InvalidChecksum {
+            specifier: specifier.display(),
+            actual: tarball_sha256,
+            expected: checksum.to_string(),
+          }
+          .into_box(),
         );
       }
     } else if specifier.plugin_kind() != PluginKind::Wasm {
-      bail!(
-        concat!(
-          "The npm plugin must have a checksum specified for security reasons ",
-          "since it is not a Wasm plugin. Check the plugin's release notes for what ",
-          "the checksum is or if you trust the source, you may specify: {}@{}"
-        ),
-        specifier.display(),
-        tarball_sha256,
+      return Err(
+        NpmResolutionErrorKind::MissingChecksum {
+          specifier: specifier.display(),
+          actual: tarball_sha256,
+        }
+        .into_box(),
       );
     }
   }
@@ -612,29 +918,40 @@ pub async fn resolve_npm_from_registry(options: ResolveNpmRegistryOptions<'_>, d
   let requested_path = specifier.path.clone();
   let specifier_clone = specifier.clone();
   let environment_clone = environment.clone();
-  let (plugin_bytes, local_path, resolved_path) = dprint_core::async_runtime::spawn_blocking(move || -> Result<_> {
+  let (plugin_bytes, local_path, resolved_path) = dprint_core::async_runtime::spawn_blocking(move || -> Result<_, NpmResolutionError> {
     let environment = environment_clone;
 
     // for a pathless add, pick whichever plugin file the package actually ships.
     let resolved_path = if detect_path {
-      detect_plugin_path_in_dir(&extract_dir, &environment)
-        .ok_or_else(|| anyhow::anyhow!("Could not find a plugin.wasm or plugin.json in npm package {}", specifier_clone.name))?
+      detect_plugin_path_in_dir(&extract_dir, &environment).ok_or_else(|| {
+        NpmResolutionErrorKind::MissingPluginFileInPackage {
+          name: specifier_clone.name.clone(),
+        }
+        .into_box()
+      })?
     } else {
       requested_path
     };
 
     let plugin_file_path = extract_dir.join(&resolved_path);
     if !environment.path_exists(&plugin_file_path) {
-      bail!(missing_plugin_file_message(
-        &specifier_clone,
-        &format!("npm package {}", specifier_clone.name),
-        &extract_dir,
-        &environment,
-      ));
+      return Err(
+        NpmResolutionErrorKind::MissingPluginFile(missing_plugin_file_message(
+          &specifier_clone,
+          &format!("npm package {}", specifier_clone.name),
+          &extract_dir,
+          &environment,
+        ))
+        .into_box(),
+      );
     }
-    let plugin_bytes = environment
-      .read_file_bytes(&plugin_file_path)
-      .with_context(|| format!("Failed to read {}", plugin_file_path.display()))?;
+    let plugin_bytes = environment.read_file_bytes(&plugin_file_path).map_err(|err| {
+      NpmResolutionErrorKind::ReadFile {
+        path: plugin_file_path.clone(),
+        err,
+      }
+      .into_box()
+    })?;
     let canonical = environment.canonicalize(&plugin_file_path)?;
     Ok((plugin_bytes, PathSource::new_local(canonical), resolved_path))
   })
@@ -673,38 +990,47 @@ pub async fn resolve_npm_from_node_modules(
   config_dir: &Path,
   auto_install: AutoInstallPlugins,
   downloader: &Downloader<impl Environment>,
-) -> Result<NpmResolvedPlugin> {
+) -> Result<NpmResolvedPlugin, NpmResolutionError> {
   let environment = downloader.environment();
   let package_dir = match find_package_in_node_modules(&specifier.name, config_dir, environment)? {
     Some(dir) => dir,
     // finding the version to suggest makes a network request
-    None if !auto_install.allows_download(specifier.plugin_kind()) => bail!(node_modules_missing_message_without_version(specifier)),
-    None => bail!(node_modules_missing_message(specifier, Some(config_dir), downloader).await),
+    None if !auto_install.allows_download(specifier.plugin_kind()) => {
+      return Err(NpmResolutionErrorKind::NodeModulesMissing(node_modules_missing_message_without_version(specifier)).into_box());
+    }
+    None => {
+      return Err(NpmResolutionErrorKind::NodeModulesMissing(node_modules_missing_message(specifier, Some(config_dir), downloader).await).into_box());
+    }
   };
   let plugin_path = package_dir.join(&specifier.path);
   // IMPORTANT: Check this before reading it because a file in the package may be
   // on another machine (see `find_package_in_node_modules`).
   environment.download_policy().ensure_allows_path(environment, &plugin_path, Some(config_dir))?;
   if !environment.path_exists(&plugin_path) {
-    bail!(missing_plugin_file_message(
-      specifier,
-      &package_dir.display().to_string(),
-      &package_dir,
-      environment,
-    ));
+    return Err(
+      NpmResolutionErrorKind::MissingPluginFile(missing_plugin_file_message(
+        specifier,
+        &package_dir.display().to_string(),
+        &package_dir,
+        environment,
+      ))
+      .into_box(),
+    );
   }
   let canonical = environment.canonicalize(&plugin_path)?;
   let local_path = PathSource::new_local(canonical.clone());
-  let plugin_bytes = environment
-    .read_file_bytes(canonical.as_ref())
-    .with_context(|| format!("Failed to read {}", canonical.display()))?;
+  let plugin_bytes = environment.read_file_bytes(canonical.as_ref()).map_err(|err| {
+    NpmResolutionErrorKind::ReadFile {
+      path: canonical.as_ref().to_path_buf(),
+      err,
+    }
+    .into_box()
+  })?;
 
   let pre_resolved_executable = if specifier.plugin_kind() == PluginKind::Process {
     // from the plugin file's real path like node does, which is where a package
     // manager that symlinks packages (ex. pnpm) has the package's dependencies
-    let plugin_dir = canonical
-      .parent()
-      .context("Internal error: expected the plugin file to have a parent directory")?;
+    let plugin_dir = canonical.parent().ok_or(NpmResolutionErrorKind::MissingParentDir.into_box())?;
     resolve_process_plugin_executable_from_node_modules(&plugin_bytes, plugin_dir.as_ref(), config_dir, auto_install, downloader).await?
   } else {
     None
@@ -725,20 +1051,23 @@ pub async fn resolve_npm_from_node_modules(
 /// Sync, so the error here is the bare "not installed" hint — the async
 /// resolve path enriches the message with a versioned suggestion via
 /// [`node_modules_missing_message`].
-pub fn find_npm_plugin_local_path(specifier: &NpmSpecifier, config_dir: &Path, environment: &impl Environment) -> Result<PathSource> {
+pub fn find_npm_plugin_local_path(specifier: &NpmSpecifier, config_dir: &Path, environment: &impl Environment) -> Result<PathSource, NpmResolutionError> {
   let package_dir = find_package_in_node_modules(&specifier.name, config_dir, environment)?
-    .ok_or_else(|| anyhow::anyhow!(node_modules_missing_message_without_version(specifier)))?;
+    .ok_or_else(|| NpmResolutionErrorKind::NodeModulesMissing(node_modules_missing_message_without_version(specifier)).into_box())?;
   let plugin_path = package_dir.join(&specifier.path);
   // IMPORTANT: Check this before reading it because a file in the package may be
   // on another machine (see `find_package_in_node_modules`).
   environment.download_policy().ensure_allows_path(environment, &plugin_path, Some(config_dir))?;
   if !environment.path_exists(&plugin_path) {
-    bail!(missing_plugin_file_message(
-      specifier,
-      &package_dir.display().to_string(),
-      &package_dir,
-      environment,
-    ));
+    return Err(
+      NpmResolutionErrorKind::MissingPluginFile(missing_plugin_file_message(
+        specifier,
+        &package_dir.display().to_string(),
+        &package_dir,
+        environment,
+      ))
+      .into_box(),
+    );
   }
 
   let canonical = environment.canonicalize(&plugin_path)?;
@@ -766,7 +1095,7 @@ pub async fn ensure_npm_package_extracted(
   version: &str,
   registry: &NpmRegistryResolution,
   downloader: &Downloader<impl Environment>,
-) -> Result<NpmPackageDir> {
+) -> Result<NpmPackageDir, NpmResolutionError> {
   let environment = downloader.environment();
   let registry_segment = registry_dir_segment(&registry.url);
   let extract_dir = get_npm_extract_dir(&registry_segment, name, version, environment);
@@ -789,14 +1118,14 @@ pub async fn ensure_npm_package_extracted(
   // extract in a blocking task since hashing, tarball decompression and file I/O can be slow
   let environment_clone = environment.clone();
   let dir = extract_dir.clone();
-  dprint_core::async_runtime::spawn_blocking(move || -> Result<()> {
+  dprint_core::async_runtime::spawn_blocking(move || -> Result<(), NpmResolutionError> {
     let environment = environment_clone;
     if environment.path_exists(&dir) && read_npm_package_dir_checksum(&dir, &environment).is_none() {
       // the directory doesn't have a recorded checksum (ex. it was extracted by
       // an old version of dprint), so there's no way to know what's in it
       environment
         .remove_dir_all(&dir)
-        .with_context(|| format!("Failed to remove {}", dir.display()))?;
+        .map_err(|err| NpmResolutionErrorKind::RemoveDir { path: dir.clone(), err }.into_box())?;
     }
     extract_tarball_to_dir(&tarball_bytes, &get_sha256_checksum(&tarball_bytes), &dir, &environment)
   })
@@ -805,7 +1134,7 @@ pub async fn ensure_npm_package_extracted(
   // use the checksum recorded in the directory instead of the one of what was
   // just downloaded because another process may have extracted it first
   let tarball_checksum =
-    read_npm_package_dir_checksum(&extract_dir, environment).ok_or_else(|| anyhow::anyhow!("Failed to read the checksum of {}", extract_dir.display()))?;
+    read_npm_package_dir_checksum(&extract_dir, environment).ok_or_else(|| NpmResolutionErrorKind::ReadDirChecksum { path: extract_dir.clone() }.into_box())?;
 
   Ok(NpmPackageDir {
     dir: extract_dir,
@@ -877,7 +1206,7 @@ async fn resolve_process_plugin_executable_from_registry(
   plugin_json_bytes: &[u8],
   config_dir: Option<&Path>,
   downloader: &Downloader<impl Environment>,
-) -> Result<Option<PreResolvedProcessPluginExecutable>> {
+) -> Result<Option<PreResolvedProcessPluginExecutable>, NpmResolutionError> {
   let environment = downloader.environment();
   match NpmExecutableReference::parse(plugin_json_bytes, environment)? {
     Some(reference) => Ok(Some(get_npm_cache_executable(reference, config_dir, downloader).await?)),
@@ -891,46 +1220,50 @@ async fn get_npm_cache_executable(
   reference: NpmExecutableReference,
   config_dir: Option<&Path>,
   downloader: &Downloader<impl Environment>,
-) -> Result<PreResolvedProcessPluginExecutable> {
+) -> Result<PreResolvedProcessPluginExecutable, NpmResolutionError> {
   let environment = downloader.environment();
   let name = &reference.specifier.name;
   let version = reference.specifier.version.as_deref().ok_or_else(|| {
-    anyhow::anyhow!(
-      "npm reference in plugin '{}' must include a version: {}",
-      reference.plugin_name,
-      reference.specifier.display(),
-    )
+    NpmResolutionErrorKind::MissingNpmReferenceVersion {
+      plugin_name: reference.plugin_name.clone(),
+      specifier: reference.specifier.display(),
+    }
+    .into_box()
   })?;
 
   let registry = resolve_registry_for_package(name, config_dir, environment)?;
-  let package = ensure_npm_package_extracted(name, version, &registry, downloader)
-    .await
-    .with_context(|| format!("Resolving npm dependency for process plugin '{}'", reference.plugin_name))?;
+  let package = ensure_npm_package_extracted(name, version, &registry, downloader).await.map_err(|err| {
+    NpmResolutionErrorKind::ProcessPluginDependency {
+      plugin_name: reference.plugin_name.clone(),
+      err,
+    }
+    .into_box()
+  })?;
   if package.tarball_checksum != reference.checksum {
     // don't keep what couldn't be verified so that it's downloaded again next time
     remove_npm_package_dir(&package.dir, environment);
-    bail!(
-      concat!(
-        "Resolving npm dependency for process plugin '{}': Invalid checksum for npm package {}@{}. ",
-        "The tarball's contents don't match the expected SHA-256.\n\n",
-        "The checksum did not match the expected checksum.\n\nActual: {}\nExpected: {}"
-      ),
-      reference.plugin_name,
-      name,
-      version,
-      package.tarball_checksum,
-      reference.checksum,
+    return Err(
+      NpmResolutionErrorKind::InvalidDependencyChecksum(Box::new(InvalidDependencyChecksumError {
+        plugin_name: reference.plugin_name,
+        name: name.to_string(),
+        version: version.to_string(),
+        actual: package.tarball_checksum,
+        expected: reference.checksum,
+      }))
+      .into_box(),
     );
   }
 
   let executable_path = package.dir.join(&reference.specifier.path);
   if !environment.path_is_file(&executable_path) {
-    bail!(
-      "npm package {}@{} for {} did not contain the executable at the path given by the plugin.json reference ({}).",
-      name,
-      version,
-      reference.plugin_name,
-      reference.specifier.path,
+    return Err(
+      NpmResolutionErrorKind::MissingDependencyExecutable {
+        name: name.to_string(),
+        version: version.to_string(),
+        plugin_name: reference.plugin_name,
+        path: reference.specifier.path,
+      }
+      .into_box(),
     );
   }
 
@@ -960,24 +1293,35 @@ async fn resolve_process_plugin_executable_from_node_modules(
   config_dir: &Path,
   auto_install: AutoInstallPlugins,
   downloader: &Downloader<impl Environment>,
-) -> Result<Option<PreResolvedProcessPluginExecutable>> {
+) -> Result<Option<PreResolvedProcessPluginExecutable>, NpmResolutionError> {
   let environment = downloader.environment();
   let Some(reference) = NpmExecutableReference::parse(plugin_json_bytes, environment)? else {
     return Ok(None);
   };
   let name = &reference.specifier.name;
   let Some(package_dir) = find_package_in_node_modules(name, plugin_dir, environment)? else {
-    let message = format!(
-      concat!(
-        "Could not find {} in node_modules, which has the executable of process plugin '{}' for this platform. ",
-        "Make sure the optional dependencies of the plugin's package are installed. Failed getting it from the npm registry"
-      ),
-      name, reference.plugin_name,
-    );
+    let package_name = name.clone();
+    let plugin_name = reference.plugin_name.clone();
     if !auto_install.allows_download(PluginKind::Process) && !reference.is_in_npm_cache(config_dir, environment)? {
-      return Err(not_installed_error().context(message));
+      return Err(
+        NpmResolutionErrorKind::MissingNodeModulesDependency {
+          name: package_name,
+          plugin_name,
+          err: NpmResolutionErrorKind::AutoInstall(not_installed_error()).into_box(),
+        }
+        .into_box(),
+      );
     }
-    return Ok(Some(get_npm_cache_executable(reference, Some(config_dir), downloader).await.context(message)?));
+    return Ok(Some(get_npm_cache_executable(reference, Some(config_dir), downloader).await.map_err(
+      |err| {
+        NpmResolutionErrorKind::MissingNodeModulesDependency {
+          name: package_name,
+          plugin_name,
+          err,
+        }
+        .into_box()
+      },
+    )?));
   };
   let executable_path = package_dir.join(&reference.specifier.path);
   // IMPORTANT: Check this before looking it up because a file in the package may
@@ -991,11 +1335,13 @@ async fn resolve_process_plugin_executable_from_node_modules(
     .map(|path| path.into_path_buf())
     .filter(|path| environment.path_is_file(path))
   else {
-    bail!(
-      "{} for {} did not contain the executable at the path given by the plugin.json reference ({}).",
-      package_dir.display(),
-      reference.plugin_name,
-      reference.specifier.path,
+    return Err(
+      NpmResolutionErrorKind::MissingNodeModulesDependencyExecutable {
+        package_dir,
+        plugin_name: reference.plugin_name,
+        path: reference.specifier.path,
+      }
+      .into_box(),
     );
   };
 
@@ -1024,11 +1370,11 @@ impl NpmExecutableReference {
   /// (`..`) references are rejected so an npm-installed plugin can't silently
   /// fetch from the network or reach a file outside its own package — see
   /// [`bail_if_disallowed_reference`].
-  fn parse(plugin_json_bytes: &[u8], environment: &impl Environment) -> Result<Option<Self>> {
+  fn parse(plugin_json_bytes: &[u8], environment: &impl Environment) -> Result<Option<Self>, NpmResolutionError> {
     use crate::plugins::implementations::get_process_plugin_os_path;
     use crate::plugins::implementations::parse_process_plugin_file;
 
-    let plugin_file = parse_process_plugin_file(plugin_json_bytes).context("Failed to parse process plugin manifest (plugin.json)")?;
+    let plugin_file = parse_process_plugin_file(plugin_json_bytes).map_err(|err| NpmResolutionErrorKind::ParsePluginManifest { err }.into_box())?;
     let os_path = get_process_plugin_os_path(&plugin_file, environment)?;
 
     if !os_path.reference.starts_with("npm:") {
@@ -1044,7 +1390,7 @@ impl NpmExecutableReference {
     }))
   }
 
-  fn is_in_npm_cache(&self, config_dir: &Path, environment: &impl Environment) -> Result<bool> {
+  fn is_in_npm_cache(&self, config_dir: &Path, environment: &impl Environment) -> Result<bool, UntrustedDownloadError> {
     let Some(version) = &self.specifier.version else {
       return Ok(false);
     };
@@ -1054,26 +1400,48 @@ impl NpmExecutableReference {
 }
 
 /// Fetches the tarball of `name@version` from `registry`.
-async fn fetch_npm_tarball(name: &str, version: &str, registry: &NpmRegistryResolution, downloader: &Downloader<impl Environment>) -> Result<Vec<u8>> {
+async fn fetch_npm_tarball(
+  name: &str,
+  version: &str,
+  registry: &NpmRegistryResolution,
+  downloader: &Downloader<impl Environment>,
+) -> Result<Vec<u8>, NpmResolutionError> {
   let environment = downloader.environment();
   let packument_url_str = get_packument_url(&registry.url, name);
-  let packument_url = url::Url::parse(&packument_url_str).with_context(|| format!("Failed to parse npm packument URL: {}", packument_url_str))?;
+  let packument_url = url::Url::parse(&packument_url_str).map_err(|err| {
+    NpmResolutionErrorKind::ParsePackumentUrl {
+      url: packument_url_str.clone(),
+      err,
+    }
+    .into_box()
+  })?;
   log_debug!(environment, "Fetching npm packument: {}", packument_url);
   let (_, packument_file) = downloader
     .download_file_err_404(&packument_url, registry.packument_download_options(&packument_url))
     .await
-    .with_context(|| format!("Failed to fetch npm packument for {}", name))?;
-  let packument: serde_json::Value = serde_json::from_slice(&packument_file.content).with_context(|| format!("Failed to parse npm packument for {}", name))?;
+    .map_err(|err| NpmResolutionErrorKind::FetchPackument { name: name.to_string(), err }.into_box())?;
+  let packument: serde_json::Value =
+    serde_json::from_slice(&packument_file.content).map_err(|err| NpmResolutionErrorKind::ParsePackument { name: name.to_string(), err }.into_box())?;
   warn_if_deprecated(&packument, name, version, environment);
 
   let tarball_url_str = get_tarball_url_from_packument(&packument, version, name)?;
-  let tarball_url = url::Url::parse(&tarball_url_str).with_context(|| format!("Failed to parse npm tarball URL: {}", tarball_url_str))?;
+  let tarball_url = url::Url::parse(&tarball_url_str).map_err(|err| {
+    NpmResolutionErrorKind::ParseTarballUrl {
+      url: tarball_url_str.clone(),
+      err,
+    }
+    .into_box()
+  })?;
   log_debug!(environment, "Downloading npm tarball: {}", tarball_url);
   let tarball_options = registry.tarball_download_options(&packument_url, &tarball_url);
-  let (_, tarball_file) = downloader
-    .download_file_err_404(&tarball_url, tarball_options)
-    .await
-    .with_context(|| format!("Failed to download npm tarball for {}@{}", name, version))?;
+  let (_, tarball_file) = downloader.download_file_err_404(&tarball_url, tarball_options).await.map_err(|err| {
+    NpmResolutionErrorKind::DownloadTarball {
+      name: name.to_string(),
+      version: version.to_string(),
+      err,
+    }
+    .into_box()
+  })?;
 
   Ok(tarball_file.content)
 }
@@ -1085,28 +1453,23 @@ async fn fetch_npm_tarball(name: &str, version: &str, registry: &NpmRegistryReso
 /// unverified-at-config-time binary, and a `file://` / absolute / home /
 /// parent-escaping path would point outside the package at an arbitrary file
 /// already on the machine.
-fn bail_if_disallowed_reference(plugin_name: &str, reference: &str) -> Result<()> {
+fn bail_if_disallowed_reference(plugin_name: &str, reference: &str) -> Result<(), NpmResolutionError> {
   if is_network_reference(reference) {
-    bail!(
-      concat!(
-        "Process plugin '{}' was installed via npm but its plugin.json references the platform ",
-        "binary over the network ({}). Network references aren't allowed for npm-installed plugins; ",
-        "the plugin author needs to ship the binary inside the npm package or as a separate npm package.",
-      ),
-      plugin_name,
-      reference,
+    return Err(
+      NpmResolutionErrorKind::DisallowedNetworkReference {
+        plugin_name: plugin_name.to_string(),
+        reference: reference.to_string(),
+      }
+      .into_box(),
     );
   }
   if escapes_package_dir(reference) {
-    bail!(
-      concat!(
-        "Process plugin '{}' was installed via npm but its plugin.json references the platform ",
-        "binary by a path outside the package ({}). npm-installed plugins may only reference a binary ",
-        "shipped inside the package (a relative path) or another npm package (an npm: specifier); ",
-        "the plugin author needs to fix the reference.",
-      ),
-      plugin_name,
-      reference,
+    return Err(
+      NpmResolutionErrorKind::DisallowedExternalReference {
+        plugin_name: plugin_name.to_string(),
+        reference: reference.to_string(),
+      }
+      .into_box(),
     );
   }
   Ok(())
@@ -1257,7 +1620,7 @@ pub(super) fn registry_dir_segment(registry_url: &str) -> String {
 ///
 /// Strips the first path component (usually `package/`) from each entry and
 /// records the tarball's checksum in the directory.
-fn extract_tarball_to_dir(tarball_bytes: &[u8], tarball_sha256: &str, dest_dir: &Path, environment: &impl Environment) -> Result<()> {
+fn extract_tarball_to_dir(tarball_bytes: &[u8], tarball_sha256: &str, dest_dir: &Path, environment: &impl Environment) -> Result<(), NpmResolutionError> {
   use crate::utils::fs::get_atomic_path;
 
   if environment.path_exists(dest_dir) {
@@ -1294,7 +1657,7 @@ fn extract_tarball_to_dir(tarball_bytes: &[u8], tarball_sha256: &str, dest_dir: 
   }
 }
 
-fn extract_tarball_to_dir_inner(tarball_bytes: &[u8], output_dir: &Path, environment: &impl Environment) -> Result<()> {
+fn extract_tarball_to_dir_inner(tarball_bytes: &[u8], output_dir: &Path, environment: &impl Environment) -> Result<(), NpmResolutionError> {
   let decoder = GzDecoder::new(tarball_bytes);
   let mut archive = Archive::new(decoder);
   // npm tarballs wrap every entry under a single top-level directory (usually
@@ -1304,8 +1667,8 @@ fn extract_tarball_to_dir_inner(tarball_bytes: &[u8], output_dir: &Path, environ
   let mut wrapper: Option<std::ffi::OsString> = None;
   let mut files_written: usize = 0;
 
-  for entry in archive.entries().context("Failed to read npm tarball entries")? {
-    let mut entry = entry.context("Failed to read npm tarball entry")?;
+  for entry in archive.entries().map_err(|err| NpmResolutionErrorKind::ReadTarballEntries(err).into_box())? {
+    let mut entry = entry.map_err(|err| NpmResolutionErrorKind::ReadTarballEntry(err).into_box())?;
     let entry_type = entry.header().entry_type();
 
     // skip symlinks, hardlinks, and other special entries
@@ -1319,7 +1682,10 @@ fn extract_tarball_to_dir_inner(tarball_bytes: &[u8], output_dir: &Path, environ
       _ => continue,
     }
 
-    let path = entry.path().context("Failed to get entry path")?.to_path_buf();
+    let path = entry
+      .path()
+      .map_err(|err| NpmResolutionErrorKind::ReadTarballEntryPath(err).into_box())?
+      .to_path_buf();
 
     // GNU tar prefixes entries with `./` by default; skip those leading
     // `CurDir`s so the wrapper-detection sees the real first directory.
@@ -1335,20 +1701,19 @@ fn extract_tarball_to_dir_inner(tarball_bytes: &[u8], output_dir: &Path, environ
     // otherwise pin `wrapper` to a value we'd silently apply to subsequent
     // entries, mis-shaping the extract.
     let std::path::Component::Normal(first_name) = first else {
-      bail!(
-        "Refusing to extract npm tarball entry with non-relative top-level component: {}",
-        path.display(),
-      );
+      return Err(NpmResolutionErrorKind::NonRelativeTarballEntry(path).into_box());
     };
     let first_os = first_name.to_os_string();
     match &wrapper {
       None => wrapper = Some(first_os),
       Some(existing) if existing == &first_os => {}
       Some(existing) => {
-        bail!(
-          "Inconsistent npm tarball: expected all entries under '{}/' but found '{}'",
-          existing.to_string_lossy(),
-          path.display(),
+        return Err(
+          NpmResolutionErrorKind::InconsistentTarballWrapper {
+            expected: existing.to_string_lossy().into_owned(),
+            found: path,
+          }
+          .into_box(),
         );
       }
     }
@@ -1363,7 +1728,7 @@ fn extract_tarball_to_dir_inner(tarball_bytes: &[u8], output_dir: &Path, environ
     // path traversal check: ensure the resolved path stays within the output directory
     let normalized = normalize_path(&dest_path);
     if !normalized.starts_with(output_dir) {
-      bail!("Refusing to extract tarball entry outside output directory: {}", path.display());
+      return Err(NpmResolutionErrorKind::TarballEntryOutsideDir(path).into_box());
     }
 
     if entry_type == tar::EntryType::Directory {
@@ -1389,12 +1754,12 @@ fn extract_tarball_to_dir_inner(tarball_bytes: &[u8], output_dir: &Path, environ
       use sys_traits::FsSetPermissions;
       environment
         .fs_set_permissions(&dest_path, mode & 0o755)
-        .with_context(|| format!("Failed to set permissions on {}", dest_path.display()))?;
+        .map_err(|err| NpmResolutionErrorKind::SetPermissions { path: dest_path.clone(), err }.into_box())?;
     }
   }
 
   if files_written == 0 {
-    bail!("npm tarball contained no extractable files (expected at least one file under a wrapper directory)");
+    return Err(NpmResolutionErrorKind::EmptyTarball.into_box());
   }
 
   Ok(())
@@ -1841,22 +2206,29 @@ pub fn get_packument_url(registry_url: &str, package_name: &str) -> String {
   format!("{}/{}", registry_url, package_name)
 }
 
-pub fn get_tarball_url_from_packument(packument: &serde_json::Value, version: &str, package_name: &str) -> Result<String> {
-  let versions = packument
-    .get("versions")
-    .and_then(|v| v.as_object())
-    .ok_or_else(|| anyhow::anyhow!("Invalid packument for {}: missing 'versions' object", package_name))?;
+pub fn get_tarball_url_from_packument(packument: &serde_json::Value, version: &str, package_name: &str) -> Result<String, NpmResolutionError> {
+  let versions = packument.get("versions").and_then(|v| v.as_object()).ok_or_else(|| {
+    NpmResolutionErrorKind::MissingVersionsObject {
+      name: package_name.to_string(),
+    }
+    .into_box()
+  })?;
 
-  let version_obj = versions
-    .get(version)
-    .and_then(|v| v.as_object())
-    .ok_or_else(|| anyhow::anyhow!("Version {} not found for package {}", version, package_name))?;
+  let version_obj = versions.get(version).and_then(|v| v.as_object()).ok_or_else(|| {
+    NpmResolutionErrorKind::VersionNotFound {
+      version: version.to_string(),
+      name: package_name.to_string(),
+    }
+    .into_box()
+  })?;
 
-  let tarball_url = version_obj
-    .get("dist")
-    .and_then(|d| d.get("tarball"))
-    .and_then(|t| t.as_str())
-    .ok_or_else(|| anyhow::anyhow!("Missing tarball URL for {}@{}", package_name, version))?;
+  let tarball_url = version_obj.get("dist").and_then(|d| d.get("tarball")).and_then(|t| t.as_str()).ok_or_else(|| {
+    NpmResolutionErrorKind::MissingTarballUrl {
+      name: package_name.to_string(),
+      version: version.to_string(),
+    }
+    .into_box()
+  })?;
 
   Ok(tarball_url.to_string())
 }
@@ -1869,7 +2241,7 @@ pub fn get_tarball_url_from_packument(packument: &serde_json::Value, version: &s
 /// (ex. a symlink in `node_modules` that points at a UNC path or into `/net`),
 /// which is checked before anything there is read because reading it contacts
 /// the machine. A package on the same share as the start directory is allowed.
-pub fn find_package_in_node_modules(package_name: &str, start_dir: &Path, environment: &impl Environment) -> Result<Option<PathBuf>> {
+pub fn find_package_in_node_modules(package_name: &str, start_dir: &Path, environment: &impl Environment) -> Result<Option<PathBuf>, UntrustedDownloadError> {
   let ancestor_paths = environment.download_policy().ancestor_paths(start_dir);
   // what's above the root of a share isn't on it (ex. `/net/node_modules` is a host named `node_modules`)
   for dir in ancestor_paths.ancestors(environment) {
@@ -2171,7 +2543,7 @@ mod tests {
     // the editors ask before contacting the machine, and show it
     environment.set_download_policy(crate::utils::DownloadPolicy::for_editor(&environment));
     let err = find().unwrap_err();
-    let download = crate::utils::UntrustedDownloadError::find(&err).unwrap().download.clone();
+    let download = err.download.clone();
     let package_dir = Path::new("/repo").join("node_modules").join("@acme/plugin");
     assert_eq!(download, format!(r"{} -> \\server\share\plugin", package_dir.display()));
     environment.download_policy().allow(&[download]);
@@ -2460,7 +2832,7 @@ mod tests {
     environment.set_download_policy(crate::utils::DownloadPolicy::for_editor(&environment));
     let err = resolve().await.err().unwrap();
     let npmrc_proxy = registry.proxy.as_ref().unwrap().npmrc.clone().unwrap();
-    assert_eq!(crate::utils::UntrustedDownloadError::find(&err).unwrap().download, npmrc_proxy.to_download());
+    assert_eq!(err.as_untrusted_download().unwrap().download, npmrc_proxy.to_download());
     assert_eq!(environment.remote_file_request_count(packument_url), 0);
     environment.download_policy().allow(&[npmrc_proxy.to_download()]);
     resolve().await.unwrap();
@@ -2565,7 +2937,7 @@ mod tests {
 
   /// Resolves the version `dprint add` would pin for `foo`, at [`NOW`] with the
   /// given age. Returns the stderr the resolution logged alongside it.
-  async fn resolve_version_with_age(packument: serde_json::Value, age: &str) -> (Result<String>, Vec<String>) {
+  async fn resolve_version_with_age(packument: serde_json::Value, age: &str) -> (Result<String, NpmResolutionError>, Vec<String>) {
     use crate::environment::TestEnvironment;
     use std::str::FromStr;
     let environment = TestEnvironment::new();
@@ -2667,7 +3039,7 @@ mod tests {
     packument["dist-tags"]["latest"] = serde_json::json!("not-a-version");
     packument["time"]["not-a-version"] = serde_json::json!("2024-05-09T00:00:00Z");
     let (result, _) = resolve_version_with_age(packument, "P3D").await;
-    assert!(result.unwrap_err().downcast_ref::<MinimumDependencyAgeError>().is_some());
+    assert!(result.unwrap_err().is_minimum_dependency_age());
   }
 
   #[tokio::test]
@@ -2679,7 +3051,7 @@ mod tests {
       err.to_string(),
       "No version of foo at or below 1.1.0 is old enough for the minimum dependency age (--minimum-dependency-age P3D)."
     );
-    assert!(err.downcast_ref::<MinimumDependencyAgeError>().is_some(), "expected the age error type");
+    assert!(err.is_minimum_dependency_age(), "expected the age error type");
   }
 
   #[tokio::test]
@@ -3421,7 +3793,7 @@ mod tests {
   /// fast-path skip on existing `dest_dir` is part of the correctness story
   /// — so it lives here under `#[cfg(test)]` rather than as a module-private
   /// function that future production code could pick up by accident.
-  fn extract_tarball_skipping_existence_check<E: Environment>(tarball_bytes: &[u8], dest_dir: &Path, environment: &E) -> Result<()> {
+  fn extract_tarball_skipping_existence_check<E: Environment>(tarball_bytes: &[u8], dest_dir: &Path, environment: &E) -> Result<(), NpmResolutionError> {
     use crate::utils::fs::get_atomic_path;
     let temp_dir = get_atomic_path(environment, dest_dir);
     environment.mk_dir_all(&temp_dir)?;
@@ -3833,19 +4205,23 @@ mod tests {
     // only downloaded when that's allowed
     for auto_install in [AutoInstallPlugins::Never, AutoInstallPlugins::Wasm] {
       let err = resolve(REFERENCE, &checksum, auto_install).await.err().unwrap();
-      assert_eq!(format!("{:#}", err), format!("{}{}", message, not_installed_error()));
+      assert_eq!(dprint_core::plugins::error_to_string(&err), format!("{}{}", message, not_installed_error()));
     }
     assert_eq!(environment.remote_file_request_count(PACKUMENT_URL), 0);
 
     // it's verified because it's not from node_modules
     let err = resolve(REFERENCE, "wrong", AutoInstallPlugins::Always).await.err().unwrap();
-    assert!(format!("{:#}", err).starts_with(message), "{:#}", err);
-    assert!(format!("{:#}", err).contains("Invalid checksum for npm package foo-linux@1.0.0"), "{:#}", err);
+    assert!(dprint_core::plugins::error_to_string(&err).starts_with(message), "{:#}", err);
+    assert!(
+      dprint_core::plugins::error_to_string(&err).contains("Invalid checksum for npm package foo-linux@1.0.0"),
+      "{:#}",
+      err
+    );
     let err = resolve("npm:foo-linux/foo", &checksum, AutoInstallPlugins::Always).await.err().unwrap();
-    assert!(format!("{:#}", err).contains("must include a version"), "{:#}", err);
+    assert!(dprint_core::plugins::error_to_string(&err).contains("must include a version"), "{:#}", err);
     // the version isn't known, so it can't be in the cache
     let err = resolve("npm:foo-linux/foo", &checksum, AutoInstallPlugins::Never).await.err().unwrap();
-    assert_eq!(format!("{:#}", err), format!("{}{}", message, not_installed_error()));
+    assert_eq!(dprint_core::plugins::error_to_string(&err), format!("{}{}", message, not_installed_error()));
 
     // then the cached one is used without downloading it
     for auto_install in [AutoInstallPlugins::Always, AutoInstallPlugins::Wasm, AutoInstallPlugins::Never] {
@@ -3913,7 +4289,7 @@ mod tests {
       .await
       .err()
       .unwrap();
-      assert!(UntrustedDownloadError::find(&err).is_some(), "{:#}", err);
+      assert!(err.as_untrusted_download().is_some(), "{:#}", err);
     }
   }
 
@@ -3976,8 +4352,9 @@ mod tests {
       Err(e) => e,
     };
     assert!(
-      err.to_string().contains("schema version") || format!("{err:#}").contains("schema version"),
-      "expected schema-version error, got: {err:#}"
+      dprint_core::plugins::error_to_string(&err).contains("schema version"),
+      "expected schema-version error, got: {}",
+      dprint_core::plugins::error_to_string(&err)
     );
   }
 
@@ -4017,7 +4394,7 @@ mod tests {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
-    let msg = format!("{err:#}");
+    let msg = dprint_core::plugins::error_to_string(&err);
     assert!(msg.contains("Network references aren't allowed"), "got: {msg}");
     assert!(msg.contains("https://example.com/foo-linux-x86_64.zip"), "got: {msg}");
   }
@@ -4063,7 +4440,7 @@ mod tests {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
-    let msg = format!("{err:#}");
+    let msg = dprint_core::plugins::error_to_string(&err);
     assert!(msg.contains("plugin.json instead"), "got: {msg}");
     assert!(msg.contains("npm:@dprint/exec@0.6.2/plugin.json"), "got: {msg}");
   }
@@ -4086,7 +4463,7 @@ mod tests {
       path: "plugin.wasm".to_string(),
     };
     let err = find_npm_plugin_local_path(&specifier, std::path::Path::new("/"), &environment).unwrap_err();
-    let msg = format!("{err:#}");
+    let msg = dprint_core::plugins::error_to_string(&err);
     assert!(msg.contains("plugin.json instead"), "got: {msg}");
     // unversioned suggestion should not pin a version
     assert!(msg.contains("npm:@dprint/exec/plugin.json"), "got: {msg}");
@@ -4107,7 +4484,7 @@ mod tests {
       path: "plugin.wasm".to_string(),
     };
     let err = find_npm_plugin_local_path(&specifier, std::path::Path::new("/"), &environment).unwrap_err();
-    let msg = format!("{err:#}");
+    let msg = dprint_core::plugins::error_to_string(&err);
     assert!(msg.contains("Is the package a dprint plugin?"), "got: {msg}");
     assert!(!msg.contains("instead"), "got: {msg}");
   }
@@ -4142,7 +4519,7 @@ mod tests {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
-    let msg = format!("{err:#}");
+    let msg = dprint_core::plugins::error_to_string(&err);
     assert!(msg.contains("Could not find @dprint/typescript in node_modules"), "got: {msg}");
     assert!(msg.contains("npm install @dprint/typescript"), "got: {msg}");
     // suggestion includes the resolved latest version, no checksum for wasm
@@ -4181,7 +4558,7 @@ mod tests {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
-    let msg = format!("{err:#}");
+    let msg = dprint_core::plugins::error_to_string(&err);
     assert!(msg.contains("Could not find @dprint/exec in node_modules"), "got: {msg}");
     assert!(msg.contains("npm:@dprint/exec@0.6.2/plugin.json"), "got: {msg}");
     // no checksum appended — the next step explains that requirement
@@ -4212,7 +4589,7 @@ mod tests {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
-    let msg = format!("{err:#}");
+    let msg = dprint_core::plugins::error_to_string(&err);
     assert!(msg.contains("Could not find @dprint/typescript in node_modules"), "got: {msg}");
     assert!(msg.contains("npm install @dprint/typescript"), "got: {msg}");
     // no version suggestion when we couldn't reach the registry
@@ -4248,8 +4625,9 @@ mod tests {
       Err(e) => e,
     };
     assert!(
-      format!("{err:#}").contains("Unsupported plugin kind: other"),
-      "expected unsupported-kind error, got: {err:#}"
+      dprint_core::plugins::error_to_string(&err).contains("Unsupported plugin kind: other"),
+      "expected unsupported-kind error, got: {}",
+      dprint_core::plugins::error_to_string(&err)
     );
   }
 

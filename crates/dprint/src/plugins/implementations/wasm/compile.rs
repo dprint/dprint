@@ -2,9 +2,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
 
-use anyhow::Context;
-use anyhow::Result;
-
+use super::WasmError;
 use super::create_identity_import_object;
 use super::create_wasm_plugin_instance;
 use super::instance::WasmHostState;
@@ -18,7 +16,7 @@ use crate::plugins::ReceivedPluginInfo;
 /// Compiles a Wasm module, compiling its functions in parallel on a thread
 /// pool of at most `max_threads` threads that's shared with any other
 /// compilations running at the same time.
-pub fn compile(wasm_bytes: &[u8], max_threads: usize) -> Result<CompilationResult> {
+pub fn compile(wasm_bytes: &[u8], max_threads: usize) -> Result<CompilationResult, WasmError> {
   let wasm_module_creator = WasmModuleCreator::default();
   // wasmtime compiles on the rayon pool it's called in
   let pool = get_compile_thread_pool(max_threads)?;
@@ -26,10 +24,7 @@ pub fn compile(wasm_bytes: &[u8], max_threads: usize) -> Result<CompilationResul
   drop(pool);
 
   // cache the serialized native artifact so it can be loaded without recompiling
-  let bytes: Vec<u8> = match module.inner().serialize() {
-    Ok(bytes) => bytes,
-    Err(err) => anyhow::bail!("Error serializing wasm module: {:#}", err),
-  };
+  let bytes: Vec<u8> = module.inner().serialize().map_err(WasmError::SerializeModule)?;
 
   // load the plugin and get the info
   let plugin_info = match get_plugin_info(&module) {
@@ -48,7 +43,7 @@ pub fn compile(wasm_bytes: &[u8], max_threads: usize) -> Result<CompilationResul
   Ok(CompilationResult { bytes, plugin_info })
 }
 
-fn get_plugin_info(module: &WasmModule) -> Result<ReceivedPluginInfo> {
+fn get_plugin_info(module: &WasmModule) -> Result<ReceivedPluginInfo, WasmError> {
   let linker = create_identity_import_object(module.version(), module.engine())?;
   let mut store = module.new_store(WasmHostState::Empty);
   let instance = load_instance(&mut store, module, linker)?;
@@ -59,7 +54,7 @@ fn get_plugin_info(module: &WasmModule) -> Result<ReceivedPluginInfo> {
 /// so they share a single pool in order to not use more than `max_threads`
 /// threads between them. The pool only lives for as long as something is
 /// compiling so that its threads don't sit around for the rest of the process.
-fn get_compile_thread_pool(max_threads: usize) -> Result<Arc<rayon::ThreadPool>> {
+fn get_compile_thread_pool(max_threads: usize) -> Result<Arc<rayon::ThreadPool>, WasmError> {
   static POOL: Mutex<Weak<rayon::ThreadPool>> = Mutex::new(Weak::new());
 
   let mut pool = POOL.lock().unwrap_or_else(|err| err.into_inner());
@@ -70,7 +65,7 @@ fn get_compile_thread_pool(max_threads: usize) -> Result<Arc<rayon::ThreadPool>>
     .num_threads(max_threads)
     .thread_name(|index| format!("dprint-wasm-compile-{}", index))
     .build()
-    .context("Error creating wasm compilation thread pool.")?;
+    .map_err(WasmError::CreateCompileThreadPool)?;
   let new_pool = Arc::new(new_pool);
   *pool = Arc::downgrade(&new_pool);
   Ok(new_pool)

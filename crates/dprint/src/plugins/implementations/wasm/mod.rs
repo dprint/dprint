@@ -6,6 +6,7 @@ mod setup_wasm_plugin;
 mod thread_stack;
 
 pub use compile::*;
+pub use instance::WasmError;
 use instance::*;
 pub use load_instance::WASM_PLUGIN_THREAD_STACK_SIZE;
 pub use load_instance::WasmModuleCreator;

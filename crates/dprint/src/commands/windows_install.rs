@@ -1,12 +1,11 @@
 use crate::environment::Environment;
-use anyhow::Result;
 
-pub fn handle_windows_install(environment: &impl Environment, install_path: &str) -> Result<()> {
-  Ok(environment.ensure_system_path(install_path)?)
+pub fn handle_windows_install(environment: &impl Environment, install_path: &str) -> std::io::Result<()> {
+  environment.ensure_system_path(install_path)
 }
 
-pub fn handle_windows_uninstall(environment: &impl Environment, install_path: &str) -> Result<()> {
-  Ok(environment.remove_system_path(install_path)?)
+pub fn handle_windows_uninstall(environment: &impl Environment, install_path: &str) -> std::io::Result<()> {
+  environment.remove_system_path(install_path)
 }
 
 #[cfg(test)]

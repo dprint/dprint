@@ -3,10 +3,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::anyhow;
-use anyhow::bail;
 use dprint_core::configuration::ConfigKeyMap;
 use dprint_core::configuration::ConfigurationDiagnostic;
 use dprint_core::configuration::GlobalConfiguration;
@@ -43,6 +39,7 @@ use crate::utils::LogLevel;
 use super::InitializedWasmPluginInstance;
 use super::Linker;
 use super::Store;
+use super::WasmError;
 use super::WasmHostState;
 use super::critical_format_error;
 use super::map_call_error;
@@ -79,7 +76,7 @@ impl ImportObjectEnvironmentV4 {
   }
 }
 
-pub fn add_identity_imports(linker: &mut Linker) -> Result<()> {
+pub fn add_identity_imports(linker: &mut Linker) -> Result<(), WasmError> {
   wasi::add_wasi_imports(linker)?;
   linker.func_wrap("env", "fd_write", wasi::fd_write)?;
   linker.func_wrap("dprint", "host_write_buffer", |_: u32| {})?;
@@ -99,7 +96,7 @@ pub fn create_pools_import_object<TEnvironment: Environment>(
   plugin_name: String,
   engine: &Engine,
   host_format_sender: WasmHostFormatSender,
-) -> Result<(Linker, WasmHostState)> {
+) -> Result<(Linker, WasmHostState), WasmError> {
   let log: LogFn = Arc::new(move |text: &str| environment.log_stderr_with_context(LogLevel::Info, text, &plugin_name));
   let state = ImportObjectEnvironmentV4 {
     memory: None,
@@ -202,7 +199,7 @@ fn host_format(
     }
     // ignore critical error as we can just continue formatting
     Err(err) => {
-      env.error_text_store = err.to_string();
+      env.error_text_store = dprint_core::plugins::error_to_string(&err);
       2 // error
     }
   }
@@ -297,7 +294,7 @@ pub struct InitializedWasmPluginInstanceV4 {
 }
 
 impl InitializedWasmPluginInstanceV4 {
-  pub fn new(store: Store, instance: WasmInstance) -> Result<Self> {
+  pub fn new(store: Store, instance: WasmInstance) -> Result<Self, WasmError> {
     let wasm_functions = WasmFunctions::new(store, instance)?;
     Ok(Self {
       wasm_functions,
@@ -305,7 +302,7 @@ impl InitializedWasmPluginInstanceV4 {
     })
   }
 
-  fn register_config(&mut self, config: &FormatConfig) -> Result<()> {
+  fn register_config(&mut self, config: &FormatConfig) -> Result<(), WasmError> {
     #[derive(serde::Serialize)]
     struct RawFormatConfig<'a> {
       pub plugin: &'a ConfigKeyMap,
@@ -328,7 +325,7 @@ impl InitializedWasmPluginInstanceV4 {
     range: FormatRange,
     config: &FormatConfig,
     override_config: Option<&str>,
-  ) -> Result<FormatResult> {
+  ) -> Result<FormatResult, WasmError> {
     self.inner_setup_formatting(file_path, file_bytes, override_config)?;
     let response_code = match range {
       Some(range) => self.wasm_functions.format_range(config.id, range)?,
@@ -337,7 +334,7 @@ impl InitializedWasmPluginInstanceV4 {
     self.inner_handle_response(response_code)
   }
 
-  fn inner_setup_formatting(&mut self, file_path: &Path, file_bytes: &[u8], override_config: Option<&str>) -> Result<()> {
+  fn inner_setup_formatting(&mut self, file_path: &Path, file_bytes: &[u8], override_config: Option<&str>) -> Result<(), WasmError> {
     // send override config if necessary
     if let Some(override_config) = override_config {
       self.send_string(override_config)?;
@@ -352,7 +349,7 @@ impl InitializedWasmPluginInstanceV4 {
     self.send_bytes(file_bytes)
   }
 
-  fn inner_handle_response(&mut self, response_code: WasmFormatResult) -> Result<FormatResult> {
+  fn inner_handle_response(&mut self, response_code: WasmFormatResult) -> Result<FormatResult, WasmError> {
     match response_code {
       WasmFormatResult::NoChange => Ok(Ok(None)),
       WasmFormatResult::Change => {
@@ -368,7 +365,7 @@ impl InitializedWasmPluginInstanceV4 {
     }
   }
 
-  fn ensure_config(&mut self, config: &FormatConfig) -> Result<()> {
+  fn ensure_config(&mut self, config: &FormatConfig) -> Result<(), WasmError> {
     if !self.registered_config_ids.contains(&config.id) {
       // update the plugin
       self.register_config(config)?;
@@ -383,22 +380,22 @@ impl InitializedWasmPluginInstanceV4 {
   // These methods should panic when failing because that may indicate
   // a major problem where the CLI is out of sync with the plugin.
 
-  fn send_string(&mut self, text: &str) -> Result<()> {
+  fn send_string(&mut self, text: &str) -> Result<(), WasmError> {
     self.send_bytes(text.as_bytes())
   }
 
-  fn send_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+  fn send_bytes(&mut self, bytes: &[u8]) -> Result<(), WasmError> {
     let shared_bytes_ptr = self.wasm_functions.clear_shared_bytes(bytes.len())?;
     self.wasm_functions.write_memory(shared_bytes_ptr as usize, bytes)?;
     Ok(())
   }
 
-  fn receive_string(&mut self, len: usize) -> Result<String> {
+  fn receive_string(&mut self, len: usize) -> Result<String, WasmError> {
     let bytes = self.receive_bytes(len)?;
     Ok(String::from_utf8(bytes)?)
   }
 
-  fn receive_bytes(&mut self, len: usize) -> Result<Vec<u8>> {
+  fn receive_bytes(&mut self, len: usize) -> Result<Vec<u8>, WasmError> {
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(len)?;
     bytes.resize(len, 0);
@@ -406,7 +403,7 @@ impl InitializedWasmPluginInstanceV4 {
     Ok(bytes)
   }
 
-  fn read_bytes_from_shared_bytes(&mut self, bytes: &mut [u8]) -> Result<()> {
+  fn read_bytes_from_shared_bytes(&mut self, bytes: &mut [u8]) -> Result<(), WasmError> {
     let wasm_buffer_pointer = self.wasm_functions.get_shared_bytes_ptr()?;
     self.wasm_functions.read_memory(wasm_buffer_pointer as usize, bytes)?;
     Ok(())
@@ -420,18 +417,18 @@ impl InitializedWasmPluginInstance for InitializedWasmPluginInstanceV4 {
     }
   }
 
-  fn plugin_info(&mut self) -> Result<ReceivedPluginInfo> {
+  fn plugin_info(&mut self) -> Result<ReceivedPluginInfo, WasmError> {
     let len = self.wasm_functions.get_plugin_info()?;
     let json_bytes = self.receive_bytes(len)?;
     Ok(serde_json::from_slice(&json_bytes)?)
   }
 
-  fn license_text(&mut self) -> Result<String> {
+  fn license_text(&mut self) -> Result<String, WasmError> {
     let len = self.wasm_functions.get_license_text()?;
     self.receive_string(len)
   }
 
-  fn check_config_updates(&mut self, message: &CheckConfigUpdatesMessage) -> Result<Vec<ConfigChange>> {
+  fn check_config_updates(&mut self, message: &CheckConfigUpdatesMessage) -> Result<Vec<ConfigChange>, WasmError> {
     let bytes = serde_json::to_vec(&message)?;
     self.send_bytes(&bytes)?;
     let Some(len) = self.wasm_functions.check_config_updates()? else {
@@ -441,28 +438,31 @@ impl InitializedWasmPluginInstance for InitializedWasmPluginInstanceV4 {
     let result: JsonResponse = serde_json::from_slice(&bytes)?;
     match result {
       JsonResponse::Ok(value) => Ok(serde_json::from_value(value)?),
-      JsonResponse::Err(err) => Err(anyhow!("{}", err)),
+      JsonResponse::Err(err) => Err(WasmError::PluginResponse(err)),
     }
   }
 
-  fn resolved_config(&mut self, config: &FormatConfig) -> Result<String> {
+  fn resolved_config(&mut self, config: &FormatConfig) -> Result<String, WasmError> {
     self.ensure_config(config)?;
     let len = self.wasm_functions.get_resolved_config(config.id)?;
     self.receive_string(len)
   }
 
-  fn config_diagnostics(&mut self, config: &FormatConfig) -> Result<Vec<ConfigurationDiagnostic>> {
+  fn config_diagnostics(&mut self, config: &FormatConfig) -> Result<Vec<ConfigurationDiagnostic>, WasmError> {
     self.ensure_config(config)?;
     let len = self.wasm_functions.get_config_diagnostics(config.id)?;
     let json_text = self.receive_string(len)?;
     Ok(serde_json::from_str(&json_text)?)
   }
 
-  fn file_matching_info(&mut self, config: &FormatConfig) -> Result<FileMatchingInfo> {
+  fn file_matching_info(&mut self, config: &FormatConfig) -> Result<FileMatchingInfo, WasmError> {
     self.ensure_config(config)?;
     let len = self.wasm_functions.get_config_file_matching(config.id)?;
     let json_text = self.receive_string(len)?;
-    serde_json::from_str(&json_text).with_context(|| FILE_MATCHING_INFO_ERROR_MESSAGE)
+    serde_json::from_str(&json_text).map_err(|err| WasmError::JsonWithContext {
+      message: FILE_MATCHING_INFO_ERROR_MESSAGE,
+      err,
+    })
   }
 
   fn format_text(
@@ -495,33 +495,31 @@ struct WasmFunctions {
 }
 
 impl WasmFunctions {
-  pub fn new(mut store: Store, instance: WasmInstance) -> Result<Self> {
-    let memory = instance
-      .get_memory(&mut store, "memory")
-      .ok_or_else(|| anyhow!("Could not find memory export in plugin."))?;
+  pub fn new(mut store: Store, instance: WasmInstance) -> Result<Self, WasmError> {
+    let memory = instance.get_memory(&mut store, "memory").ok_or(WasmError::MissingMemoryExport)?;
     Ok(WasmFunctions { instance, memory, store })
   }
 
   #[inline]
-  pub fn register_config(&mut self, config_id: FormatConfigId) -> Result<()> {
+  pub fn register_config(&mut self, config_id: FormatConfigId) -> Result<(), WasmError> {
     let func = self.get_export::<u32, ()>("register_config")?;
     Ok(func.call(&mut self.store, config_id.as_raw())?)
   }
 
   #[inline]
-  pub fn get_plugin_info(&mut self) -> Result<usize> {
+  pub fn get_plugin_info(&mut self) -> Result<usize, WasmError> {
     let func = self.get_export::<(), u32>("get_plugin_info")?;
     Ok(func.call(&mut self.store, ()).map(|value| value as usize)?)
   }
 
   #[inline]
-  pub fn get_license_text(&mut self) -> Result<usize> {
+  pub fn get_license_text(&mut self) -> Result<usize, WasmError> {
     let func = self.get_export::<(), u32>("get_license_text")?;
     Ok(func.call(&mut self.store, ()).map(|value| value as usize)?)
   }
 
   #[inline]
-  pub fn check_config_updates(&mut self) -> Result<Option<usize>> {
+  pub fn check_config_updates(&mut self) -> Result<Option<usize>, WasmError> {
     let maybe_func = self.get_maybe_export::<(), u32>("check_config_updates")?;
     match maybe_func {
       Some(func) => Ok(Some(func.call(&mut self.store, ()).map(|value| value as usize)?)),
@@ -530,37 +528,37 @@ impl WasmFunctions {
   }
 
   #[inline]
-  pub fn get_resolved_config(&mut self, config_id: FormatConfigId) -> Result<usize> {
+  pub fn get_resolved_config(&mut self, config_id: FormatConfigId) -> Result<usize, WasmError> {
     let func = self.get_export::<u32, u32>("get_resolved_config")?;
     Ok(func.call(&mut self.store, config_id.as_raw()).map(|value| value as usize)?)
   }
 
   #[inline]
-  pub fn get_config_diagnostics(&mut self, config_id: FormatConfigId) -> Result<usize> {
+  pub fn get_config_diagnostics(&mut self, config_id: FormatConfigId) -> Result<usize, WasmError> {
     let func = self.get_export::<u32, u32>("get_config_diagnostics")?;
     Ok(func.call(&mut self.store, config_id.as_raw()).map(|value| value as usize)?)
   }
 
   #[inline]
-  pub fn get_config_file_matching(&mut self, config_id: FormatConfigId) -> Result<usize> {
+  pub fn get_config_file_matching(&mut self, config_id: FormatConfigId) -> Result<usize, WasmError> {
     let func = self.get_export::<u32, u32>("get_config_file_matching")?;
     Ok(func.call(&mut self.store, config_id.as_raw()).map(|value| value as usize)?)
   }
 
   #[inline]
-  pub fn set_override_config(&mut self) -> Result<()> {
+  pub fn set_override_config(&mut self) -> Result<(), WasmError> {
     let func = self.get_export::<(), ()>("set_override_config")?;
     Ok(func.call(&mut self.store, ())?)
   }
 
   #[inline]
-  pub fn set_file_path(&mut self) -> Result<()> {
+  pub fn set_file_path(&mut self) -> Result<(), WasmError> {
     let func = self.get_export::<(), ()>("set_file_path")?;
     Ok(func.call(&mut self.store, ())?)
   }
 
   #[inline]
-  pub fn format(&mut self, config_id: FormatConfigId) -> Result<WasmFormatResult> {
+  pub fn format(&mut self, config_id: FormatConfigId) -> Result<WasmFormatResult, WasmError> {
     let func = self.get_export::<u32, u32>("format")?;
     func
       .call(&mut self.store, config_id.as_raw())
@@ -569,7 +567,7 @@ impl WasmFunctions {
   }
 
   #[inline]
-  pub fn format_range(&mut self, config_id: FormatConfigId, range: std::ops::Range<usize>) -> Result<WasmFormatResult> {
+  pub fn format_range(&mut self, config_id: FormatConfigId, range: std::ops::Range<usize>) -> Result<WasmFormatResult, WasmError> {
     let maybe_func = self.get_maybe_export::<(u32, u32, u32), u32>("format_range")?;
     match maybe_func {
       Some(func) => func
@@ -584,64 +582,64 @@ impl WasmFunctions {
   }
 
   #[inline]
-  pub fn get_formatted_text(&mut self) -> Result<usize> {
+  pub fn get_formatted_text(&mut self) -> Result<usize, WasmError> {
     let func = self.get_export::<(), u32>("get_formatted_text")?;
     Ok(func.call(&mut self.store, ()).map(|value| value as usize)?)
   }
 
   #[inline]
-  pub fn get_error_text(&mut self) -> Result<usize> {
+  pub fn get_error_text(&mut self) -> Result<usize, WasmError> {
     let func = self.get_export::<(), u32>("get_error_text")?;
     Ok(func.call(&mut self.store, ()).map(|value| value as usize)?)
   }
 
   #[inline]
-  pub fn clear_shared_bytes(&mut self, capacity: usize) -> Result<u32> {
+  pub fn clear_shared_bytes(&mut self, capacity: usize) -> Result<u32, WasmError> {
     let func = self.get_export::<u32, u32>("clear_shared_bytes")?;
     Ok(func.call(&mut self.store, capacity as u32)?)
   }
 
   #[inline]
-  pub fn get_shared_bytes_ptr(&mut self) -> Result<u32> {
+  pub fn get_shared_bytes_ptr(&mut self) -> Result<u32, WasmError> {
     let func = self.get_export::<(), u32>("get_shared_bytes_ptr")?;
     Ok(func.call(&mut self.store, ())?)
   }
 
   #[inline]
-  fn write_memory(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
+  fn write_memory(&mut self, offset: usize, bytes: &[u8]) -> Result<(), WasmError> {
     let memory = self.memory;
     memory.write(&mut self.store, offset, bytes)?;
     Ok(())
   }
 
   #[inline]
-  fn read_memory(&mut self, offset: usize, bytes: &mut [u8]) -> Result<()> {
+  fn read_memory(&mut self, offset: usize, bytes: &mut [u8]) -> Result<(), WasmError> {
     let memory = self.memory;
     memory.read(&self.store, offset, bytes)?;
     Ok(())
   }
 
-  fn get_export<P, R>(&mut self, name: &str) -> Result<TypedFunc<P, R>>
+  fn get_export<P, R>(&mut self, name: &str) -> Result<TypedFunc<P, R>, WasmError>
   where
     P: WasmParams,
     R: WasmResults,
   {
     match self.get_maybe_export(name)? {
       Some(export) => Ok(export),
-      None => bail!("Could not find export '{}' in plugin.", name),
+      None => Err(WasmError::MissingExport(name.to_string())),
     }
   }
 
-  fn get_maybe_export<P, R>(&mut self, name: &str) -> Result<Option<TypedFunc<P, R>>>
+  fn get_maybe_export<P, R>(&mut self, name: &str) -> Result<Option<TypedFunc<P, R>>, WasmError>
   where
     P: WasmParams,
     R: WasmResults,
   {
     match self.instance.get_function(&mut self.store, name) {
-      Some(func) => match func.typed::<P, R>(&self.store) {
-        Ok(typed_func) => Ok(Some(typed_func)),
-        Err(err) => bail!("Error creating function '{}'. Message: {:#}", name, err),
-      },
+      Some(func) => func
+        .typed::<P, R>(&self.store)
+        .map(Some)
+        .map_err(|err| WasmError::CreateFunction { name: name.to_string(), err }),
       None => Ok(None),
     }
   }

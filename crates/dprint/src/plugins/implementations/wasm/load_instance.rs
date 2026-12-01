@@ -1,7 +1,5 @@
 use std::path::Path;
 
-use anyhow::Result;
-use anyhow::bail;
 use deno_semver::Version;
 use wasmtime::Config;
 use wasmtime::Engine;
@@ -12,6 +10,7 @@ use wasmtime::Module;
 use crate::plugins::ReceivedPluginInfo;
 
 use super::PluginSchemaVersion;
+use super::WasmError;
 use super::instance::Linker;
 use super::instance::Store;
 use super::instance::WasmHostState;
@@ -47,20 +46,18 @@ impl WasmInstance {
 /// Instantiates a compiled wasm module with the given linker, recording the
 /// instance's memory in the store data so host functions can reach it, then
 /// runs the module's initializer when it has one that it doesn't run itself.
-pub fn load_instance(store: &mut Store, module: &WasmModule, mut linker: Linker) -> Result<WasmInstance> {
+pub fn load_instance(store: &mut Store, module: &WasmModule, mut linker: Linker) -> Result<WasmInstance, WasmError> {
   // a WASI "command" only initializes its libc when running its main function,
   // which leaves nothing initialized for the plugin's other exports
   if module.inner.get_export("_start").is_some() && !module.has_initialize_export() {
-    bail!(
-      "Error instantiating module: The plugin was built as a WASI command (it exports _start), but it must be built as a WASI reactor (exporting _initialize)."
-    );
+    return Err(WasmError::WasiCommandNotSupported);
   }
   if let Err(err) = add_unsupported_wasi_imports(&mut linker, store, &module.inner) {
-    bail!("Error instantiating module: {:#}", err);
+    return Err(WasmError::InstantiateModule(err));
   }
   let instance = match linker.instantiate(&mut *store, &module.inner) {
     Ok(instance) => instance,
-    Err(err) => bail!("Error instantiating module: {:#}", err),
+    Err(err) => return Err(WasmError::InstantiateModule(err)),
   };
   if let Some(memory) = instance.get_memory(&mut *store, "memory") {
     store.data_mut().set_memory(memory);
@@ -71,7 +68,7 @@ pub fn load_instance(store: &mut Store, module: &WasmModule, mut linker: Linker)
     && let Some(initialize) = instance.get_func(&mut *store, "_initialize")
     && let Err(err) = initialize.call(&mut *store, &[], &mut [])
   {
-    bail!("Error initializing module: {:#}", err);
+    return Err(WasmError::InitializeModule(err));
   }
   Ok(WasmInstance {
     inner: instance,
@@ -99,7 +96,7 @@ pub struct WasmModule {
 }
 
 impl WasmModule {
-  pub fn new(module: wasmtime::Module, engine: wasmtime::Engine) -> Result<Self> {
+  pub fn new(module: wasmtime::Module, engine: wasmtime::Engine) -> Result<Self, WasmError> {
     Ok(Self {
       version: get_current_plugin_schema_version(&module)?,
       inner: module,
@@ -168,13 +165,13 @@ impl Default for WasmModuleCreator {
 }
 
 impl WasmModuleCreator {
-  pub fn create_from_wasm_bytes(&self, wasm_bytes: &[u8]) -> Result<WasmModule> {
+  pub fn create_from_wasm_bytes(&self, wasm_bytes: &[u8]) -> Result<WasmModule, WasmError> {
     let module = Module::new(&self.engine, wasm_bytes)?;
     WasmModule::new(module, self.engine.clone())
   }
 
   /// Creates a module from the serialized native artifact produced by `compile`.
-  pub fn create_from_serialized(&self, compiled_module_bytes: &[u8]) -> Result<WasmModule> {
+  pub fn create_from_serialized(&self, compiled_module_bytes: &[u8]) -> Result<WasmModule, WasmError> {
     // SAFETY: the bytes are a cwasm artifact this same binary compiled and wrote
     // to our own cache directory; we never deserialize untrusted input. wasmtime
     // additionally rejects an artifact from an incompatible engine/CPU with an
@@ -183,7 +180,7 @@ impl WasmModuleCreator {
     unsafe {
       match Module::deserialize(&self.engine, compiled_module_bytes) {
         Ok(module) => WasmModule::new(module, self.engine.clone()),
-        Err(err) => bail!("Error deserializing compiled wasm module: {:#}", err),
+        Err(err) => Err(WasmError::DeserializeModule(err)),
       }
     }
   }
@@ -191,7 +188,7 @@ impl WasmModuleCreator {
   /// Creates a module by memory mapping the serialized native artifact
   /// produced by `compile`, which loads its pages lazily instead of reading
   /// and copying the whole file up front.
-  pub fn create_from_serialized_file(&self, file_path: &Path) -> Result<WasmModule> {
+  pub fn create_from_serialized_file(&self, file_path: &Path) -> Result<WasmModule, WasmError> {
     // SAFETY: same as `create_from_serialized`. Additionally, the file's
     // contents must not change while the module is alive. The cache only ever
     // replaces an artifact by renaming a new file over it or deletes it, both
@@ -200,7 +197,7 @@ impl WasmModuleCreator {
     unsafe {
       match Module::deserialize_open_file(&self.engine, open_file_to_map(file_path)?) {
         Ok(module) => WasmModule::new(module, self.engine.clone()),
-        Err(err) => bail!("Error deserializing compiled wasm module: {:#}", err),
+        Err(err) => Err(WasmError::DeserializeModule(err)),
       }
     }
   }
@@ -462,15 +459,16 @@ mod tests {
     assert!(text.contains("host_unknown"), "{}", text);
   }
 
-  fn load(body: &str) -> Result<(Store, WasmInstance)> {
+  fn load(body: &str) -> Result<(Store, WasmInstance), WasmError> {
     load_with(body, |module| module)
   }
 
-  fn load_with(body: &str, map_module: impl FnOnce(WasmModule) -> WasmModule) -> Result<(Store, WasmInstance)> {
+  fn load_with(body: &str, map_module: impl FnOnce(WasmModule) -> WasmModule) -> Result<(Store, WasmInstance), WasmError> {
     let wasm = wat::parse_str(format!(
       r#"(module {} (func (export "dprint_plugin_version_4") (result i32) (i32.const 4)))"#,
       body
-    ))?;
+    ))
+    .unwrap();
     let module = map_module(WasmModuleCreator::default().create_from_wasm_bytes(&wasm)?);
     let linker = create_identity_import_object(module.version(), module.engine())?;
     let mut store = module.new_store(WasmHostState::Empty);

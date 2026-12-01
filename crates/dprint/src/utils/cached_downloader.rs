@@ -1,5 +1,3 @@
-use anyhow::Result;
-use anyhow::anyhow;
 use dprint_core::async_runtime::async_trait;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -7,10 +5,11 @@ use url::Url;
 
 use crate::environment::DownloadOptions;
 use crate::environment::DownloadedFile;
+use crate::utils::DownloadError;
 use crate::utils::FileDownloader;
 use crate::utils::get_bytes_hash;
 
-type CachedDownloadResult = Result<Option<DownloadedFile>, String>;
+type CachedDownloadResult = Result<Option<DownloadedFile>, DownloadError>;
 
 /// What a result depends on, including what makes a request fail.
 #[derive(PartialEq, Eq, Hash)]
@@ -39,7 +38,7 @@ impl<TInner: FileDownloader> CachedDownloader<TInner> {
 
 #[async_trait(?Send)]
 impl<TInner: FileDownloader> FileDownloader for CachedDownloader<TInner> {
-  async fn download_file_no_redirects(&self, url: &Url, options: DownloadOptions<'_>) -> Result<Option<DownloadedFile>> {
+  async fn download_file_no_redirects(&self, url: &Url, options: DownloadOptions<'_>) -> Result<Option<DownloadedFile>, DownloadError> {
     let key = CachedDownloadKey {
       url: url.to_string(),
       auth_hash: options.auth.map(|s| get_bytes_hash(s.as_bytes())),
@@ -48,22 +47,11 @@ impl<TInner: FileDownloader> FileDownloader for CachedDownloader<TInner> {
       https_only: options.https_only,
       max_size: options.max_size,
     };
-    {
-      if let Some(result) = self.results.borrow().get(&key) {
-        return match result {
-          Ok(result) => Ok(result.clone()),
-          Err(err) => Err(anyhow!("{:#}", err)),
-        };
-      }
+    if let Some(result) = self.results.borrow().get(&key) {
+      return result.clone();
     }
     let result = self.inner.download_file_no_redirects(url, options).await;
-    self.results.borrow_mut().insert(
-      key,
-      match &result {
-        Ok(result) => Ok(result.clone()),
-        Err(err) => Err(format!("{:#}", err)),
-      },
-    );
+    self.results.borrow_mut().insert(key, result.clone());
     result
   }
 }
@@ -146,11 +134,12 @@ mod test {
       assert_eq!(environment.remote_file_request_count(url.as_str()), 1);
       assert_eq!(environment.remote_file_request_count(target), 1);
 
-      // a redirect to what's not allowed errors each time
+      // a redirect to what's not allowed errors each time with the same typed error
       environment.set_env_var("DPRINT_ALLOWED_HOSTS", Some("example.com"));
       let downloader = CachedDownloader::new(Downloader::for_testing(&environment));
       for _ in 0..2 {
         let err = downloader.download_file(&url, DownloadOptions::default()).await.err().unwrap();
+        assert!(err.is_host_not_allowed(), "{}", err);
         assert!(err.to_string().ends_with("other.com is not in DPRINT_ALLOWED_HOSTS."), "{}", err);
       }
       assert_eq!(environment.remote_file_request_count(target), 1);

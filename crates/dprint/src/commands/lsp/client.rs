@@ -1,8 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::Result;
-use anyhow::bail;
 use deno_tower_lsp::Client;
 use deno_tower_lsp::lsp_types::Diagnostic;
 use deno_tower_lsp::lsp_types::DidChangeWatchedFilesRegistrationOptions;
@@ -26,10 +24,20 @@ use deno_tower_lsp::lsp_types::notification::Progress;
 use deno_tower_lsp::lsp_types::request::WorkDoneProgressCreate;
 use dprint_core::async_runtime::FutureExt;
 use dprint_core::async_runtime::LocalBoxFuture;
+use dprint_core::plugins::error_to_string;
+use thiserror::Error;
 
 use super::file_path_to_uri;
 use super::workspace::messages::CONFIG_CHANGED_NOTIFICATION;
 use super::workspace::messages::ConfigChangedParams;
+
+#[derive(Debug, Error)]
+pub enum ApplyEditError {
+  #[error(transparent)]
+  JsonRpc(#[from] deno_tower_lsp::jsonrpc::Error),
+  #[error("{0}")]
+  NotApplied(String),
+}
 
 /// The id of the registration of the files outside the workspace that the
 /// client is asked to watch (see `ClientWrapper::register_watched_files`).
@@ -53,7 +61,7 @@ pub trait ClientTrait: std::fmt::Debug + Send + Sync {
     message: String,
     actions: Vec<MessageActionItem>,
   ) -> LocalBoxFuture<'static, Option<MessageActionItem>>;
-  fn apply_edit(&self, edit: WorkspaceEdit) -> LocalBoxFuture<'static, Result<()>>;
+  fn apply_edit(&self, edit: WorkspaceEdit) -> LocalBoxFuture<'static, Result<(), ApplyEditError>>;
   fn publish_diagnostics(&self, uri: Uri, diagnostics: Vec<Diagnostic>);
   fn send_config_changed(&self, params: ConfigChangedParams);
   /// Logs the message, which resolves once it's sent so that the messages
@@ -84,7 +92,7 @@ impl ClientTrait for Client {
     dprint_core::async_runtime::spawn(async move {
       if let Err(err) = client.register_capability(registrations).await {
         client
-          .log_message(MessageType::WARNING, format!("Failed registering capabilities: {:#}", err))
+          .log_message(MessageType::WARNING, format!("Failed registering capabilities: {}", error_to_string(&err)))
           .await;
       }
     });
@@ -101,7 +109,7 @@ impl ClientTrait for Client {
         && let Err(err) = client.register_capability(vec![registration]).await
       {
         client
-          .log_message(MessageType::WARNING, format!("Failed registering capabilities: {:#}", err))
+          .log_message(MessageType::WARNING, format!("Failed registering capabilities: {}", error_to_string(&err)))
           .await;
       }
     });
@@ -125,7 +133,9 @@ impl ClientTrait for Client {
       match client.show_message_request(message_type, &message, Some(actions)).await {
         Ok(selection) => selection,
         Err(err) => {
-          client.log_message(MessageType::WARNING, format!("Failed showing message: {:#}", err)).await;
+          client
+            .log_message(MessageType::WARNING, format!("Failed showing message: {}", error_to_string(&err)))
+            .await;
           None
         }
       }
@@ -133,12 +143,14 @@ impl ClientTrait for Client {
     .boxed_local()
   }
 
-  fn apply_edit(&self, edit: WorkspaceEdit) -> LocalBoxFuture<'static, Result<()>> {
+  fn apply_edit(&self, edit: WorkspaceEdit) -> LocalBoxFuture<'static, Result<(), ApplyEditError>> {
     let client = self.clone();
     async move {
       let response = client.apply_edit(edit).await?;
       if !response.applied {
-        bail!("{}", response.failure_reason.as_deref().unwrap_or("The client did not apply the edit."));
+        return Err(ApplyEditError::NotApplied(
+          response.failure_reason.unwrap_or_else(|| "The client did not apply the edit.".to_string()),
+        ));
       }
       Ok(())
     }
@@ -257,7 +269,7 @@ impl ClientWrapper {
     self.0.show_message_request(message_type, message, actions)
   }
 
-  pub fn apply_edit(&self, edit: WorkspaceEdit) -> LocalBoxFuture<'static, Result<()>> {
+  pub fn apply_edit(&self, edit: WorkspaceEdit) -> LocalBoxFuture<'static, Result<(), ApplyEditError>> {
     self.0.apply_edit(edit)
   }
 

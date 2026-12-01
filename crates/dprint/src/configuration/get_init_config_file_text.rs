@@ -5,10 +5,9 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use anyhow::Result;
-use anyhow::bail;
 use dprint_core::async_runtime::FutureExt;
 use dprint_core::async_runtime::future;
+use dprint_core::plugins::error_to_string;
 use dprint_core::plugins::wasm::{self};
 use jsonc_parser::cst::CstInputValue;
 use jsonc_parser::cst::CstRootNode;
@@ -16,8 +15,8 @@ use jsonc_parser::cst::CstRootNode;
 use crate::environment::Environment;
 use crate::plugins::InfoFile;
 use crate::plugins::InfoFilePluginInfo;
-use crate::plugins::MinimumDependencyAgeError;
 use crate::plugins::ResolveNpmLatestOptions;
+use crate::plugins::ResolveNpmPluginError;
 use crate::plugins::read_info_file;
 use crate::plugins::resolve_dependency_age_cutoff;
 use crate::utils::DependencyAgeCutoff;
@@ -32,6 +31,7 @@ use crate::utils::MultiSelectFeatures;
 use crate::utils::MultiSelectItem;
 use crate::utils::MultiSelectMark;
 use crate::utils::MultiSelectState;
+use crate::utils::PromptError;
 use crate::utils::SettingsCheckbox;
 use crate::utils::SettingsEditorState;
 use crate::utils::SettingsOption;
@@ -45,10 +45,23 @@ use crate::utils::show_settings_editor;
 use super::InitPluginOptionsLoader;
 use super::InitPreferences;
 use super::PreferredPlugin;
+use super::WriteInitPreferencesError;
 use super::apply_config_to_settings_options;
 use super::get_config_from_settings_options;
 use super::read_init_preferences;
 use super::write_init_preferences;
+
+#[derive(Debug, thiserror::Error)]
+pub enum InitConfigError {
+  #[error("Could not get the latest plugin info, so there's nothing to select from.")]
+  NoPluginInfo,
+  #[error(transparent)]
+  Prompt(#[from] PromptError),
+  #[error(transparent)]
+  ResolveNpmPlugin(#[from] ResolveNpmPluginError),
+  #[error(transparent)]
+  WritePreferences(#[from] WriteInitPreferencesError),
+}
 
 /// Maximum number of files to look at when scanning the current directory to
 /// decide which plugins to pre-select. Keeps `dprint init` fast in large repos.
@@ -116,7 +129,7 @@ pub struct InitPluginToAdd {
   pub config: Option<(String, serde_json::Value)>,
 }
 
-pub async fn get_init_config_file_text(downloader: &Downloader<impl Environment>, options: GetInitConfigFileTextOptions) -> Result<String> {
+pub async fn get_init_config_file_text(downloader: &Downloader<impl Environment>, options: GetInitConfigFileTextOptions) -> Result<String, InitConfigError> {
   let environment = downloader.environment();
   let info = read_plugin_info_file(downloader).await;
 
@@ -174,7 +187,7 @@ pub async fn get_init_config_file_text(downloader: &Downloader<impl Environment>
     )
     .await
     .into_iter()
-    .collect::<Result<Vec<_>>>()?;
+    .collect::<Result<Vec<_>, _>>()?;
     let selected_plugins = selected_indexes
       .into_iter()
       .zip(entries)
@@ -204,10 +217,13 @@ pub async fn get_init_config_file_text(downloader: &Downloader<impl Environment>
 /// pre-selecting the ones that match files in the current directory the config
 /// doesn't already have a plugin for. The plugins it does have are shown in
 /// the prompt for context, but can't be selected.
-pub async fn get_init_plugins_to_add(downloader: &Downloader<impl Environment>, options: GetInitPluginsToAddOptions) -> Result<InitPluginsToAdd> {
+pub async fn get_init_plugins_to_add(
+  downloader: &Downloader<impl Environment>,
+  options: GetInitPluginsToAddOptions,
+) -> Result<InitPluginsToAdd, InitConfigError> {
   let environment = downloader.environment();
   let Some(info) = read_plugin_info_file(downloader).await else {
-    bail!("Could not get the latest plugin info, so there's nothing to select from.");
+    return Err(InitConfigError::NoPluginInfo);
   };
   let latest_plugins = info.latest_plugins;
   let already_configured = latest_plugins
@@ -304,7 +320,7 @@ pub async fn get_init_plugins_to_add(downloader: &Downloader<impl Environment>, 
   )
   .await
   .into_iter()
-  .collect::<Result<Vec<_>>>()?;
+  .collect::<Result<Vec<_>, _>>()?;
   let plugins = selected_indexes
     .into_iter()
     .zip(entries)
@@ -333,10 +349,13 @@ pub async fn get_init_plugins_to_add(downloader: &Downloader<impl Environment>, 
 /// This has nothing to do with the directory it's run in or a config file, so
 /// no file is highlighted and nothing is initialized. What's saved is what
 /// `dprint init` starts out with from then on.
-pub async fn prompt_for_init_preferences(downloader: &Downloader<impl Environment>, options_loader: Option<Rc<dyn InitPluginOptionsLoader>>) -> Result<()> {
+pub async fn prompt_for_init_preferences(
+  downloader: &Downloader<impl Environment>,
+  options_loader: Option<Rc<dyn InitPluginOptionsLoader>>,
+) -> Result<(), InitConfigError> {
   let environment = downloader.environment();
   let Some(info) = read_plugin_info_file(downloader).await else {
-    bail!("Could not get the latest plugin info, so there's nothing to select from.");
+    return Err(InitConfigError::NoPluginInfo);
   };
   let plugins = info.latest_plugins;
   let preferences = read_init_preferences(environment);
@@ -519,7 +538,7 @@ impl LoadedPlugins {
     plugin: &InfoFilePluginInfo,
     age_cutoff: Option<&DependencyAgeCutoff>,
     downloader: &Downloader<impl Environment>,
-  ) -> Result<String> {
+  ) -> Result<String, ResolveNpmPluginError> {
     if let Some(entry) = self.entries.borrow().get(&index) {
       return Ok(entry.clone());
     }
@@ -557,7 +576,7 @@ async fn prompt_for_plugins(
   prompt: PluginPrompt<'_>,
   choices: &mut [PluginChoices],
   preferences: &InitPreferences,
-) -> Result<Vec<usize>> {
+) -> Result<Vec<usize>, PromptError> {
   let environment = downloader.environment();
   let is_already_configured = |index: usize| prompt.already_configured.get(index).copied().unwrap_or(false);
   let items = prompt
@@ -702,7 +721,7 @@ async fn edit_plugin_choices(
   project_files: &ProjectFiles,
   options_source: Option<PluginOptionsSource<'_>>,
   choices: &mut PluginChoices,
-) -> Result<()> {
+) -> Result<(), PromptError> {
   let environment = downloader.environment();
   let file_types = plugin_file_types(plugin);
   let mut editor = SettingsEditorState::new(title);
@@ -736,8 +755,12 @@ async fn edit_plugin_choices(
       editor.options = SettingsOptions::Loading("Downloading the plugin to get its options... (\u{2190} to cancel)".to_string());
       Some(
         async move {
-          let plugin_entry = source.loaded.entry(index, plugin, source.age_cutoff, downloader).await?;
-          let mut options = source.loader.load(&plugin_entry).await?;
+          let plugin_entry = source
+            .loaded
+            .entry(index, plugin, source.age_cutoff, downloader)
+            .await
+            .map_err(|err| error_to_string(&err))?;
+          let mut options = source.loader.load(&plugin_entry).await.map_err(|err| error_to_string(&err))?;
           source.loaded.options.borrow_mut().insert(index, options.clone());
           apply_config_to_settings_options(&mut options, &config);
           Ok(options)
@@ -836,7 +859,7 @@ async fn resolve_plugin_entry(
   plugin: &InfoFilePluginInfo,
   age_cutoff: Option<&DependencyAgeCutoff>,
   downloader: &Downloader<impl Environment>,
-) -> Result<String> {
+) -> Result<String, ResolveNpmPluginError> {
   let environment = downloader.environment();
   let options = ResolveNpmLatestOptions {
     force_checksum: false,
@@ -845,13 +868,13 @@ async fn resolve_plugin_entry(
   };
   match plugin.resolve_npm(downloader, options).await {
     Some(Ok(resolved)) => Ok(resolved.config_file_entry()),
-    Some(Err(err)) if err.downcast_ref::<MinimumDependencyAgeError>().is_some() => Err(err),
+    Some(Err(err)) if err.is_minimum_dependency_age() => Err(err),
     Some(Err(err)) => {
       log_warn!(
         environment,
-        "Failed resolving the npm package for {}. Using its url instead. {:#}",
+        "Failed resolving the npm package for {}. Using its url instead. {}",
         plugin.name,
-        err
+        error_to_string(&err)
       );
       Ok(plugin.full_url_no_wasm_checksum())
     }
@@ -3199,7 +3222,7 @@ mod test {
 
   #[dprint_core::async_runtime::async_trait(?Send)]
   impl InitPluginOptionsLoader for TestOptionsLoader {
-    async fn load(&self, _plugin_entry: &str) -> Result<Vec<SettingsOption>> {
+    async fn load(&self, _plugin_entry: &str) -> Result<Vec<SettingsOption>, super::super::LoadInitPluginOptionsError> {
       self.load_count.set(self.load_count.get() + 1);
       Ok(self.options.clone())
     }

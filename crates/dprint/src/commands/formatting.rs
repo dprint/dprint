@@ -1,9 +1,9 @@
-use anyhow::Result;
-use anyhow::bail;
 use deno_terminal::colors;
 use dprint_core::communication::AtomicFlag;
+use dprint_core::plugins::FormatError;
 use dprint_core::plugins::HostFormatRequest;
 use dprint_core::plugins::NullCancellationToken;
+use dprint_core::plugins::error_to_string;
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::borrow::Cow;
@@ -23,11 +23,13 @@ use crate::arg_parser::LineRange;
 use crate::arg_parser::OutputFormatTimesSubCommand;
 use crate::arg_parser::StdInFmtSubCommand;
 use crate::commands::process_plugin_approval::allow_process_plugins_of_scopes_in_editors;
+use crate::configuration::ResolveConfigError;
 use crate::configuration::resolve_config_from_args;
 use crate::environment::Environment;
 use crate::format::EnsureStableFormat;
 use crate::format::LineRangesByPath;
 use crate::format::RunForFilePathError;
+use crate::format::RunParallelizedError;
 use crate::format::get_line_range_byte_range;
 use crate::format::merge_line_ranges;
 use crate::format::run_parallelized;
@@ -38,22 +40,60 @@ use crate::patterns::FileMatcher;
 use crate::patterns::FileMatcherOptions;
 use crate::patterns::get_all_file_patterns;
 use crate::plugins::PluginResolver;
+use crate::resolution::NoPluginsFoundError;
 use crate::resolution::PluginsScope;
 use crate::resolution::PluginsScopeAndPathsCollection;
+use crate::resolution::ResolvePluginsError;
 use crate::resolution::ResolvePluginsScopeAndPathsOptions;
+use crate::resolution::ResolveScopeAndPathsError;
+use crate::resolution::ValidateScopeError;
 use crate::resolution::resolve_plugins_scope;
 use crate::resolution::resolve_plugins_scope_and_paths;
 use crate::utils::AtomicCounter;
+use crate::utils::GlobMatcherError;
 use crate::utils::UnifiedDifferenceOptions;
 use crate::utils::get_difference;
 use crate::utils::get_unified_difference;
+
+#[derive(Debug, Error)]
+pub enum FormattingCommandError {
+  #[error(transparent)]
+  ResolveConfig(#[from] ResolveConfigError),
+  #[error(transparent)]
+  ResolvePlugins(#[from] ResolvePluginsError),
+  #[error(transparent)]
+  NoPluginsFound(#[from] NoPluginsFoundError),
+  #[error(transparent)]
+  ResolveScopeAndPaths(#[from] ResolveScopeAndPathsError),
+  #[error(transparent)]
+  ValidateScope(#[from] ValidateScopeError),
+  #[error(transparent)]
+  Check(#[from] CheckError),
+  #[error(transparent)]
+  RunParallelized(#[from] RunParallelizedError),
+  #[error(transparent)]
+  GlobMatcher(#[from] GlobMatcherError),
+  #[error(transparent)]
+  Format(#[from] FormatError),
+  #[error(transparent)]
+  Io(#[from] std::io::Error),
+  #[error("Lines can only be specified for a file path, but '{pattern}' is a glob.")]
+  LineRangeForGlob { pattern: String },
+  #[error(
+    "A --lines flag without a file path can only be used when formatting a single file, but {file_count} files were found. \
+    Specify the file each range is for (ex. --lines path/to/file.ts:10-20)."
+  )]
+  LineRangeWithoutPathMultipleFiles { file_count: usize },
+  #[error("Lines can only be specified for a file path, but '{}' is a directory.", path.display())]
+  LineRangeForDirectory { path: PathBuf },
+}
 
 pub async fn stdin_fmt<TEnvironment: Environment>(
   cmd: &StdInFmtSubCommand,
   args: &CliArgs,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> Result<()> {
+) -> Result<(), FormattingCommandError> {
   let mut config = resolve_config_from_args(args, plugin_resolver.downloader()).await?;
   let resolved_file_path = if environment.is_absolute_path(&cmd.file_name_or_path) {
     // canonicalize the file path, then check if it's in the list of file paths.
@@ -105,7 +145,8 @@ pub async fn stdin_fmt<TEnvironment: Environment>(
     &cmd.line_ranges,
     environment,
   )
-  .await
+  .await?;
+  Ok(())
 }
 
 async fn output_stdin_format<TEnvironment: Environment>(
@@ -115,7 +156,7 @@ async fn output_stdin_format<TEnvironment: Environment>(
   ensure_stable_format: EnsureStableFormat,
   line_ranges: &[LineRange],
   environment: &TEnvironment,
-) -> Result<()> {
+) -> Result<(), FormatError> {
   let result = if line_ranges.is_empty() {
     plugins_scope
       .format_stable(
@@ -144,7 +185,7 @@ pub async fn output_format_times<TEnvironment: Environment>(
   args: &CliArgs,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> Result<()> {
+) -> Result<(), FormattingCommandError> {
   let scopes = resolve_plugins_scope_and_paths(
     args,
     &cmd.patterns,
@@ -198,7 +239,7 @@ pub async fn check<TEnvironment: Environment>(
   args: &CliArgs,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> Result<()> {
+) -> Result<(), FormattingCommandError> {
   let scopes = resolve_plugins_scope_and_paths(
     args,
     &cmd.patterns,
@@ -328,9 +369,9 @@ fn output_difference(options: OutputDifferenceOptions, environment: &impl Enviro
     Err(err) => {
       log_warn!(
         environment,
-        "Failed outputting difference for {}. Could not get original text as utf-8. {:#}",
+        "Failed outputting difference for {}. Could not get original text as utf-8. {}",
         file_path.display(),
-        err
+        error_to_string(&err)
       );
       return;
     }
@@ -340,9 +381,9 @@ fn output_difference(options: OutputDifferenceOptions, environment: &impl Enviro
     Err(err) => {
       log_warn!(
         environment,
-        "Failed outputting difference for {}. Coult not get formatted text as utf-8. {:#}",
+        "Failed outputting difference for {}. Coult not get formatted text as utf-8. {}",
         file_path.display(),
-        err
+        error_to_string(&err)
       );
       return;
     }
@@ -416,7 +457,7 @@ pub async fn format<TEnvironment: Environment>(
   args: &CliArgs,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> Result<()> {
+) -> Result<(), FormattingCommandError> {
   let scopes = resolve_plugins_scope_and_paths(
     args,
     &cmd.patterns,
@@ -517,7 +558,7 @@ fn resolve_line_ranges_by_path<TEnvironment: Environment>(
   line_ranges: &[FileLineRanges],
   scopes: &PluginsScopeAndPathsCollection<TEnvironment>,
   environment: &TEnvironment,
-) -> Result<LineRangesByPath> {
+) -> Result<LineRangesByPath, FormattingCommandError> {
   let mut result = LineRangesByPath::new();
   let mut ranges_without_path = Vec::<LineRange>::new();
   for line_range in line_ranges {
@@ -531,7 +572,7 @@ fn resolve_line_ranges_by_path<TEnvironment: Environment>(
           // the path is also used to find the files to format, so the
           // files a glob finds would be formatted in their entirety
           Err(_) if crate::utils::is_pattern(path_text) => {
-            bail!("Lines can only be specified for a file path, but '{}' is a glob.", path_text);
+            return Err(FormattingCommandError::LineRangeForGlob { pattern: path_text.clone() });
           }
           Err(_) => path, // doesn't exist, so it won't be formatted
         };
@@ -547,13 +588,9 @@ fn resolve_line_ranges_by_path<TEnvironment: Environment>(
     if let Some(file_path) = file_paths.next() {
       let remaining_count = file_paths.count();
       if remaining_count > 0 {
-        bail!(
-          concat!(
-            "A --lines flag without a file path can only be used when formatting a single file, but {} files were found. ",
-            "Specify the file each range is for (ex. --lines path/to/file.ts:10-20).",
-          ),
-          remaining_count + 1
-        );
+        return Err(FormattingCommandError::LineRangeWithoutPathMultipleFiles {
+          file_count: remaining_count + 1,
+        });
       }
       result.entry(file_path.clone()).or_default().extend(ranges_without_path);
     }
@@ -568,7 +605,7 @@ fn resolve_line_ranges_by_path<TEnvironment: Environment>(
 fn ensure_no_line_ranges_for_directory<TEnvironment: Environment>(
   line_ranges: &LineRangesByPath,
   scopes: &PluginsScopeAndPathsCollection<TEnvironment>,
-) -> Result<()> {
+) -> Result<(), FormattingCommandError> {
   if line_ranges.is_empty() {
     return Ok(());
   }
@@ -583,7 +620,7 @@ fn ensure_no_line_ranges_for_directory<TEnvironment: Environment>(
   }
   for file_path in all_file_paths() {
     if let Some(dir_path) = file_path.ancestors().skip(1).find(|ancestor| paths_not_found.contains(ancestor)) {
-      bail!("Lines can only be specified for a file path, but '{}' is a directory.", dir_path.display());
+      return Err(FormattingCommandError::LineRangeForDirectory { path: dir_path.to_path_buf() });
     }
   }
   Ok(())
@@ -597,7 +634,7 @@ async fn format_line_ranges<TEnvironment: Environment>(
   file_bytes: &[u8],
   line_ranges: &[LineRange],
   plugins_scope: &Rc<PluginsScope<TEnvironment>>,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<Vec<u8>>, FormatError> {
   let mut formatted_bytes: Option<Vec<u8>> = None;
   // go from the last range to the first so that formatting a range
   // doesn't shift the lines of the ranges that are still to be formatted

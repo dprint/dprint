@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use anyhow::Result;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -13,6 +12,14 @@ use crate::plugins::ReceivedPluginInfo;
 use crate::utils::FastInsecureHasher;
 use crate::utils::PluginKind;
 use std::hash::Hasher;
+
+#[derive(Debug, thiserror::Error)]
+pub enum WritePluginCacheMetaError {
+  #[error(transparent)]
+  Json(#[from] serde_json::Error),
+  #[error(transparent)]
+  Io(#[from] std::io::Error),
+}
 
 /// Bumped when the on-disk cache layout or meta format changes in a way that
 /// should invalidate existing entries. Folded into each entry's signature so a
@@ -161,7 +168,7 @@ pub fn read_meta(hash: &str, environment: &impl Environment) -> Option<PluginCac
   serde_json::from_str(&text).ok()
 }
 
-pub fn write_meta(hash: &str, meta: &PluginCacheMeta, environment: &impl Environment) -> Result<()> {
+pub fn write_meta(hash: &str, meta: &PluginCacheMeta, environment: &impl Environment) -> Result<(), WritePluginCacheMetaError> {
   let serialized = serde_json::to_string(meta)?;
   Ok(environment.atomic_write_file_bytes(meta_path(hash, environment), serialized.as_bytes())?)
 }

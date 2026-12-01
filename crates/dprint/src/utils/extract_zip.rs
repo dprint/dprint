@@ -1,11 +1,30 @@
+use std::collections::TryReserveError;
 use std::io::prelude::*;
 use std::path::Path;
 
-use anyhow::Result;
+use thiserror::Error;
 
 use crate::environment::Environment;
 
-pub fn extract_zip(message: &str, zip_bytes: &[u8], dir_path: &Path, environment: &impl Environment) -> Result<()> {
+#[derive(Debug, Error)]
+pub enum ExtractZipError {
+  #[error(transparent)]
+  Zip(#[from] zip::result::ZipError),
+  #[error(transparent)]
+  Io(#[from] std::io::Error),
+  #[error(transparent)]
+  TryReserve(#[from] TryReserveError),
+  #[cfg(unix)]
+  #[error("Error setting permissions to {mode} for file {}", file_path.display())]
+  SetPermissions {
+    mode: u32,
+    file_path: std::path::PathBuf,
+    #[source]
+    err: std::io::Error,
+  },
+}
+
+pub fn extract_zip(message: &str, zip_bytes: &[u8], dir_path: &Path, environment: &impl Environment) -> Result<(), ExtractZipError> {
   // adapted from https://github.com/mvdnes/zip-rs/blob/master/examples/extract.rs
   let reader = std::io::Cursor::new(&zip_bytes);
   let mut zip = zip::ZipArchive::new(reader)?;
@@ -15,7 +34,7 @@ pub fn extract_zip(message: &str, zip_bytes: &[u8], dir_path: &Path, environment
 
   environment.log_action_with_progress(
     message,
-    move |update_size| -> Result<()> {
+    move |update_size| -> Result<(), ExtractZipError> {
       // todo: consider parallelizing this
       for i in 0..zip.len() {
         update_size(i);
@@ -43,8 +62,11 @@ pub fn extract_zip(message: &str, zip_bytes: &[u8], dir_path: &Path, environment
 
             if let Some(mode) = file.unix_mode() {
               #[allow(clippy::disallowed_methods)]
-              fs::set_permissions(&file_path, fs::Permissions::from_mode(mode))
-                .map_err(|err| anyhow::anyhow!("Error setting permissions to {} for file {}: {:#}", mode, file_path.display(), err))?
+              fs::set_permissions(&file_path, fs::Permissions::from_mode(mode)).map_err(|err| ExtractZipError::SetPermissions {
+                mode,
+                file_path: file_path.clone(),
+                err,
+              })?
             }
           }
         } else {

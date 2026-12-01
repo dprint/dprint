@@ -1,11 +1,11 @@
-use anyhow::Result;
-use anyhow::anyhow;
 use console_static_text::ConsoleSize;
 use console_static_text::ConsoleStaticText;
 use crossterm::event::Event;
 use dprint_core::async_runtime::FutureExt;
 use dprint_core::async_runtime::LocalBoxFuture;
+use thiserror::Error;
 
+use crate::utils::terminal::TerminalReadError;
 use crate::utils::terminal::TerminalSize;
 use crate::utils::terminal::get_terminal_size;
 use crate::utils::terminal::read_terminal_key_press;
@@ -13,6 +13,21 @@ use crate::utils::terminal::read_terminal_key_press;
 use super::Logger;
 use super::LoggerRefreshItemKind;
 use super::LoggerTextItem;
+
+#[derive(Debug, Error)]
+pub enum PromptError {
+  #[error(transparent)]
+  TerminalRead(#[from] TerminalReadError),
+  #[error("Failed reading key press")]
+  ReadKeyTask(#[source] tokio::task::JoinError),
+  #[error("Confirmation cancelled.")]
+  ConfirmationCancelled,
+  #[error("Selection cancelled.")]
+  SelectionCancelled,
+  #[cfg(test)]
+  #[error("{0}")]
+  Script(String),
+}
 
 /// What an interactive prompt draws itself on and reads its keys from. The
 /// prompts only use the terminal through this, so everything they do can be
@@ -32,7 +47,7 @@ pub trait PromptTerminal {
   /// terminal was resized). The read is not cancelled by dropping the
   /// future, so wait on the same future again instead of asking for another
   /// key.
-  fn read_key(&self) -> LocalBoxFuture<'static, Result<Event>>;
+  fn read_key(&self) -> LocalBoxFuture<'static, Result<Event, PromptError>>;
 }
 
 /// Whether the text items can be drawn in a terminal of the size without
@@ -95,9 +110,9 @@ impl PromptTerminal for LoggerPromptTerminal<'_> {
     self.logger.log_text_items(text_items, context_name);
   }
 
-  fn read_key(&self) -> LocalBoxFuture<'static, Result<Event>> {
+  fn read_key(&self) -> LocalBoxFuture<'static, Result<Event, PromptError>> {
     let read = dprint_core::async_runtime::spawn_blocking(read_terminal_key_press);
-    async move { read.await.map_err(|err| anyhow!("Failed reading key press: {:#}", err))? }.boxed_local()
+    async move { Ok(read.await.map_err(PromptError::ReadKeyTask)??) }.boxed_local()
   }
 }
 
@@ -112,7 +127,6 @@ mod scripted {
   use std::time::Duration;
   use std::time::Instant;
 
-  use anyhow::bail;
   use console_static_text::ansi::strip_ansi_codes;
   use crossterm::event::KeyCode;
   use crossterm::event::KeyEvent;
@@ -178,8 +192,8 @@ mod scripted {
     /// - text to type in quotes (ex. `"type"`),
     /// - `resize <cols>x<rows>`, which resizes the terminal, or
     /// - `wait`, which waits for what's loading.
-    pub fn new(steps: &[&str], size: Option<TerminalSize>) -> Result<Self> {
-      let steps = steps.iter().map(|step| parse_step(step)).collect::<Result<VecDeque<_>>>()?;
+    pub fn new(steps: &[&str], size: Option<TerminalSize>) -> Result<Self, PromptError> {
+      let steps = steps.iter().map(|step| parse_step(step)).collect::<Result<VecDeque<_>, _>>()?;
       Ok(ScriptedPromptTerminal(Arc::new(Mutex::new(ScriptedState {
         size,
         steps,
@@ -238,7 +252,7 @@ mod scripted {
       self.set_lines(text_items);
     }
 
-    fn read_key(&self) -> LocalBoxFuture<'static, Result<Event>> {
+    fn read_key(&self) -> LocalBoxFuture<'static, Result<Event, PromptError>> {
       let terminal = self.clone();
       let mut wait_start = None;
       std::future::poll_fn(move |cx| {
@@ -246,7 +260,7 @@ mod scripted {
         let (draw_count, started) = *wait_start.get_or_insert_with(|| (state.draw_count, Instant::now()));
         match state.next_event(draw_count) {
           Ok(Some(event)) => Poll::Ready(Ok(event)),
-          Ok(None) if started.elapsed() > WAIT_TIMEOUT => Poll::Ready(Err(anyhow!("The script waited, but nothing finished loading."))),
+          Ok(None) if started.elapsed() > WAIT_TIMEOUT => Poll::Ready(Err(PromptError::Script("The script waited, but nothing finished loading.".to_string()))),
           Ok(None) => {
             // nothing says when the screen gets drawn, so keep checking
             cx.waker().wake_by_ref();
@@ -263,7 +277,7 @@ mod scripted {
     /// Gets the next thing that happens (ex. a key being pressed), which is
     /// nothing while the script waits for a draw after the provided draw
     /// count.
-    fn next_event(&mut self, wait_draw_count: usize) -> Result<Option<Event>> {
+    fn next_event(&mut self, wait_draw_count: usize) -> Result<Option<Event>, PromptError> {
       enum Next {
         Key(KeyEvent),
         Resize(TerminalSize),
@@ -275,7 +289,9 @@ mod scripted {
         let draw_count = self.draw_count;
         let Some(step) = self.steps.front_mut() else {
           self.is_out_of_steps = true;
-          bail!("A prompt is waiting for a key, but the script has no steps left.");
+          return Err(PromptError::Script(
+            "A prompt is waiting for a key, but the script has no steps left.".to_string(),
+          ));
         };
         // starting a step is what ends the one before it
         let started_step_text = if step.is_started {
@@ -321,7 +337,7 @@ mod scripted {
     }
   }
 
-  fn parse_step(text: &str) -> Result<ScriptStep> {
+  fn parse_step(text: &str) -> Result<ScriptStep, PromptError> {
     let text = text.trim();
     let kind = if text == "wait" {
       ScriptStepKind::Wait
@@ -331,7 +347,7 @@ mod scripted {
         .split_once('x')
         .and_then(|(cols, rows)| Some((cols.parse().ok()?, rows.parse().ok()?)));
       let Some((cols, rows)) = parsed_size else {
-        bail!("Expected the size as <cols>x<rows> in step '{}'.", text);
+        return Err(PromptError::Script(format!("Expected the size as <cols>x<rows> in step '{}'.", text)));
       };
       ScriptStepKind::Resize(TerminalSize { cols, rows })
     } else if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
@@ -351,7 +367,7 @@ mod scripted {
     })
   }
 
-  fn parse_key(text: &str) -> Result<KeyEvent> {
+  fn parse_key(text: &str) -> Result<KeyEvent, PromptError> {
     let mut modifiers = KeyModifiers::NONE;
     let mut parts = text.split('+').collect::<Vec<_>>();
     let name = parts.pop().unwrap_or_default();
@@ -360,7 +376,7 @@ mod scripted {
         "shift" => KeyModifiers::SHIFT,
         "alt" => KeyModifiers::ALT,
         "ctrl" => KeyModifiers::CONTROL,
-        _ => bail!("Unknown modifier '{}' in step '{}'.", part, text),
+        _ => return Err(PromptError::Script(format!("Unknown modifier '{}' in step '{}'.", part, text))),
       };
     }
     let code = match name {
@@ -380,7 +396,12 @@ mod scripted {
         let mut chars = name.chars();
         match (chars.next(), chars.next()) {
           (Some(c), None) => KeyCode::Char(c),
-          _ => bail!("Unknown key '{}' in step '{}'. Put text to type in quotes.", name, text),
+          _ => {
+            return Err(PromptError::Script(format!(
+              "Unknown key '{}' in step '{}'. Put text to type in quotes.",
+              name, text
+            )));
+          }
         }
       }
     };
@@ -411,7 +432,7 @@ mod scripted {
     }
 
     /// Reads a key the script has ready without waiting.
-    fn read_key(terminal: &ScriptedPromptTerminal) -> Result<Event> {
+    fn read_key(terminal: &ScriptedPromptTerminal) -> Result<Event, PromptError> {
       terminal.read_key().now_or_never().unwrap()
     }
 

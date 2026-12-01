@@ -1,26 +1,24 @@
-use anyhow::Result;
-use anyhow::bail;
-
 use super::ConfigMap;
 use super::ConfigMapValue;
 use super::RawPluginConfig;
 use crate::plugins::PluginWrapper;
 
-pub fn get_plugin_config_map(plugin: &PluginWrapper, config_map: &mut ConfigMap) -> Result<RawPluginConfig> {
-  match get_plugin_config_map_inner(plugin, config_map) {
-    Ok(result) => Ok(result),
-    Err(err) => bail!("Error initializing from configuration file. {:#}", err),
-  }
+#[derive(Debug, thiserror::Error)]
+#[error("Error initializing from configuration file. Expected the configuration property '{config_key}' to be an object.")]
+pub struct GetPluginConfigMapError {
+  pub config_key: String,
 }
 
-fn get_plugin_config_map_inner(plugin: &PluginWrapper, config_map: &mut ConfigMap) -> Result<RawPluginConfig> {
+pub fn get_plugin_config_map(plugin: &PluginWrapper, config_map: &mut ConfigMap) -> Result<RawPluginConfig, GetPluginConfigMapError> {
   let config_key = &plugin.info().config_key;
 
   if let Some(plugin_config) = config_map.shift_remove(config_key) {
     if let ConfigMapValue::PluginConfig(plugin_config) = plugin_config {
       Ok(plugin_config)
     } else {
-      bail!("Expected the configuration property '{}' to be an object.", config_key)
+      Err(GetPluginConfigMapError {
+        config_key: config_key.clone(),
+      })
     }
   } else {
     Ok(Default::default())

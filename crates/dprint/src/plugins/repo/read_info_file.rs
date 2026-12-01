@@ -1,5 +1,3 @@
-use anyhow::Result;
-use anyhow::bail;
 use jsonc_parser::JsonArray;
 use jsonc_parser::JsonObject;
 use jsonc_parser::JsonValue;
@@ -10,10 +8,46 @@ use crate::environment::DownloadOptions;
 use crate::environment::Environment;
 use crate::plugins::PluginNpmInfo;
 use crate::plugins::ResolveNpmLatestOptions;
+use crate::plugins::ResolveNpmPluginError;
 use crate::plugins::ResolvedNpmPlugin;
+use crate::utils::DownloadError;
 use crate::utils::Downloader;
 use crate::utils::FileDownloader;
 use crate::utils::PluginKind;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReadInfoFileError {
+  #[error(transparent)]
+  Download(#[from] DownloadError),
+  #[error(transparent)]
+  InvalidUrl(#[from] url::ParseError),
+  #[error(transparent)]
+  Utf8(#[from] std::string::FromUtf8Error),
+  #[error(transparent)]
+  JsonParse(#[from] jsonc_parser::errors::ParseError),
+  #[error(transparent)]
+  ParseInt(#[from] std::num::ParseIntError),
+  #[error("Expected object in root element.")]
+  ExpectedRootObject,
+  #[error("Could not find schema version.")]
+  MissingSchemaVersion,
+  #[error(
+    "Cannot handle schema version {actual}. Expected {expected}. This might mean your dprint CLI version is old and isn't able to get the latest information."
+  )]
+  UnsupportedSchemaVersion { actual: u32, expected: u8 },
+  #[error("Could not find plugin system schema version.")]
+  MissingPluginSystemSchemaVersion,
+  #[error("Could not find latest plugins array.")]
+  MissingLatestArray,
+  #[error("Expected an object in the latest array.")]
+  ExpectedPluginObject,
+  #[error("Unexpected non-string in {key} array.")]
+  NonStringArrayItem { key: String },
+  #[error("Could not find string: {name}")]
+  MissingString { name: String },
+  #[error("Could not find array: {name}")]
+  MissingArray { name: String },
+}
 
 // note: these don't derive `Eq` because `serde_json::Value` isn't `Eq`
 
@@ -74,7 +108,11 @@ impl InfoFilePluginInfo {
   /// Resolves this plugin's npm package from the registry, when the info file
   /// says it's distributed on npm. `None` means it isn't, so its url is what
   /// belongs in a config file.
-  pub async fn resolve_npm(&self, downloader: &Downloader<impl Environment>, options: ResolveNpmLatestOptions) -> Option<Result<ResolvedNpmPlugin>> {
+  pub async fn resolve_npm(
+    &self,
+    downloader: &Downloader<impl Environment>,
+    options: ResolveNpmLatestOptions,
+  ) -> Option<Result<ResolvedNpmPlugin, ResolveNpmPluginError>> {
     Some(self.npm.as_ref()?.resolve_latest(downloader, self.plugin_kind(), options).await)
   }
 
@@ -102,7 +140,7 @@ impl InfoFilePluginInfo {
 const SCHEMA_VERSION: u8 = 4;
 pub const REMOTE_INFO_URL: &str = "https://plugins.dprint.dev/info.json";
 
-pub async fn read_info_file(downloader: &Downloader<impl Environment>) -> Result<InfoFile> {
+pub async fn read_info_file(downloader: &Downloader<impl Environment>) -> Result<InfoFile, ReadInfoFileError> {
   let (_, info_file) = downloader
     .download_file_err_404(&Url::parse(REMOTE_INFO_URL)?, DownloadOptions::default())
     .await?;
@@ -110,26 +148,25 @@ pub async fn read_info_file(downloader: &Downloader<impl Environment>) -> Result
   let json_value = parse_to_value(&info_text, &Default::default())?;
   let mut obj = match json_value {
     Some(JsonValue::Object(obj)) => obj,
-    _ => bail!("Expected object in root element."),
+    _ => return Err(ReadInfoFileError::ExpectedRootObject),
   };
 
   // check schema version
   let schema_version = match obj.take_number("schemaVersion") {
     Some(value) => value.parse::<u32>()?,
-    _ => bail!("Could not find schema version."),
+    _ => return Err(ReadInfoFileError::MissingSchemaVersion),
   };
   if schema_version != SCHEMA_VERSION as u32 {
-    bail!(
-      "Cannot handle schema version {}. Expected {}. This might mean your dprint CLI version is old and isn't able to get the latest information.",
-      schema_version,
-      SCHEMA_VERSION
-    );
+    return Err(ReadInfoFileError::UnsupportedSchemaVersion {
+      actual: schema_version,
+      expected: SCHEMA_VERSION,
+    });
   }
 
   // get plugin system version
   let plugin_system_schema_version = match obj.take_number("pluginSystemSchemaVersion") {
     Some(value) => value.parse::<u32>()?,
-    _ => bail!("Could not find plugin system schema version."),
+    _ => return Err(ReadInfoFileError::MissingPluginSystemSchemaVersion),
   };
 
   let latest_plugins = match obj.take_array("latest") {
@@ -140,7 +177,7 @@ pub async fn read_info_file(downloader: &Downloader<impl Environment>) -> Result
       }
       plugins
     }
-    _ => bail!("Could not find latest plugins array."),
+    _ => return Err(ReadInfoFileError::MissingLatestArray),
   };
 
   Ok(InfoFile {
@@ -149,10 +186,10 @@ pub async fn read_info_file(downloader: &Downloader<impl Environment>) -> Result
   })
 }
 
-fn get_latest_plugin(value: JsonValue) -> Result<InfoFilePluginInfo> {
+fn get_latest_plugin(value: JsonValue) -> Result<InfoFilePluginInfo, ReadInfoFileError> {
   let mut obj = match value {
     JsonValue::Object(obj) => obj,
-    _ => bail!("Expected an object in the latest array."),
+    _ => return Err(ReadInfoFileError::ExpectedPluginObject),
   };
   let name = get_string(&mut obj, "name")?;
   let display_name = obj.take_string("displayName").map(|name| name.into_owned());
@@ -260,28 +297,28 @@ fn take_string_array(obj: &mut JsonObject, key: &str) -> Vec<String> {
   }
 }
 
-fn get_string_array(value: &mut JsonObject, key: &str) -> Result<Vec<String>> {
+fn get_string_array(value: &mut JsonObject, key: &str) -> Result<Vec<String>, ReadInfoFileError> {
   let mut result = Vec::new();
   for item in get_array(value, key)? {
     match item {
       JsonValue::String(item) => result.push(item.into_owned()),
-      _ => bail!("Unexpected non-string in {} array.", key),
+      _ => return Err(ReadInfoFileError::NonStringArrayItem { key: key.to_string() }),
     }
   }
   Ok(result)
 }
 
-fn get_string(value: &mut JsonObject, name: &str) -> Result<String> {
+fn get_string(value: &mut JsonObject, name: &str) -> Result<String, ReadInfoFileError> {
   match value.take_string(name) {
     Some(text) => Ok(text.into_owned()),
-    _ => bail!("Could not find string: {}", name),
+    _ => Err(ReadInfoFileError::MissingString { name: name.to_string() }),
   }
 }
 
-fn get_array<'a>(value: &mut JsonObject<'a>, name: &str) -> Result<JsonArray<'a>> {
+fn get_array<'a>(value: &mut JsonObject<'a>, name: &str) -> Result<JsonArray<'a>, ReadInfoFileError> {
   match value.take_array(name) {
     Some(arr) => Ok(arr),
-    _ => bail!("Could not find array: {}", name),
+    _ => Err(ReadInfoFileError::MissingArray { name: name.to_string() }),
   }
 }
 

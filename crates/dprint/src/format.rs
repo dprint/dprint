@@ -1,12 +1,13 @@
-use anyhow::Result;
-use anyhow::bail;
 use dprint_core::async_runtime::FutureExt;
 use dprint_core::async_runtime::future;
 use dprint_core::communication::AtomicFlag;
 use dprint_core::configuration::ConfigKeyMap;
 use dprint_core::plugins::CancellationToken as FormatCancellationToken;
+use dprint_core::plugins::CriticalFormatError;
+use dprint_core::plugins::FormatError;
 use dprint_core::plugins::FormatRange;
 use dprint_core::plugins::NullCancellationToken;
+use dprint_core::plugins::error_to_string;
 use dprint_core::plugins::process::HostFormatCallback;
 use parking_lot::Mutex;
 use std::borrow::Cow;
@@ -121,7 +122,7 @@ pub enum RunForFilePathError {
   #[error(transparent)]
   TokioJoin(#[from] tokio::task::JoinError),
   #[error(transparent)]
-  Any(#[from] anyhow::Error),
+  Format(#[from] FormatError),
   #[error(transparent)]
   Io(#[from] std::io::Error),
 }
@@ -135,7 +136,7 @@ pub struct RunParallelizedFailedError {
 #[derive(Debug, Error)]
 pub enum RunParallelizedError {
   #[error(transparent)]
-  Any(#[from] anyhow::Error),
+  Format(#[from] FormatError),
   #[error(transparent)]
   Failed(#[from] RunParallelizedFailedError),
   #[error(transparent)]
@@ -217,7 +218,7 @@ where
           let result = match plugin.get_or_create_checking_config_diagnostics(&environment).await {
             Ok(result) => result,
             Err(err) => {
-              error_logger.log_error(&format!("Error creating plugin {}. Message: {}", plugin.name(), err));
+              error_logger.log_error(&format!("Error creating plugin {}. Message: {}", plugin.name(), error_to_string(&err)));
               return;
             }
           };
@@ -378,7 +379,7 @@ where
     context: &FormatContext<TEnvironment>,
     file_paths: &FormatFilePaths,
     formatted_text: Arc<Vec<u8>>,
-  ) -> Result<Arc<Vec<u8>>> {
+  ) -> Result<Arc<Vec<u8>>, FormatError> {
     stabilize_format_text(&context.environment, &file_paths.real, formatted_text, |text| async move {
       run_single_pass_for_file_path(context, file_paths, &text, None, &context.on_host_format)
         .await
@@ -393,7 +394,7 @@ where
     file_paths: &FormatFilePaths,
     file_text: &Arc<Vec<u8>>,
     line_ranges: &[LineRange],
-  ) -> Result<(Instant, Arc<Vec<u8>>)> {
+  ) -> Result<(Instant, Arc<Vec<u8>>), FormatError> {
     let start_instant = Instant::now();
     let mut file_text = file_text.clone();
     // go from the last range to the first so that formatting a range
@@ -414,7 +415,7 @@ where
     original_text: &Arc<Vec<u8>>,
     range: FormatRange,
     on_host_format: &HostFormatCallback,
-  ) -> Result<(Instant, Arc<Vec<u8>>)> {
+  ) -> Result<(Instant, Arc<Vec<u8>>), FormatError> {
     let start_instant = Instant::now();
     let mut file_text = original_text.clone();
     let file_path = file_paths.real.as_path();
@@ -490,12 +491,12 @@ pub fn get_line_range_byte_range(text: &[u8], line_range: LineRange) -> Option<s
 /// formats the text differently each time.
 ///
 /// The text is shared so that a pass can keep it without copying it.
-pub async fn stabilize_format_text<TFuture: Future<Output = Result<Arc<Vec<u8>>>>>(
+pub async fn stabilize_format_text<TFuture: Future<Output = Result<Arc<Vec<u8>>, FormatError>>>(
   environment: &impl Environment,
   file_path: &Path,
   mut formatted_text: Arc<Vec<u8>>,
   mut format_pass: impl FnMut(Arc<Vec<u8>>) -> TFuture,
-) -> Result<Arc<Vec<u8>>> {
+) -> Result<Arc<Vec<u8>>, FormatError> {
   log_debug!(environment, "Ensuring stable format: {}", file_path.display());
   let mut count = 0;
   loop {
@@ -509,25 +510,25 @@ pub async fn stabilize_format_text<TFuture: Future<Output = Result<Arc<Vec<u8>>>
         }
       }
       Err(err) => {
-        bail!(
+        return Err(FormatError::new(format!(
           concat!(
             "Formatting succeeded initially, but failed when ensuring a stable format. ",
             "This is most likely a bug in the plugin where the text it produces is not syntatically correct. ",
-            "Please report this as a bug to the plugin that formatted this file.\n\n{:#}"
+            "Please report this as a bug to the plugin that formatted this file.\n\n{}"
           ),
-          err,
-        )
+          error_to_string(&err),
+        )));
       }
     }
     count += 1;
     if count == 5 {
-      bail!(
+      return Err(FormatError::new(format!(
         concat!(
           "Formatting not stable. Bailed after {} tries. This indicates a bug in the ",
           "plugin where it formats the file differently each time."
         ),
         count
-      );
+      )));
     }
   }
 }
@@ -718,17 +719,14 @@ async fn run_batch<F, TEnvironment: Environment>(
     // the batch stops at the file it failed on
     let current = job.current.lock().take();
     match current {
-      Some(current) => handle_file_error(error_logger, semaphore, &current.file.path, anyhow_to_run_for_file_path_error(err)),
+      Some(current) => handle_file_error(error_logger, semaphore, &current.file.path, RunForFilePathError::Format(err)),
       // ex. the instance couldn't be created
-      None => match crate::plugins::maybe_critical_format_error(&err) {
+      None => match err.downcast_ref::<CriticalFormatError>() {
         Some(err) => {
-          error_logger.log_error(&format!(
-            "Critical error formatting. Cannot continue. Message: {}",
-            dprint_core::plugins::error_to_string(err)
-          ));
+          error_logger.log_error(&format!("Critical error formatting. Cannot continue. Message: {}", error_to_string(err)));
           semaphore.close(); // stop formatting
         }
-        None => error_logger.log_error(&format!("Error formatting. Message: {:#}", err)),
+        None => error_logger.log_error(&format!("Error formatting. Message: {}", error_to_string(&err))),
       },
     }
   }
@@ -829,7 +827,7 @@ impl<TEnvironment: Environment, F> BatchJob<TEnvironment, F>
 where
   F: Fn(&Path, &[u8], &[u8], Instant, TEnvironment) -> Result<(), RunForFilePathError> + 'static + Clone + Send + Sync,
 {
-  fn run(&self, format: &mut FormatThreadFormatter) -> Result<()> {
+  fn run(&self, format: &mut FormatThreadFormatter) -> Result<(), FormatError> {
     // this is the job being run again on a new instance of the plugin after
     // it failed on a file, so only format that file again in order for a
     // later file that fails to get the same chance
@@ -876,21 +874,21 @@ where
 
   /// Formats the file, only returning an error when the plugin has to be
   /// restarted because of it.
-  fn run_file(&self, format: &mut FormatThreadFormatter, file: BatchFile) -> Result<()> {
+  fn run_file(&self, format: &mut FormatThreadFormatter, file: BatchFile) -> Result<(), FormatError> {
     *self.current.lock() = Some(CurrentBatchFile {
       file: file.clone(),
       start_instant: Instant::now(),
     });
     if let Err(err) = self.format_file(format, &file) {
-      match anyhow_to_run_for_file_path_error(err) {
+      match err {
         RunForFilePathError::Stop => {
           self.queue.stop.raise();
         }
-        RunForFilePathError::Any(err) if crate::plugins::maybe_critical_format_error(&err).is_some() => {
+        RunForFilePathError::Format(err) if err.downcast_ref::<CriticalFormatError>().is_some() => {
           return Err(err); // keep it as the current file for the retry
         }
         err => {
-          log_error!(self.environment, "Error formatting {}. Message: {:#}", file.path.display(), err);
+          log_error!(self.environment, "Error formatting {}. Message: {}", file.path.display(), error_to_string(&err));
           self.queue.error_count.inc();
         }
       }
@@ -899,7 +897,7 @@ where
     Ok(())
   }
 
-  fn format_file(&self, format: &mut FormatThreadFormatter, file: &BatchFile) -> Result<()> {
+  fn format_file(&self, format: &mut FormatThreadFormatter, file: &BatchFile) -> Result<(), RunForFilePathError> {
     let file_path = file.path.as_path();
     let start_instant = Instant::now();
     let file_text = read_file_to_format(&self.environment, self.incremental_file.as_deref(), file_path)?;
@@ -911,7 +909,7 @@ where
     };
 
     let start_instant = Instant::now();
-    let mut format_pass = |text: Arc<Vec<u8>>| -> Result<Arc<Vec<u8>>> {
+    let mut format_pass = |text: Arc<Vec<u8>>| -> Result<Arc<Vec<u8>>, FormatError> {
       let start_instant = Instant::now();
       let result = format(file_path, &text, &file.override_config);
       log_debug!(
@@ -938,7 +936,7 @@ where
     } else {
       formatted_text
     };
-    (self.f)(file_path, &file_text, &formatted_text, start_instant, self.environment.clone()).map_err(run_for_file_path_error_to_anyhow)
+    (self.f)(file_path, &file_text, &formatted_text, start_instant, self.environment.clone())
   }
 }
 
@@ -968,20 +966,20 @@ fn handle_file_error<TEnvironment: Environment>(
     RunForFilePathError::Stop => {
       semaphore.close(); // stop formatting
     }
-    RunForFilePathError::Any(err) => {
-      if let Some(err) = crate::plugins::maybe_critical_format_error(&err) {
+    RunForFilePathError::Format(err) => {
+      if let Some(err) = err.downcast_ref::<CriticalFormatError>() {
         error_logger.log_error(&format!(
           "Critical error formatting {}. Cannot continue. Message: {}",
           file_path.display(),
-          dprint_core::plugins::error_to_string(err)
+          error_to_string(err)
         ));
         semaphore.close(); // stop formatting
       } else {
-        error_logger.log_error(&format!("Error formatting {}. Message: {:#}", file_path.display(), err));
+        error_logger.log_error(&format!("Error formatting {}. Message: {}", file_path.display(), error_to_string(&err)));
       }
     }
     RunForFilePathError::TokioJoin(_) | RunForFilePathError::Io(_) => {
-      error_logger.log_error(&format!("Error formatting {}. Message: {:#}", file_path.display(), err));
+      error_logger.log_error(&format!("Error formatting {}. Message: {}", file_path.display(), error_to_string(&err)));
     }
   }
 }
@@ -1140,39 +1138,23 @@ fn add_permits(semaphores: &[Rc<Semaphore>], amount: usize) {
 }
 
 /// A heuristic to stop plugins accidentally formatting a file to empty.
-fn ensure_not_formatted_to_empty(original_text: &[u8], formatted_text: &[u8]) -> Result<()> {
+fn ensure_not_formatted_to_empty(original_text: &[u8], formatted_text: &[u8]) -> Result<(), FormatError> {
   const MIN_CHARS_TO_EMPTY: usize = 300;
   if formatted_text.len() < 100 && original_text.len() > MIN_CHARS_TO_EMPTY {
     let original_text = String::from_utf8_lossy(original_text);
     let new_text = String::from_utf8_lossy(formatted_text);
     if original_text.trim().len() > MIN_CHARS_TO_EMPTY && new_text.trim().is_empty() {
-      bail!(
+      return Err(FormatError::new(format!(
         concat!(
           "The original file text was greater than {} characters, but the formatted text was empty. ",
           "Most likely this is a bug in the plugin and the dprint CLI has prevented the plugin from ",
           "formatting the file to an empty file. Please report this scenario.",
         ),
         MIN_CHARS_TO_EMPTY
-      )
+      )));
     }
   }
   Ok(())
-}
-
-/// Converts the error so it can be given back from a `FormatThreadJob`.
-fn run_for_file_path_error_to_anyhow(err: RunForFilePathError) -> anyhow::Error {
-  match err {
-    RunForFilePathError::Any(err) => err,
-    err => err.into(),
-  }
-}
-
-/// Gets back the error a `FormatThreadJob` gave (see `run_for_file_path_error_to_anyhow`).
-fn anyhow_to_run_for_file_path_error(err: anyhow::Error) -> RunForFilePathError {
-  match err.downcast::<RunForFilePathError>() {
-    Ok(err) => err,
-    Err(err) => RunForFilePathError::Any(err),
-  }
 }
 
 #[cfg(test)]

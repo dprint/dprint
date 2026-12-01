@@ -7,9 +7,6 @@ use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::bail;
 use jsonc_parser::cst::CstNode;
 use jsonc_parser::cst::CstObject;
 use jsonc_parser::cst::CstRootNode;
@@ -25,11 +22,73 @@ use crate::environment::FileLock;
 use crate::resolution::PROCESS_PLUGIN_CONFIG_HASH_VERSION;
 use crate::utils::LaxSingleProcessFsFlag;
 use crate::utils::get_sha256_checksum;
+use dprint_core::plugins::error_to_string;
 
 use super::Settings;
+use super::SettingsError;
 use super::get_init_config_file_text::to_cst_input;
 use super::get_settings_file_path;
 use super::read_settings;
+
+#[derive(Debug, thiserror::Error)]
+pub enum EditorStateError {
+  #[error(transparent)]
+  NewerApprovalsFile(#[from] NewerApprovalsFileError),
+  #[error("Could not find the directory of the settings file to store the decision in.")]
+  MissingSettingsDir,
+  #[error("Failed parsing {}", path.display())]
+  ParseCst {
+    path: PathBuf,
+    #[source]
+    err: jsonc_parser::errors::ParseError,
+  },
+  #[error("Failed parsing {}", path.display())]
+  ParseApprovals {
+    path: PathBuf,
+    #[source]
+    err: Box<EditorStateError>,
+  },
+  #[error("Expected an object.")]
+  ExpectedApprovalsObject,
+  #[error("Expected \"{PROCESS_PLUGIN_DECISIONS_PROPERTY}\" to be an array.")]
+  ExpectedProcessPluginDecisionsArray,
+  #[error("Failed creating {}", path.display())]
+  CreateLockDir {
+    path: PathBuf,
+    #[source]
+    err: std::io::Error,
+  },
+  #[error("Failed locking {}", path.display())]
+  LockFile {
+    path: PathBuf,
+    #[source]
+    err: std::io::Error,
+  },
+  #[error("Timed out waiting for another dprint process to release the lock {}.", path.display())]
+  LockTimeout { path: PathBuf },
+  #[error(transparent)]
+  Json(#[from] serde_json::Error),
+  #[error(transparent)]
+  Io(#[from] std::io::Error),
+}
+
+impl EditorStateError {
+  pub fn as_newer_approvals_file(&self) -> Option<&NewerApprovalsFileError> {
+    match self {
+      Self::NewerApprovalsFile(err) => Some(err),
+      Self::ParseApprovals { err, .. } => err.as_newer_approvals_file(),
+      Self::MissingSettingsDir
+      | Self::ParseCst { .. }
+      | Self::ExpectedApprovalsObject
+      | Self::ExpectedProcessPluginDecisionsArray
+      | Self::CreateLockDir { .. }
+      | Self::LockFile { .. }
+      | Self::LockTimeout { .. }
+      | Self::Json(_)
+      | Self::Io(_) => None,
+    }
+  }
+}
 
 /// Name of the file in the cache directory with what the editor integrations
 /// (the language server and the editor service) remember, such as the user's
@@ -658,9 +717,9 @@ impl SessionPermissions {
       let read_number = self.start_stored_decisions_read();
       let read = ApprovalsFileRead::read(environment);
       let approvals = match &read {
-        Ok(Some(read)) => read.approvals(),
+        Ok(Some(read)) => read.approvals().map_err(|err| error_to_string(&err)),
         Ok(None) => Ok(Default::default()),
-        Err(err) => Err(anyhow::anyhow!("{:#}", err)),
+        Err(err) => Err(error_to_string(err)),
       };
       let decisions = match approvals {
         // IMPORTANT: The settings may have a setting of a newer version that the stored allows
@@ -671,7 +730,7 @@ impl SessionPermissions {
         Err(err) => {
           // IMPORTANT: Don't allow what may not have been allowed, but keep denying
           // what the user denied (ex. the file is from a newer version of dprint).
-          self.log_settings_problem(environment, format!("Asking to allow process plugins again in editors. {:#}", err));
+          self.log_settings_problem(environment, format!("Asking to allow process plugins again in editors. {}", err));
           get_read_denials(&read)
         }
       };
@@ -979,7 +1038,7 @@ pub fn read_network_path_allows(environment: &impl Environment) -> Vec<String> {
 /// Allows the editors to read the paths on other machines that the config
 /// file needs read, which replaces the ones that were stored for it. Nothing
 /// is written when they're already what's stored for it.
-pub async fn store_network_path_allows(environment: &impl Environment, config_file: &str, paths: &[String]) -> Result<()> {
+pub async fn store_network_path_allows(environment: &impl Environment, config_file: &str, paths: &[String]) -> Result<(), EditorStateError> {
   let is_for_config = |decision: &NetworkPathDecision| decision.config_file == config_file;
   let stored = read_network_path_decisions(environment);
   let stored_paths = stored
@@ -990,12 +1049,12 @@ pub async fn store_network_path_allows(environment: &impl Environment, config_fi
     return Ok(());
   }
   let Some(file_path) = get_editor_approvals_file_path(environment) else {
-    bail!("Could not find the directory of the settings file to store the decision in.");
+    return Err(EditorStateError::MissingSettingsDir);
   };
   let _lock = lock_editor_approvals(environment).await?;
   let (text, file) = read_approvals_file(environment, &file_path)?.unwrap_or_default();
   file.ensure_readable(&file_path)?;
-  let root = CstRootNode::parse(&text, &Default::default()).with_context(|| format!("Failed parsing {}.", file_path.display()))?;
+  let root = CstRootNode::parse(&text, &Default::default()).map_err(|err| EditorStateError::ParseCst { path: file_path.clone(), err })?;
   let root_obj = root.object_value_or_set();
   raise_version_property(&root_obj, "version", APPROVALS_FILE_VERSION, 0);
   raise_version_property(&root_obj, "minVersion", APPROVALS_FILE_MIN_VERSION, 1);
@@ -1083,7 +1142,7 @@ pub fn read_download_denials(environment: &impl Environment) -> Vec<serde_json::
 /// machine), which is the denial as the editors keep it for a session. It's
 /// one of the decisions of the approvals file, so it has the `configFile` that
 /// forgetting the decisions of a config file removes it by.
-pub async fn store_download_denial(environment: &impl Environment, config_file: &str, denial: serde_json::Value) -> Result<()> {
+pub async fn store_download_denial(environment: &impl Environment, config_file: &str, denial: serde_json::Value) -> Result<(), EditorStateError> {
   let decided_at = environment
     .sys_time_now()
     .duration_since(UNIX_EPOCH)
@@ -1136,7 +1195,7 @@ pub fn read_download_allows(environment: &impl Environment) -> Vec<String> {
 /// from another machine), which are each only the exact one they were shown
 /// (see `UntrustedDownloadError`). They're decisions of the approvals file, so
 /// each has the `configFile` that forgetting its decisions removes it by.
-pub async fn store_download_allows(environment: &impl Environment, config_file: &str, downloads: &[String]) -> Result<()> {
+pub async fn store_download_allows(environment: &impl Environment, config_file: &str, downloads: &[String]) -> Result<(), EditorStateError> {
   let decided_at = environment
     .sys_time_now()
     .duration_since(UNIX_EPOCH)
@@ -1166,7 +1225,7 @@ pub async fn store_download_allows(environment: &impl Environment, config_file: 
 
 /// Forgets the denials of downloads the user always denied (ex. they allowed
 /// them since), which are the ones as the editors keep them.
-pub async fn remove_download_denials(environment: &impl Environment, is_removed: impl Fn(&serde_json::Value) -> bool) -> Result<()> {
+pub async fn remove_download_denials(environment: &impl Environment, is_removed: impl Fn(&serde_json::Value) -> bool) -> Result<(), EditorStateError> {
   // the lock isn't taken when there's nothing to remove
   if !read_download_denials(environment).iter().any(&is_removed) {
     return Ok(());
@@ -1182,14 +1241,14 @@ pub async fn remove_download_denials(environment: &impl Environment, is_removed:
 /// Edits the decisions about downloads of the approvals file, which is only
 /// written when the edit says it changed them. The ones it leaves are kept
 /// as they are.
-async fn edit_download_decisions(environment: &impl Environment, edit: impl FnOnce(&mut Vec<serde_json::Value>) -> bool) -> Result<()> {
+async fn edit_download_decisions(environment: &impl Environment, edit: impl FnOnce(&mut Vec<serde_json::Value>) -> bool) -> Result<(), EditorStateError> {
   let Some(file_path) = get_editor_approvals_file_path(environment) else {
-    bail!("Could not find the directory of the settings file to store the decision in.");
+    return Err(EditorStateError::MissingSettingsDir);
   };
   let _lock = lock_editor_approvals(environment).await?;
   let (text, file) = read_approvals_file(environment, &file_path)?.unwrap_or_default();
   file.ensure_readable(&file_path)?;
-  let root = CstRootNode::parse(&text, &Default::default()).with_context(|| format!("Failed parsing {}.", file_path.display()))?;
+  let root = CstRootNode::parse(&text, &Default::default()).map_err(|err| EditorStateError::ParseCst { path: file_path.clone(), err })?;
   let root_obj = root.object_value_or_set();
   let decisions_array = root_obj.array_value_or_set(DOWNLOAD_DECISIONS_PROPERTY);
   let elements = decisions_array.elements();
@@ -1229,7 +1288,7 @@ async fn edit_download_decisions(environment: &impl Environment, edit: impl FnOn
 
 /// Remembers the user's decision for running a process plugin of a config
 /// file, which replaces the one for a previous configuration of it.
-pub async fn store_process_plugin_decision(environment: &impl Environment, decision: ProcessPluginDecision) -> Result<()> {
+pub async fn store_process_plugin_decision(environment: &impl Environment, decision: ProcessPluginDecision) -> Result<(), EditorStateError> {
   update_editor_approvals(environment, |approvals| approvals.add_process_plugin_decision(decision)).await
 }
 
@@ -1237,7 +1296,10 @@ pub async fn store_process_plugin_decision(environment: &impl Environment, decis
 ///
 /// It fails without writing when the approvals file's lock can't be taken
 /// (see `lock_editor_approvals`).
-pub async fn update_editor_approvals<TEnvironment: Environment>(environment: &TEnvironment, update: impl FnOnce(&mut EditorApprovals)) -> Result<()> {
+pub async fn update_editor_approvals<TEnvironment: Environment>(
+  environment: &TEnvironment,
+  update: impl FnOnce(&mut EditorApprovals),
+) -> Result<(), EditorStateError> {
   let _lock = lock_editor_approvals(environment).await?;
   update_editor_approvals_without_lock(environment, update)
 }
@@ -1252,7 +1314,10 @@ pub async fn update_editor_approvals<TEnvironment: Environment>(environment: &TE
 /// It fails with `NewerApprovalsFileError` without changing a file that this
 /// version refuses to read when it has decisions to forget, and without
 /// changing it when its lock can't be taken (see `lock_editor_approvals`).
-pub async fn forget_editor_approvals<TEnvironment: Environment>(environment: &TEnvironment, is_config_file: impl Fn(&str) -> bool) -> Result<()> {
+pub async fn forget_editor_approvals<TEnvironment: Environment>(
+  environment: &TEnvironment,
+  is_config_file: impl Fn(&str) -> bool,
+) -> Result<(), EditorStateError> {
   let Some(file_path) = get_editor_approvals_file_path(environment) else {
     return Ok(());
   };
@@ -1285,7 +1350,7 @@ pub async fn forget_editor_approvals<TEnvironment: Environment>(environment: &TE
 /// Reads the process plugin decisions the user said to always use, which
 /// fails when the file can't be read, doesn't parse, or is from a version of
 /// dprint that this version can't use (`NewerApprovalsFileError`).
-pub fn read_editor_approvals(environment: &impl Environment) -> Result<EditorApprovals> {
+pub fn read_editor_approvals(environment: &impl Environment) -> Result<EditorApprovals, EditorStateError> {
   match ApprovalsFileRead::read(environment)? {
     Some(read) => read.approvals(),
     None => Ok(Default::default()),
@@ -1318,7 +1383,7 @@ fn get_unreplaced_denials(decisions: &[ProcessPluginDecision]) -> Vec<ProcessPlu
     .collect()
 }
 
-fn update_editor_approvals_without_lock(environment: &impl Environment, update: impl FnOnce(&mut EditorApprovals)) -> Result<()> {
+fn update_editor_approvals_without_lock(environment: &impl Environment, update: impl FnOnce(&mut EditorApprovals)) -> Result<(), EditorStateError> {
   edit_editor_approvals(environment, update, |_| false)
 }
 
@@ -1332,9 +1397,9 @@ fn edit_editor_approvals(
   environment: &impl Environment,
   update: impl FnOnce(&mut EditorApprovals),
   remove_unknown: impl Fn(&serde_json::Value) -> bool,
-) -> Result<()> {
+) -> Result<(), EditorStateError> {
   let Some(file_path) = get_editor_approvals_file_path(environment) else {
-    bail!("Could not find the directory of the settings file to store the decision in.");
+    return Err(EditorStateError::MissingSettingsDir);
   };
   // IMPORTANT: Never write over a file that couldn't be read because that
   // would lose what the user denied.
@@ -1344,7 +1409,7 @@ fn edit_editor_approvals(
   // of this version too broadly).
   file.ensure_readable(&file_path)?;
   // the file is edited in place so that what this version doesn't know is kept
-  let root = CstRootNode::parse(&text, &Default::default()).with_context(|| format!("Failed parsing {}.", file_path.display()))?;
+  let root = CstRootNode::parse(&text, &Default::default()).map_err(|err| EditorStateError::ParseCst { path: file_path.clone(), err })?;
   let root_obj = root.object_value_or_set();
   // never lower the versions because another version of dprint may have written what needs them
   raise_version_property(&root_obj, "version", APPROVALS_FILE_VERSION, 0);
@@ -1403,7 +1468,7 @@ fn edit_editor_approvals(
 /// file without it (see `EditorApprovals`), so this fails when it can't be
 /// taken within `APPROVALS_LOCK_TIMEOUT` (ex. another process holds it) or at
 /// all (ex. the file system doesn't support it), and the caller doesn't write.
-async fn lock_editor_approvals(environment: &impl Environment) -> Result<FileLock> {
+async fn lock_editor_approvals(environment: &impl Environment) -> Result<FileLock, EditorStateError> {
   lock_editor_approvals_within(environment, APPROVALS_LOCK_TIMEOUT).await
 }
 
@@ -1411,7 +1476,7 @@ pub(crate) fn get_editor_approvals_file_path(environment: &impl Environment) -> 
   get_settings_file_path(environment).map(|file_path| file_path.with_file_name(APPROVALS_FILE_NAME))
 }
 
-pub async fn update_editor_state<TEnvironment: Environment>(environment: &TEnvironment, update: impl FnOnce(&mut EditorState)) -> Result<()> {
+pub async fn update_editor_state<TEnvironment: Environment>(environment: &TEnvironment, update: impl FnOnce(&mut EditorState)) -> Result<(), EditorStateError> {
   // prevent another process from storing something between the read and
   // write of the state file, which would lose one of the two
   let lock_dir = environment.get_cache_dir().join("locks");
@@ -1443,7 +1508,7 @@ pub fn read_editor_state(environment: &impl Environment) -> EditorState {
   }
 }
 
-pub(crate) fn update_editor_state_without_lock(environment: &impl Environment, update: impl FnOnce(&mut EditorState)) -> Result<()> {
+pub(crate) fn update_editor_state_without_lock(environment: &impl Environment, update: impl FnOnce(&mut EditorState)) -> Result<(), EditorStateError> {
   let mut state = read_editor_state(environment);
   update(&mut state);
   let file_path = get_editor_state_file_path(environment);
@@ -1487,9 +1552,9 @@ impl ApprovalsFile {
   /// Parses the approvals file, which only fails when it isn't an object or
   /// `processPluginDecisions` isn't an array, so that a reader that refuses it
   /// still finds the denials in it (see `EditorApprovals`).
-  fn parse(text: &str) -> Result<Self> {
+  fn parse(text: &str) -> Result<Self, EditorStateError> {
     let serde_json::Value::Object(mut obj) = serde_json::from_str::<serde_json::Value>(text)? else {
-      bail!("Expected an object.");
+      return Err(EditorStateError::ExpectedApprovalsObject);
     };
     let version = match obj.remove("version") {
       Some(version) => version.as_u64(),
@@ -1501,7 +1566,7 @@ impl ApprovalsFile {
     };
     let process_plugin_decisions = match obj.remove(PROCESS_PLUGIN_DECISIONS_PROPERTY) {
       Some(serde_json::Value::Array(decisions)) => decisions,
-      Some(_) => bail!("Expected \"{}\" to be an array.", PROCESS_PLUGIN_DECISIONS_PROPERTY),
+      Some(_) => return Err(EditorStateError::ExpectedProcessPluginDecisionsArray),
       None => Vec::new(),
     };
     Ok(Self {
@@ -1514,14 +1579,11 @@ impl ApprovalsFile {
   /// Fails with `NewerApprovalsFileError` when this version of dprint refuses
   /// to read the file, which is when its `minVersion` is newer than the
   /// version this version supports.
-  fn ensure_readable(&self, file_path: &Path) -> Result<()> {
+  fn ensure_readable(&self, file_path: &Path) -> Result<(), NewerApprovalsFileError> {
     if self.min_version.is_none_or(|min_version| min_version > APPROVALS_FILE_VERSION as u64) {
-      return Err(
-        NewerApprovalsFileError {
-          file_path: file_path.to_path_buf(),
-        }
-        .into(),
-      );
+      return Err(NewerApprovalsFileError {
+        file_path: file_path.to_path_buf(),
+      });
     }
     Ok(())
   }
@@ -1576,7 +1638,7 @@ impl ApprovalsFileRead {
 
   /// Gets the decisions of the file, which fails when it doesn't parse or is
   /// from a version of dprint that this version can't use.
-  fn approvals(&self) -> Result<EditorApprovals> {
+  fn approvals(&self) -> Result<EditorApprovals, EditorStateError> {
     let Some(file) = self.parse()? else {
       return Ok(Default::default());
     };
@@ -1602,11 +1664,14 @@ impl ApprovalsFileRead {
     Some(get_unreplaced_denials(&decisions))
   }
 
-  fn parse(&self) -> Result<Option<ApprovalsFile>> {
+  fn parse(&self) -> Result<Option<ApprovalsFile>, EditorStateError> {
     let Some(text) = &self.text else {
       return Ok(None);
     };
-    let file = ApprovalsFile::parse(text).with_context(|| format!("Failed parsing {}.", self.file_path.display()))?;
+    let file = ApprovalsFile::parse(text).map_err(|err| EditorStateError::ParseApprovals {
+      path: self.file_path.clone(),
+      err: Box::new(err),
+    })?;
     Ok(Some(file))
   }
 }
@@ -1632,12 +1697,13 @@ fn get_read_denials(read: &std::io::Result<Option<ApprovalsFileRead>>) -> Option
   }
 }
 
-async fn lock_editor_approvals_within(environment: &impl Environment, timeout: Duration) -> Result<FileLock> {
+async fn lock_editor_approvals_within(environment: &impl Environment, timeout: Duration) -> Result<FileLock, EditorStateError> {
   let lock_path = get_editor_approvals_lock_path(environment);
   if let Some(dir_path) = lock_path.parent() {
-    environment
-      .mk_dir_all(dir_path)
-      .with_context(|| format!("Failed creating {}.", dir_path.display()))?;
+    environment.mk_dir_all(dir_path).map_err(|err| EditorStateError::CreateLockDir {
+      path: dir_path.to_path_buf(),
+      err,
+    })?;
   }
   let start = std::time::Instant::now();
   let mut progress = None;
@@ -1645,11 +1711,13 @@ async fn lock_editor_approvals_within(environment: &impl Environment, timeout: D
     match environment.try_lock_file(&lock_path) {
       Ok(Some(lock)) => return Ok(lock),
       Ok(None) => {}
-      Err(err) => return Err(err).with_context(|| format!("Failed locking {}.", lock_path.display())),
+      Err(err) => {
+        return Err(EditorStateError::LockFile { path: lock_path, err });
+      }
     }
     let elapsed = start.elapsed();
     if elapsed >= timeout {
-      bail!("Timed out waiting for another dprint process to release the lock {}.", lock_path.display());
+      return Err(EditorStateError::LockTimeout { path: lock_path });
     }
     if progress.is_none() && elapsed >= Duration::from_secs(1) {
       progress = environment.progress_bars().map(|progress_bars| {
@@ -1684,11 +1752,14 @@ fn get_unix_nanos(time: Option<SystemTime>) -> String {
 /// Reads the text of the approvals file with what's parsed from it, which is
 /// `None` when there's no file. It doesn't check whether this version can use
 /// it (see `ApprovalsFile::ensure_readable`).
-fn read_approvals_file(environment: &impl Environment, file_path: &Path) -> Result<Option<(String, ApprovalsFile)>> {
+fn read_approvals_file(environment: &impl Environment, file_path: &Path) -> Result<Option<(String, ApprovalsFile)>, EditorStateError> {
   let Some(text) = environment.maybe_read_file(file_path)? else {
     return Ok(None);
   };
-  let file = ApprovalsFile::parse(&text).with_context(|| format!("Failed parsing {}.", file_path.display()))?;
+  let file = ApprovalsFile::parse(&text).map_err(|err| EditorStateError::ParseApprovals {
+    path: file_path.to_path_buf(),
+    err: Box::new(err),
+  })?;
   Ok(Some((text, file)))
 }
 
@@ -1778,10 +1849,10 @@ fn get_ignored_settings_message(environment: &impl Environment, reason: &str) ->
 
 /// Gets why the editors don't use the settings that were read, which is said
 /// after "because".
-fn get_ignored_settings_reason(settings: &Result<Option<Settings>>) -> Option<String> {
+fn get_ignored_settings_reason(settings: &Result<Option<Settings>, SettingsError>) -> Option<String> {
   match settings {
     Ok(_) => None,
-    Err(err) => Some(format!("the settings couldn't be read: {:#}", err)),
+    Err(err) => Some(format!("the settings couldn't be read: {}", error_to_string(err))),
   }
 }
 
@@ -2349,7 +2420,7 @@ mod test {
       let err = store_process_plugin_decision(&environment, decision("/a/dprint.json", "1:a", true))
         .await
         .unwrap_err();
-      assert!(format!("{:#}", err).starts_with("Failed locking"), "{:#}", err);
+      assert!(dprint_core::plugins::error_to_string(&err).starts_with("Failed locking"), "{:#}", err);
       assert!(!environment.path_exists(get_editor_approvals_file_path(&environment).unwrap()));
       environment.set_file_lock_fails(&lock_path, false);
       store_process_plugin_decision(&environment, decision("/a/dprint.json", "1:a", true))
@@ -2832,7 +2903,7 @@ mod test {
       err.to_string(),
       format!("{} is from a newer version of dprint, so it can't be read.", file_path.display())
     );
-    assert_eq!(err.downcast_ref::<NewerApprovalsFileError>().unwrap().file_path, file_path);
+    assert_eq!(err.as_newer_approvals_file().unwrap().file_path, file_path);
     // IMPORTANT: An allow isn't used because it may allow too much.
     let permissions = read_permissions(&environment, &[]);
     assert!(!permissions.is_process_plugin_allowed(&approval("/a/dprint.json", "1:a")));
@@ -2862,9 +2933,9 @@ mod test {
 }
 "#;
     environment.write_file(&file_path, text).unwrap();
-    let assert_newer_error = |result: Result<()>| {
+    let assert_newer_error = |result: Result<(), EditorStateError>| {
       let err = result.unwrap_err();
-      assert_eq!(err.downcast_ref::<NewerApprovalsFileError>().unwrap().file_path, file_path);
+      assert_eq!(err.as_newer_approvals_file().unwrap().file_path, file_path);
     };
     // neither an allow nor a denial is stored
     assert_newer_error(update_editor_approvals_without_lock(&environment, |approvals| {
@@ -2887,9 +2958,9 @@ mod test {
         let err = forget_editor_approvals(&environment, |config_file| config_file == "/a/dprint.json")
           .await
           .unwrap_err();
-        assert_eq!(err.downcast_ref::<NewerApprovalsFileError>().unwrap().file_path, file_path);
+        assert_eq!(err.as_newer_approvals_file().unwrap().file_path, file_path);
         let err = forget_editor_approvals(&environment, |_| true).await.unwrap_err();
-        assert!(err.downcast_ref::<NewerApprovalsFileError>().is_some());
+        assert!(err.as_newer_approvals_file().is_some());
         // which doesn't fail when there are none
         forget_editor_approvals(&environment, |config_file| config_file == "/e/dprint.json")
           .await

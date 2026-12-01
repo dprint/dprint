@@ -1,8 +1,5 @@
 use std::io::Read;
 
-use anyhow::Context;
-use anyhow::Result;
-use anyhow::bail;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use serde_json::Value;
@@ -10,8 +7,8 @@ use sha2::Digest;
 use sha2::Sha512;
 use url::Url;
 
-use super::npm_resolution::MinimumDependencyAgeError;
 use super::npm_resolution::NpmRegistryResolution;
+use super::npm_resolution::NpmResolutionError;
 use super::npm_resolution::fetch_packument_with_options;
 use super::npm_resolution::find_version_in_packument;
 use super::npm_resolution::get_packument_url;
@@ -21,9 +18,53 @@ use super::npm_resolution::resolve_registry_for_package;
 use crate::environment::DownloadOptions;
 use crate::environment::Environment;
 use crate::utils::DependencyAgeCutoff;
+use crate::utils::DownloadError;
 use crate::utils::Downloader;
 use crate::utils::FileDownloader;
+use crate::utils::UntrustedDownloadError;
 use crate::utils::is_strict_version;
+
+#[derive(Debug, thiserror::Error)]
+pub enum NpmExecutableError {
+  #[error(transparent)]
+  UntrustedDownload(#[from] UntrustedDownloadError),
+  #[error(transparent)]
+  NpmResolution(#[from] NpmResolutionError),
+  #[error(transparent)]
+  Download(#[from] DownloadError),
+  #[error(transparent)]
+  Io(#[from] std::io::Error),
+  #[error(transparent)]
+  TryReserve(#[from] std::collections::TryReserveError),
+  #[error("Failed to parse npm registry URL")]
+  ParseRegistryUrl(#[source] url::ParseError),
+  #[error("Failed to parse tarball URL of {display}")]
+  ParseTarballUrl {
+    display: String,
+    #[source]
+    err: url::ParseError,
+  },
+  #[error("Invalid version {version:?}. Expected a full version (ex. 0.65.0).")]
+  InvalidRequestedVersion { version: String },
+  #[error("Could not find dprint {version} in the registry.")]
+  VersionNotInRegistry { version: String },
+  #[error("The integrity of the tarball of {display} did not match the registry's.")]
+  IntegrityMismatch { display: String },
+  #[error("Refusing to install {display} because the registry ({host}) does not say it was published with provenance.")]
+  MissingProvenance { display: String, host: String },
+  #[error("Refusing to install {display} because it was published from an unexpected repository: {repository:?}")]
+  UnexpectedRepository { display: String, repository: String },
+  #[error("The registry does not have the sha512 integrity of {display}")]
+  MissingIntegrity { display: String },
+  #[error("The version of {name} was not a valid version: {version:?}")]
+  InvalidPackageVersion { name: String, version: String },
+  #[error("{path} in the tarball is larger than the maximum of {max_size} bytes.")]
+  TarballFileTooLarge { path: String, max_size: u64 },
+  #[error("{path} in the tarball was truncated or is too large.")]
+  TarballFileTruncated { path: String },
+  #[error("Could not find {path} in the tarball.")]
+  TarballFileNotFound { path: String },
+}
 
 // several times larger than what's published
 const MAX_PACKUMENT_SIZE: usize = 10 * 1024 * 1024;
@@ -47,10 +88,10 @@ impl NpmExecutablePackage {
   /// IMPORTANT: This only uses the user's own `.npmrc` and never one found from
   /// the current directory, because a project must not be able to choose
   /// where the executable is downloaded from.
-  pub async fn resolve_latest(name: &str, downloader: &Downloader<impl Environment>) -> Result<Self> {
+  pub async fn resolve_latest(name: &str, downloader: &Downloader<impl Environment>) -> Result<Self, NpmExecutableError> {
     let environment = downloader.environment();
     let registry = resolve_registry_for_package(name, None, environment)?;
-    let packument_url = Url::parse(&get_packument_url(&registry.url, name)).context("Failed to parse npm registry URL.")?;
+    let packument_url = Url::parse(&get_packument_url(&registry.url, name)).map_err(NpmExecutableError::ParseRegistryUrl)?;
     let options = DownloadOptions {
       https_only: true,
       max_size: Some(MAX_PACKUMENT_SIZE),
@@ -70,24 +111,24 @@ impl NpmExecutablePackage {
 
   /// Changes to the newest version that's old enough, which
   /// is `None` when there isn't one.
-  pub fn into_old_enough(mut self, cutoff: &DependencyAgeCutoff, environment: &impl Environment) -> Result<Option<Self>> {
+  pub fn into_old_enough(mut self, cutoff: &DependencyAgeCutoff, environment: &impl Environment) -> Result<Option<Self>, NpmExecutableError> {
     self.version = match find_version_in_packument(&self.packument, &self.name, Some(cutoff), environment) {
       Ok(version) => version,
-      Err(err) if err.is::<MinimumDependencyAgeError>() => return Ok(None),
-      Err(err) => return Err(err),
+      Err(err) if err.is_minimum_dependency_age() => return Ok(None),
+      Err(err) => return Err(err.into()),
     };
     ensure_valid_version(&self.name, &self.version)?;
     Ok(Some(self))
   }
 
   /// Changes to the version, which errors when it's not in the registry.
-  pub fn into_version(mut self, version: &str) -> Result<Self> {
+  pub fn into_version(mut self, version: &str) -> Result<Self, NpmExecutableError> {
     if !is_strict_version(version) {
-      bail!("Invalid version {:?}. Expected a full version (ex. 0.65.0).", version);
+      return Err(NpmExecutableError::InvalidRequestedVersion { version: version.to_string() });
     }
     self.version = version.to_string();
     if self.manifest().is_null() {
-      bail!("Could not find dprint {} in the registry.", version);
+      return Err(NpmExecutableError::VersionNotInRegistry { version: version.to_string() });
     }
     Ok(self)
   }
@@ -97,11 +138,11 @@ impl NpmExecutablePackage {
   }
 
   /// Downloads the package and gets the file at the path in it.
-  pub async fn download_file(&self, path: &str, downloader: &Downloader<impl Environment>) -> Result<Vec<u8>> {
+  pub async fn download_file(&self, path: &str, downloader: &Downloader<impl Environment>) -> Result<Vec<u8>, NpmExecutableError> {
     self.ensure_has_provenance()?;
     let integrity = self.integrity()?;
     let tarball_url = Url::parse(&get_tarball_url_from_packument(&self.packument, &self.version, &self.name)?)
-      .with_context(|| format!("Failed to parse tarball URL of {}", self.display()))?;
+      .map_err(|err| NpmExecutableError::ParseTarballUrl { display: self.display(), err })?;
     let options = DownloadOptions {
       https_only: true,
       max_size: Some(MAX_TARBALL_SIZE),
@@ -109,7 +150,7 @@ impl NpmExecutablePackage {
     };
     let (_, tarball) = downloader.download_file_err_404(&tarball_url, options).await?;
     if Sha512::digest(&tarball.content).as_slice() != integrity {
-      bail!("The integrity of the tarball of {} did not match the registry's.", self.display());
+      return Err(NpmExecutableError::IntegrityMismatch { display: self.display() });
     }
     read_tarball_file(&tarball.content, path, MAX_UNPACKED_SIZE)
   }
@@ -119,37 +160,35 @@ impl NpmExecutablePackage {
   ///
   /// This trusts the registry. It's for preventing a version that wasn't published
   /// from the CI (ex. with a stolen npm token) rather than a malicious registry.
-  fn ensure_has_provenance(&self) -> Result<()> {
+  fn ensure_has_provenance(&self) -> Result<(), NpmExecutableError> {
     let provenance = self.manifest().pointer("/dist/attestations/provenance");
     // don't check what it says because that changes with the version of the format
     if !provenance.is_some_and(|value| value.is_object()) {
-      bail!(
-        "Refusing to install {} because the registry ({}) does not say it was published with provenance.",
-        self.display(),
-        self.packument_url.host_str().unwrap_or_default(),
-      );
+      return Err(NpmExecutableError::MissingProvenance {
+        display: self.display(),
+        host: self.packument_url.host_str().unwrap_or_default().to_string(),
+      });
     }
     // IMPORTANT: Anyone's CI can publish with provenance, but npm only accepts it
     // when it's from the repository in the package.json.
     let repository = self.manifest().pointer("/repository/url").and_then(|value| value.as_str());
     if repository != Some(REPOSITORY_URL) {
-      bail!(
-        "Refusing to install {} because it was published from an unexpected repository: {:?}",
-        self.display(),
-        repository.unwrap_or_default(),
-      );
+      return Err(NpmExecutableError::UnexpectedRepository {
+        display: self.display(),
+        repository: repository.unwrap_or_default().to_string(),
+      });
     }
     Ok(())
   }
 
-  fn integrity(&self) -> Result<Vec<u8>> {
+  fn integrity(&self) -> Result<Vec<u8>, NpmExecutableError> {
     self
       .manifest()
       .pointer("/dist/integrity")
       .and_then(|v| v.as_str())
       .and_then(|text| text.split_whitespace().find_map(|hash| hash.strip_prefix("sha512-")))
       .and_then(|hash| BASE64_STANDARD.decode(hash).ok())
-      .with_context(|| format!("The registry does not have the sha512 integrity of {}", self.display()))
+      .ok_or_else(|| NpmExecutableError::MissingIntegrity { display: self.display() })
   }
 
   fn manifest(&self) -> &Value {
@@ -166,15 +205,18 @@ impl NpmExecutablePackage {
   }
 }
 
-fn ensure_valid_version(name: &str, version: &str) -> Result<()> {
+fn ensure_valid_version(name: &str, version: &str) -> Result<(), NpmExecutableError> {
   if !is_strict_version(version) {
-    bail!("The version of {} was not a valid version: {:?}", name, version);
+    return Err(NpmExecutableError::InvalidPackageVersion {
+      name: name.to_string(),
+      version: version.to_string(),
+    });
   }
   Ok(())
 }
 
 /// Reads a single file in the tarball without extracting anything.
-fn read_tarball_file(tarball: &[u8], path: &str, max_size: u64) -> Result<Vec<u8>> {
+fn read_tarball_file(tarball: &[u8], path: &str, max_size: u64) -> Result<Vec<u8>, NpmExecutableError> {
   // limits everything that's decompressed because finding the
   // file decompresses what's before it
   let decoder = flate2::read::GzDecoder::new(tarball).take(max_size);
@@ -184,19 +226,22 @@ fn read_tarball_file(tarball: &[u8], path: &str, max_size: u64) -> Result<Vec<u8
     if entry.header().entry_type().is_file() && entry.path_bytes().as_ref() == path.as_bytes() {
       let size = entry.size();
       if size > max_size {
-        bail!("{} in the tarball is larger than the maximum of {} bytes.", path, max_size);
+        return Err(NpmExecutableError::TarballFileTooLarge {
+          path: path.to_string(),
+          max_size,
+        });
       }
       let mut bytes = Vec::new();
       bytes.try_reserve_exact(size as usize)?;
       entry.read_to_end(&mut bytes)?;
       // reading a truncated tarball isn't necessarily an error
       if bytes.len() as u64 != size {
-        bail!("{} in the tarball was truncated or is too large.", path);
+        return Err(NpmExecutableError::TarballFileTruncated { path: path.to_string() });
       }
       return Ok(bytes);
     }
   }
-  bail!("Could not find {} in the tarball.", path)
+  Err(NpmExecutableError::TarballFileNotFound { path: path.to_string() })
 }
 
 #[cfg(test)]
@@ -321,7 +366,7 @@ mod test {
     assert!(read_tarball_file(b"invalid", FILE_PATH, 100_000).is_err());
   }
 
-  fn download(environment: &TestEnvironment, edit: impl FnOnce(&mut Value)) -> Result<Vec<u8>> {
+  fn download(environment: &TestEnvironment, edit: impl FnOnce(&mut Value)) -> Result<Vec<u8>, NpmExecutableError> {
     let tarball = create_test_npm_tarball(&[("package/package.json", b"{}"), (FILE_PATH, b"exe")]);
     let mut manifest = json!({
       "repository": { "type": "git", "url": REPOSITORY_URL },
@@ -338,7 +383,7 @@ mod test {
     resolve_and_download(environment)
   }
 
-  fn resolve_and_download(environment: &TestEnvironment) -> Result<Vec<u8>> {
+  fn resolve_and_download(environment: &TestEnvironment) -> Result<Vec<u8>, NpmExecutableError> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
       let package = NpmExecutablePackage::resolve_latest(NAME, &Downloader::for_testing(environment)).await?;

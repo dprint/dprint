@@ -1,15 +1,33 @@
 use std::fmt;
 
-use anyhow::Result;
-
 use crate::environment::Environment;
 use crate::plugins::ReceivedPluginInfo;
+use crate::utils::ParseNpmSpecifierError;
 use crate::utils::PathSource;
 use crate::utils::PluginKind;
+use crate::utils::ResolveUrlOrFilePathError;
+use crate::utils::UntrustedDownloadError;
 use crate::utils::parse_checksum_path_or_url;
 use crate::utils::parse_npm_specifier;
 use crate::utils::resolve_url_or_file_path_to_path_source;
 use crate::utils::validate_plugin_extension;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ParsePluginSourceReferenceError {
+  #[error(transparent)]
+  NpmSpecifier(#[from] ParseNpmSpecifierError),
+  #[error(transparent)]
+  ResolvePath(#[from] ResolveUrlOrFilePathError),
+}
+
+impl ParsePluginSourceReferenceError {
+  pub fn as_untrusted_download(&self) -> Option<&UntrustedDownloadError> {
+    match self {
+      Self::ResolvePath(err) => err.as_untrusted_download(),
+      Self::NpmSpecifier(_) => None,
+    }
+  }
+}
 
 #[derive(Clone)]
 pub struct CompilationResult {
@@ -89,7 +107,11 @@ impl fmt::Display for PluginSourceReference {
   }
 }
 
-pub fn parse_plugin_source_reference(text: &str, base: &PathSource, environment: &impl Environment) -> Result<PluginSourceReference> {
+pub fn parse_plugin_source_reference(
+  text: &str,
+  base: &PathSource,
+  environment: &impl Environment,
+) -> Result<PluginSourceReference, ParsePluginSourceReferenceError> {
   // intercept npm: specifiers before the general checksum/url parsing
   if text.starts_with("npm:") {
     let parsed = parse_npm_specifier(text)?;

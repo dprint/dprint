@@ -2,11 +2,9 @@ use std::rc::Rc;
 use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
-use anyhow::Result;
-
 use crate::arg_parser::CliArgs;
 use crate::commands::lsp::workspace::messages::ApprovalDecision;
-use crate::configuration::NewerApprovalsFileError;
+use crate::configuration::EditorStateError;
 use crate::configuration::ProcessPluginApproval;
 use crate::configuration::ProcessPluginDecision;
 use crate::configuration::ProcessPluginSetUpGrant;
@@ -27,6 +25,7 @@ use crate::resolution::get_trusted_config_hash;
 use crate::resolution::get_unpinned_plugin_file_checksum;
 use crate::utils::PluginKind;
 use crate::utils::get_network_path_downloads;
+use dprint_core::plugins::error_to_string;
 
 /// The actions of the message that asks the user whether to allow running the
 /// process plugins of a config file, in the order they're shown.
@@ -55,7 +54,7 @@ pub async fn store_process_plugin_action<TEnvironment: Environment>(
   session_permissions: &SessionPermissions,
   unapproved: &UnapprovedProcessPlugins,
   decision: ApprovalDecision,
-) -> Result<()> {
+) -> Result<(), EditorStateError> {
   let allowed = decision.is_allowed();
   let always = matches!(decision, ApprovalDecision::AlwaysAllow | ApprovalDecision::AlwaysDeny);
   // forgetting the decisions waits until every plugin's decision is stored (see `SessionPermissions::pause_stores`)
@@ -108,7 +107,7 @@ pub async fn record_set_up_process_plugins<TEnvironment: Environment>(
   session_permissions: &SessionPermissions,
   config: &ResolvedConfig,
   plugin_resolver: &PluginResolver<TEnvironment>,
-) -> Result<()> {
+) -> Result<(), EditorStateError> {
   let approvals = get_process_plugin_approvals(config, plugin_resolver, environment);
   // a config file without a grant (ex. without process plugins) doesn't wait on the stores
   let grants = session_permissions.process_plugin_set_up_grants();
@@ -174,14 +173,19 @@ pub async fn allow_process_plugins_in_editors<TEnvironment: Environment>(
     return;
   }
   if let Err(err) = try_allow_process_plugins_in_editors(environment, config, plugin_resolver).await {
-    log_debug!(environment, "Failed allowing the process plugins of {} in editors: {:#}", config.display(), err);
+    log_debug!(
+      environment,
+      "Failed allowing the process plugins of {} in editors: {}",
+      config.display(),
+      error_to_string(&err)
+    );
   }
   if let Err(err) = try_allow_network_paths_in_editors(environment, config).await {
     log_debug!(
       environment,
-      "Failed allowing what {} reads from other machines in editors: {:#}",
+      "Failed allowing what {} reads from other machines in editors: {}",
       config.display(),
-      err
+      error_to_string(&err)
     );
   }
 }
@@ -226,7 +230,7 @@ pub async fn set_up_and_allow_process_plugins_in_editors<TEnvironment: Environme
     Ok(config) if config.is_global => return,
     Ok(config) => config,
     Err(err) => {
-      log_debug!(environment, "Not allowing the process plugins in editors. {:#}", err);
+      log_debug!(environment, "Not allowing the process plugins in editors. {}", error_to_string(&err));
       return;
     }
   };
@@ -240,7 +244,12 @@ pub async fn set_up_and_allow_process_plugins_in_editors<TEnvironment: Environme
   if !process_plugins.is_empty()
     && let Err(err) = plugin_resolver.resolve_plugins(process_plugins).await
   {
-    log_debug!(environment, "Not allowing the process plugins of {} in editors. {:#}", config.display(), err);
+    log_debug!(
+      environment,
+      "Not allowing the process plugins of {} in editors. {}",
+      config.display(),
+      error_to_string(&err)
+    );
     return;
   }
   allow_process_plugins_in_editors(environment, &config, plugin_resolver).await;
@@ -251,13 +260,13 @@ pub async fn set_up_and_allow_process_plugins_in_editors<TEnvironment: Environme
 /// the session. The approvals file being from a newer version of dprint that
 /// this version can't write to isn't a failure of its own, so that message
 /// says to update dprint instead (see `EditorApprovals`).
-pub fn get_process_plugin_store_error_message(err: &anyhow::Error) -> String {
-  match err.chain().find_map(|err| err.downcast_ref::<NewerApprovalsFileError>()) {
+pub fn get_process_plugin_store_error_message(err: &EditorStateError) -> String {
+  match err.as_newer_approvals_file() {
     Some(err) => format!(
       "This version of dprint is older than the one that stored the approval decisions in {}, so this decision is only kept until the editor restarts. Update dprint to remember it.",
       err.file_path.display()
     ),
-    None => format!("Failed storing the decision for the process plugins: {:#}", err),
+    None => format!("Failed storing the decision for the process plugins: {}", error_to_string(err)),
   }
 }
 
@@ -296,7 +305,7 @@ async fn try_allow_process_plugins_in_editors<TEnvironment: Environment>(
   environment: &TEnvironment,
   config: &ResolvedConfig,
   plugin_resolver: &PluginResolver<TEnvironment>,
-) -> Result<()> {
+) -> Result<(), EditorStateError> {
   let approvals = get_process_plugin_approvals(config, plugin_resolver, environment)
     .into_iter()
     .filter_map(|(_, approval)| approval)
@@ -307,7 +316,12 @@ async fn try_allow_process_plugins_in_editors<TEnvironment: Environment>(
   let stored = match read_editor_approvals(environment) {
     Ok(approvals) => approvals,
     Err(err) => {
-      log_debug!(environment, "Not allowing the process plugins of {} in editors. {:#}", config.display(), err);
+      log_debug!(
+        environment,
+        "Not allowing the process plugins of {} in editors. {}",
+        config.display(),
+        error_to_string(&err)
+      );
       return Ok(());
     }
   };
@@ -345,7 +359,7 @@ async fn try_allow_process_plugins_in_editors<TEnvironment: Environment>(
 /// file names (ex. a plugin or a file it extends on a share), which dprint
 /// read because the user ran it with the config file. An editor that can't
 /// ask about them has no other way to be allowed to.
-async fn try_allow_network_paths_in_editors(environment: &impl Environment, config: &ResolvedConfig) -> Result<()> {
+async fn try_allow_network_paths_in_editors(environment: &impl Environment, config: &ResolvedConfig) -> Result<(), EditorStateError> {
   // the global config file's are stored for it too, which is the user's own
   let mut dirs = config
     .local_dependencies
@@ -389,7 +403,7 @@ async fn add_process_plugin_decision<TEnvironment: Environment>(
   session_permissions: &SessionPermissions,
   decision: ProcessPluginDecision,
   always: bool,
-) -> Result<()> {
+) -> Result<(), EditorStateError> {
   if always {
     let result = store_process_plugin_decision(environment, decision.clone()).await;
     if result.is_err() || (decision.allowed && read_ignored_settings_message(environment).is_some()) {

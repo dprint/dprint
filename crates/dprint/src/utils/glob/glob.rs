@@ -1,6 +1,3 @@
-use anyhow::Error;
-use anyhow::Result;
-use anyhow::anyhow;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 use std::borrow::Cow;
@@ -13,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use sys_traits::FsDirEntry;
 use sys_traits::FsReadDir;
+use thiserror::Error;
 
 use crate::arg_parser::ConfigDiscovery;
 use crate::configuration::DOT_CONFIG_DIR_NAME;
@@ -34,6 +32,7 @@ use indexmap::IndexMap;
 
 use super::ExcludeMatchDetail;
 use super::GlobMatcher;
+use super::GlobMatcherError;
 use super::GlobMatcherOptions;
 use super::GlobMatchesDetail;
 use super::GlobPattern;
@@ -44,6 +43,18 @@ use super::literal_path_resolver::LiteralPathResolver;
 use super::literal_path_resolver::ResolvedLiteralPath;
 use super::non_negated_glob;
 use super::unescape_glob_text;
+
+#[derive(Debug, Error)]
+pub enum GlobError {
+  #[error(transparent)]
+  Matcher(#[from] GlobMatcherError),
+  #[error("Error reading dir '{}'", path.display())]
+  ReadDir {
+    path: PathBuf,
+    #[source]
+    err: std::io::Error,
+  },
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct GlobOutput {
@@ -84,7 +95,7 @@ pub struct GlobOptions {
   pub no_gitignore: bool,
 }
 
-pub fn glob(environment: &impl Environment, mut opts: GlobOptions) -> Result<GlobOutput> {
+pub fn glob(environment: &impl Environment, mut opts: GlobOptions) -> Result<GlobOutput, GlobError> {
   if opts
     .file_patterns
     .arg_includes
@@ -789,7 +800,7 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
   /// `Ok(None)` means the directory contributed nothing and should be skipped
   /// (it was empty, nothing in it matched, or it couldn't be read for a
   /// non-fatal reason).
-  fn read_dir_entries(&self, current_dir: PathBuf) -> Result<Option<(usize, DirEntries)>> {
+  fn read_dir_entries(&self, current_dir: PathBuf) -> Result<Option<(usize, DirEntries)>, GlobError> {
     let ReadEntries { entries, entries_read, hint } = match self.read_entries(&current_dir) {
       Ok(entries) => entries,
       Err(err) => {
@@ -800,7 +811,7 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
           log_warn!(self.environment, "WARNING: Ignoring directory. Permission denied: {}", current_dir.display());
           return Ok(None);
         }
-        return Err(anyhow!("Error reading dir '{}': {:#}", current_dir.display(), err));
+        return Err(GlobError::ReadDir { path: current_dir, err });
       }
     };
     if entries.is_empty() {
@@ -994,7 +1005,7 @@ impl<TEnvironment: Environment> ReadDirRunner<TEnvironment> {
   /// Aborts the whole walk: records the error (first one wins) and marks this
   /// reader as no longer reading. Any entries this reader had already read are
   /// dropped — the matching thread surfaces the error rather than a partial result.
-  fn finish_with_error(&self, error: Error) {
+  fn finish_with_error(&self, error: GlobError) {
     let (lock, cvar) = &self.shared_state.inner;
     let mut state = lock.lock();
     if state.error.is_none() {
@@ -1089,7 +1100,7 @@ impl GlobMatchingProcessor {
     Self { shared_state, reader_threads }
   }
 
-  pub fn run(&mut self) -> Result<GlobOutput> {
+  pub fn run(&mut self) -> Result<GlobOutput, GlobError> {
     let mut output = GlobOutput::default();
     // the sizes and indexes of the large files
     let mut large_files = Vec::new();
@@ -1149,7 +1160,7 @@ impl GlobMatchingProcessor {
     self.reader_threads.ensure_started(pending_dir_count);
   }
 
-  fn get_next_entries(&self) -> Result<Option<Vec<Vec<DirEntries>>>> {
+  fn get_next_entries(&self) -> Result<Option<Vec<Vec<DirEntries>>>, GlobError> {
     let (lock, cvar) = &self.shared_state.inner;
     let mut state = lock.lock();
     loop {
@@ -1180,7 +1191,7 @@ struct SharedStateInternal {
   /// Number of reader threads currently reading directories.
   reading_count: usize,
   /// The first error encountered by a reader thread, if any.
-  error: Option<Error>,
+  error: Option<GlobError>,
   /// Set once the walk is complete (or aborted) so reader threads stop.
   shutdown: bool,
 }
@@ -1943,7 +1954,7 @@ mod test {
     )
     .err()
     .unwrap();
-    assert_eq!(err_message.to_string(), "Error reading dir '/': FAILURE");
+    assert_eq!(dprint_core::plugins::error_to_string(&err_message), "Error reading dir '/': FAILURE");
   }
 
   #[tokio::test]

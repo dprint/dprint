@@ -1,4 +1,3 @@
-use anyhow::Result;
 use indexmap::IndexMap;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -8,6 +7,7 @@ use std::path::PathBuf;
 use crate::patterns::ConfigPatternBases;
 use crate::patterns::OrderedPatternsMatcher;
 use crate::resolution::PluginWithConfig;
+use crate::utils::GlobMatcherError;
 use crate::utils::get_lowercase_file_extension;
 use crate::utils::get_lowercase_file_name;
 use crate::utils::get_shebang_line;
@@ -45,7 +45,7 @@ impl PluginNameResolutionMaps {
     plugins: impl Iterator<Item = &'a PluginWithConfig>,
     config_bases: ConfigPatternBases,
     shebangs: Option<&IndexMap<String, String>>,
-  ) -> Result<Self> {
+  ) -> Result<Self, GlobMatcherError> {
     let mut plugin_name_maps = PluginNameResolutionMaps::default();
     if let Some(shebangs) = shebangs {
       plugin_name_maps.shebang_to_extension = shebangs.iter().map(|(shebang, extension)| (shebang.clone(), extension.clone())).collect();
@@ -393,7 +393,10 @@ fn map_contains(map: &HashMap<String, Vec<usize>>, key: &str, index: usize) -> b
   map.get(key).is_some_and(|indexes| indexes.contains(&index))
 }
 
-fn get_plugin_association_glob_matcher(plugin: &PluginWithConfig, config_bases: ConfigPatternBases) -> Result<Option<OrderedPatternsMatcher>> {
+fn get_plugin_association_glob_matcher(
+  plugin: &PluginWithConfig,
+  config_bases: ConfigPatternBases,
+) -> Result<Option<OrderedPatternsMatcher>, GlobMatcherError> {
   match plugin.associations.as_deref() {
     Some(associations) => Ok(Some(OrderedPatternsMatcher::new(associations, config_bases)?)),
     None => Ok(None),

@@ -3,8 +3,6 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
-use anyhow::Result;
-
 use crate::arg_parser::FilePatternArgs;
 use crate::configuration::ResolvedConfig;
 use crate::environment::CanonicalizedPathBuf;
@@ -13,6 +11,7 @@ use crate::utils::ExcludeMatchDetail;
 use crate::utils::GitIgnoreTree;
 use crate::utils::GitIgnoreTreeOptions;
 use crate::utils::GlobMatcher;
+use crate::utils::GlobMatcherError;
 use crate::utils::GlobMatcherOptions;
 use crate::utils::GlobMatchesDetail;
 use crate::utils::GlobPattern;
@@ -46,7 +45,7 @@ pub struct FileMatcher<TEnvironment: Environment> {
 }
 
 impl<TEnvironment: Environment> FileMatcher<TEnvironment> {
-  pub fn new(environment: TEnvironment, opts: FileMatcherOptions) -> Result<Self> {
+  pub fn new(environment: TEnvironment, opts: FileMatcherOptions) -> Result<Self, GlobMatcherError> {
     let FileMatcherOptions {
       config,
       args,
@@ -152,7 +151,7 @@ pub struct OrderedPatternsMatcher {
 }
 
 impl OrderedPatternsMatcher {
-  pub fn new(patterns: &[String], config_bases: ConfigPatternBases) -> Result<Self> {
+  pub fn new(patterns: &[String], config_bases: ConfigPatternBases) -> Result<Self, GlobMatcherError> {
     let matcher = GlobMatcher::new(
       GlobPatterns {
         config_includes_from_plugins: false,

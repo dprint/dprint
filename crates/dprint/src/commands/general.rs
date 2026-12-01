@@ -1,7 +1,9 @@
 use std::rc::Rc;
 
-use anyhow::Result;
+use dprint_core::plugins::FormatError;
+use dprint_core::plugins::error_to_string;
 use serde::Serialize;
+use thiserror::Error;
 
 use crate::arg_parser::CliArgParserKind;
 use crate::arg_parser::CliArgs;
@@ -12,17 +14,36 @@ use crate::commands::process_plugin_approval::allow_process_plugins_of_scopes_in
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
 use crate::plugins::PluginResolver;
+use crate::resolution::ResolvePluginsError;
 use crate::resolution::ResolvePluginsScopeAndPathsOptions;
+use crate::resolution::ResolveScopeAndPathsError;
+use crate::resolution::ValidateScopeError;
 use crate::resolution::get_plugins_scope_from_args;
 use crate::resolution::resolve_plugins_scope_and_paths;
 use crate::utils::PathSource;
 use crate::utils::get_table_text;
 use crate::utils::is_out_of_date;
 
-pub fn output_version<TEnvironment: Environment>(environment: &TEnvironment) -> Result<()> {
-  log_stdout_info!(environment, "{} {}", env!("CARGO_PKG_NAME"), environment.cli_version());
+#[derive(Debug, Error)]
+pub enum OutputLicenseError {
+  #[error(transparent)]
+  ResolvePlugins(#[from] ResolvePluginsError),
+  #[error(transparent)]
+  Format(#[from] FormatError),
+}
 
-  Ok(())
+#[derive(Debug, Error)]
+pub enum IncrementalStateError {
+  #[error(transparent)]
+  ResolveScopeAndPaths(#[from] ResolveScopeAndPathsError),
+  #[error(transparent)]
+  ValidateScope(#[from] ValidateScopeError),
+  #[error(transparent)]
+  Serialize(#[from] serde_json::Error),
+}
+
+pub fn output_version<TEnvironment: Environment>(environment: &TEnvironment) {
+  log_stdout_info!(environment, "{} {}", env!("CARGO_PKG_NAME"), environment.cli_version());
 }
 
 pub async fn output_help<TEnvironment: Environment>(
@@ -30,7 +51,7 @@ pub async fn output_help<TEnvironment: Environment>(
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
   help_text: &str,
-) -> Result<()> {
+) {
   // log the cli's help first
   log_stdout_info!(environment, help_text);
 
@@ -53,7 +74,7 @@ pub async fn output_help<TEnvironment: Environment>(
       }
     }
     Err(err) => {
-      log_warn!(environment, "Failed resolving the plugins. {:#}", err);
+      log_warn!(environment, "Failed resolving the plugins. {}", error_to_string(&err));
     }
   }
 
@@ -65,17 +86,15 @@ pub async fn output_help<TEnvironment: Environment>(
       environment.cli_version(),
     );
   }
-
-  Ok(())
 }
 
 pub async fn output_license<TEnvironment: Environment>(
   args: &CliArgs,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> Result<()> {
+) -> Result<(), OutputLicenseError> {
   log_stdout_info!(environment, "==== DPRINT CLI LICENSE ====");
-  log_stdout_info!(environment, std::str::from_utf8(include_bytes!("../../LICENSE"))?);
+  log_stdout_info!(environment, include_str!("../../LICENSE"));
 
   // now check for the plugins
   for plugin in get_plugins_scope_from_args(args, environment, plugin_resolver).await?.plugins.values() {
@@ -87,7 +106,7 @@ pub async fn output_license<TEnvironment: Environment>(
   Ok(())
 }
 
-pub fn clear_cache(environment: &impl Environment) -> Result<()> {
+pub fn clear_cache(environment: &impl Environment) -> std::io::Result<()> {
   let cache_dir = environment.get_cache_dir();
   // the language servers use the cache (ex. their plugins and session files),
   // so they're stopped and an editor starts them again with nothing from before
@@ -124,7 +143,11 @@ fn remove_cache_dir_killing_processes(environment: &impl Environment, cache_dir:
     match environment.remove_dir_all(cache_dir) {
       Ok(()) => return Ok(()),
       Err(e) => {
-        log_debug!(environment, "Failed deleting cache directory. Killing running processes and retrying. {:#}", e);
+        log_debug!(
+          environment,
+          "Failed deleting cache directory. Killing running processes and retrying. {}",
+          error_to_string(&e)
+        );
         err = e;
         environment.kill_processes_using_dir(cache_dir);
       }
@@ -138,7 +161,7 @@ pub async fn output_file_paths<TEnvironment: Environment>(
   args: &CliArgs,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> Result<()> {
+) -> Result<(), ResolveScopeAndPathsError> {
   let scopes = resolve_plugins_scope_and_paths(
     args,
     &cmd.patterns,
@@ -170,7 +193,7 @@ pub async fn incremental_state<TEnvironment: Environment>(
   args: &CliArgs,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> Result<()> {
+) -> Result<(), IncrementalStateError> {
   #[derive(Serialize)]
   #[serde(rename_all = "camelCase")]
   struct IncrementalState {
@@ -235,14 +258,12 @@ pub async fn incremental_state<TEnvironment: Environment>(
   Ok(())
 }
 
-pub fn completions<TEnvironment: Environment>(shell: clap_complete::Shell, environment: &TEnvironment) -> Result<()> {
+pub fn completions<TEnvironment: Environment>(shell: clap_complete::Shell, environment: &TEnvironment) {
   let mut cmd = create_cli_parser(CliArgParserKind::ForCompletions);
 
   let mut buffer = Vec::new();
   clap_complete::generate(shell, &mut cmd, "dprint", &mut buffer);
   environment.log_machine_readable(&buffer);
-
-  Ok(())
 }
 
 /// Displays a config source relative to the cwd so the output is the same

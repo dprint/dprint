@@ -1,9 +1,9 @@
-use anyhow::Result;
 use dprint_core::async_runtime::async_trait;
 use dprint_core::configuration::ConfigurationDiagnostic;
 use dprint_core::plugins::CheckConfigUpdatesMessage;
 use dprint_core::plugins::ConfigChange;
 use dprint_core::plugins::FileMatchingInfo;
+use dprint_core::plugins::FormatError;
 use dprint_core::plugins::FormatResult;
 use parking_lot::Mutex;
 use std::path::PathBuf;
@@ -88,12 +88,12 @@ impl<TEnvironment: Environment> Plugin for ProcessPlugin<TEnvironment> {
     true
   }
 
-  async fn initialize(&self) -> Result<Rc<dyn InitializedPlugin>> {
+  async fn initialize(&self) -> Result<Rc<dyn InitializedPlugin>, FormatError> {
     let start_instant = Instant::now();
     let plugin_name = &self.info().name;
     log_debug!(self.environment, "Creating instance of {}", plugin_name);
     let communicator = InitializedProcessPluginCommunicator::new(plugin_name.to_string(), self.executable_file_path.clone(), self.environment.clone()).await?;
-    let process_plugin = InitializedProcessPlugin::new(communicator)?;
+    let process_plugin = InitializedProcessPlugin::new(communicator);
 
     let result: Rc<dyn InitializedPlugin> = Rc::new(process_plugin);
     log_debug!(
@@ -111,32 +111,32 @@ pub struct InitializedProcessPlugin<TEnvironment: Environment> {
 }
 
 impl<TEnvironment: Environment> InitializedProcessPlugin<TEnvironment> {
-  pub fn new(communicator: InitializedProcessPluginCommunicator<TEnvironment>) -> Result<Self> {
-    Ok(Self {
+  pub fn new(communicator: InitializedProcessPluginCommunicator<TEnvironment>) -> Self {
+    Self {
       communicator: Rc::new(communicator),
-    })
+    }
   }
 }
 
 #[async_trait(?Send)]
 impl<TEnvironment: Environment> InitializedPlugin for InitializedProcessPlugin<TEnvironment> {
-  async fn license_text(&self) -> Result<String> {
+  async fn license_text(&self) -> Result<String, FormatError> {
     self.communicator.get_license_text().await
   }
 
-  async fn resolved_config(&self, config: Arc<FormatConfig>) -> Result<String> {
+  async fn resolved_config(&self, config: Arc<FormatConfig>) -> Result<String, FormatError> {
     self.communicator.get_resolved_config(&config).await
   }
 
-  async fn file_matching_info(&self, config: Arc<FormatConfig>) -> Result<FileMatchingInfo> {
+  async fn file_matching_info(&self, config: Arc<FormatConfig>) -> Result<FileMatchingInfo, FormatError> {
     self.communicator.get_file_matching_info(&config).await
   }
 
-  async fn config_diagnostics(&self, config: Arc<FormatConfig>) -> Result<Vec<ConfigurationDiagnostic>> {
+  async fn config_diagnostics(&self, config: Arc<FormatConfig>) -> Result<Vec<ConfigurationDiagnostic>, FormatError> {
     self.communicator.get_config_diagnostics(&config).await
   }
 
-  async fn check_config_updates(&self, message: CheckConfigUpdatesMessage) -> Result<Vec<ConfigChange>> {
+  async fn check_config_updates(&self, message: CheckConfigUpdatesMessage) -> Result<Vec<ConfigChange>, FormatError> {
     self.communicator.check_config_updates(&message).await
   }
 

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use anyhow::Result;
 use dprint_core::configuration::ConfigurationDiagnostic;
+use dprint_core::plugins::FormatError;
 use thiserror::Error;
 
 use super::FormatConfig;
@@ -35,7 +35,7 @@ pub async fn output_plugin_config_diagnostics<TEnvironment: Environment>(
   plugin: &dyn InitializedPlugin,
   format_config: Arc<FormatConfig>,
   environment: &TEnvironment,
-) -> Result<Result<(), OutputPluginConfigDiagnosticsError>> {
+) -> Result<Result<(), OutputPluginConfigDiagnosticsError>, FormatError> {
   let mut diagnostics = Vec::new();
 
   for diagnostic in plugin.config_diagnostics(format_config).await? {

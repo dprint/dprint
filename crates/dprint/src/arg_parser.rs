@@ -1,8 +1,6 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-use anyhow::Result;
-use anyhow::bail;
 use clap::ArgMatches;
 use thiserror::Error;
 
@@ -13,6 +11,8 @@ use crate::incremental::IncrementalMode;
 use crate::plugins::AutoInstall;
 use crate::utils::LogLevel;
 use crate::utils::MinimumDependencyAgeArg;
+use crate::utils::ParseMinimumDependencyAgeError;
+use crate::utils::ReadStdInError;
 use crate::utils::StdInReader;
 
 #[derive(Debug, Clone, Copy)]
@@ -510,19 +510,41 @@ impl FilePatternArgs {
 }
 
 #[derive(Debug, Error)]
-#[error(transparent)]
-pub struct ParseArgsError(#[from] anyhow::Error);
+pub enum ParseArgsError {
+  #[error(transparent)]
+  Clap(#[from] clap::Error),
+  #[error(transparent)]
+  ReadStdIn(#[from] ReadStdInError),
+  #[error(transparent)]
+  ParseMinimumDependencyAge(#[from] ParseMinimumDependencyAgeError),
+  #[error(
+    "Cannot specify --plugins when providing plugins to add with the install sub command. Run `dprint add <plugins>` to add them to the config file or `dprint install --plugins <urls/files>` to only install plugins."
+  )]
+  PluginsWithInstallAdd,
+  #[error("A file path can't be specified in --lines when formatting stdin (got '{path}'). Use --lines <first>-<last> instead.")]
+  FilePathInStdinLines { path: String },
+  #[error("{plugin} was specified as a plugin, but it doesn't look like one. Plugins must have a .wasm or .json extension, or be an npm: specifier.")]
+  InvalidPluginArg { plugin: String },
+  #[error(
+    "{plugin} was specified as a plugin, but it doesn't look like one. Plugins must have a .wasm or .json extension, or be an npm: specifier.\n\nMaybe you meant to add two dashes after the plugins?\n  --plugins {plugins_before} -- [files/directories/patterns]..."
+  )]
+  InvalidPluginArgWithHint { plugin: String, plugins_before: String },
+}
 
 pub fn parse_args<TStdInReader: StdInReader>(
   args: Vec<String>,
   std_in_reader: TStdInReader,
   env_settings: Arc<EnvSettings>,
 ) -> Result<CliArgs, ParseArgsError> {
-  inner_parse_args(args, std_in_reader, env_settings).map_err(ParseArgsError)
+  inner_parse_args(args, std_in_reader, env_settings)
 }
 
-fn inner_parse_args<TStdInReader: StdInReader>(args: Vec<String>, std_in_reader: TStdInReader, env_settings: Arc<EnvSettings>) -> Result<CliArgs> {
-  fn parse_init(matches: &ArgMatches) -> Result<ConfigSubCommand> {
+fn inner_parse_args<TStdInReader: StdInReader>(
+  args: Vec<String>,
+  std_in_reader: TStdInReader,
+  env_settings: Arc<EnvSettings>,
+) -> Result<CliArgs, ParseArgsError> {
+  fn parse_init(matches: &ArgMatches) -> Result<ConfigSubCommand, ParseArgsError> {
     Ok(ConfigSubCommand::Init {
       global: matches.get_flag("global"),
       yes: matches.get_flag("yes"),
@@ -531,7 +553,7 @@ fn inner_parse_args<TStdInReader: StdInReader>(args: Vec<String>, std_in_reader:
     })
   }
 
-  fn parse_add(matches: &ArgMatches, install: Option<InstallSubCommand>) -> Result<ConfigSubCommand> {
+  fn parse_add(matches: &ArgMatches, install: Option<InstallSubCommand>) -> Result<ConfigSubCommand, ParseArgsError> {
     let names = matches
       .get_many::<String>("url-or-plugin-name")
       .map(|v| v.cloned().collect())
@@ -552,7 +574,7 @@ fn inner_parse_args<TStdInReader: StdInReader>(args: Vec<String>, std_in_reader:
   }
 
   /// Parses `install`, which acts like `add` when provided plugins.
-  fn parse_install(matches: &ArgMatches) -> Result<ConfigSubCommand> {
+  fn parse_install(matches: &ArgMatches) -> Result<ConfigSubCommand, ParseArgsError> {
     let install = InstallSubCommand {
       recursive: matches.get_flag("recursive"),
     };
@@ -565,7 +587,7 @@ fn inner_parse_args<TStdInReader: StdInReader>(args: Vec<String>, std_in_reader:
 
   /// Parses `--minimum-dependency-age`. `None` leaves the age to any
   /// `min-release-age` an .npmrc sets.
-  fn parse_minimum_dependency_age(matches: &ArgMatches) -> Result<Option<MinimumDependencyAgeArg>> {
+  fn parse_minimum_dependency_age(matches: &ArgMatches) -> Result<Option<MinimumDependencyAgeArg>, ParseMinimumDependencyAgeError> {
     match matches.get_one::<String>("minimum-dependency-age") {
       Some(text) => Ok(Some(MinimumDependencyAgeArg::from_str(text)?)),
       None => Ok(None),
@@ -745,9 +767,7 @@ fn inner_parse_args<TStdInReader: StdInReader>(args: Vec<String>, std_in_reader:
   let is_add_and_install = matches!(sub_command, SubCommand::Config(ConfigSubCommand::Add { install: Some(_), .. }));
   if is_add_and_install && !plugins.is_empty() {
     // the --plugins would be installed instead of the plugins being added
-    bail!(
-      "Cannot specify --plugins when providing plugins to add with the install sub command. Run `dprint add <plugins>` to add them to the config file or `dprint install --plugins <urls/files>` to only install plugins."
-    );
+    return Err(ParseArgsError::PluginsWithInstallAdd);
   }
 
   Ok(CliArgs {
@@ -775,7 +795,7 @@ fn inner_parse_args<TStdInReader: StdInReader>(args: Vec<String>, std_in_reader:
   })
 }
 
-fn parse_file_patterns<TStdInReader: StdInReader>(matches: &ArgMatches, std_in_reader: &TStdInReader) -> Result<FilePatternArgs> {
+fn parse_file_patterns<TStdInReader: StdInReader>(matches: &ArgMatches, std_in_reader: &TStdInReader) -> Result<FilePatternArgs, ParseArgsError> {
   let plugins = maybe_values_to_vec(matches.get_many("plugins"));
   // these two are mutually exclusive, so only one of them provides the patterns
   let file_patterns = if matches.get_flag("stdin-files") {
@@ -837,14 +857,11 @@ fn parse_fmt_line_ranges(matches: &ArgMatches, patterns: &mut FilePatternArgs) -
   line_ranges
 }
 
-fn parse_stdin_fmt_line_ranges(matches: &ArgMatches) -> Result<Vec<LineRange>> {
+fn parse_stdin_fmt_line_ranges(matches: &ArgMatches) -> Result<Vec<LineRange>, ParseArgsError> {
   let mut result = Vec::new();
   for file_line_ranges in parse_line_ranges(matches) {
     if let Some(path) = file_line_ranges.path {
-      bail!(
-        "A file path can't be specified in --lines when formatting stdin (got '{}'). Use --lines <first>-<last> instead.",
-        path
-      );
+      return Err(ParseArgsError::FilePathInStdinLines { path });
     }
     result.extend(file_line_ranges.ranges);
   }
@@ -878,21 +895,16 @@ fn values_to_vec(values: clap::parser::ValuesRef<String>) -> Vec<String> {
 
 /// Users have accidentally specified: dprint fmt --plugins <url1> <url2> -- <file-path>
 /// But it should be: dprint fmt --plugins <url1> <url2> -- <file-path>
-fn validate_plugin_args_when_no_files(plugins: &[String]) -> Result<()> {
+fn validate_plugin_args_when_no_files(plugins: &[String]) -> Result<(), ParseArgsError> {
   for (i, plugin) in plugins.iter().enumerate() {
     if !looks_like_plugin(plugin) {
-      let start_message = format!(
-        "{} was specified as a plugin, but it doesn't look like one. Plugins must have a .wasm or .json extension, or be an npm: specifier.",
-        plugin
-      );
       if i == 0 {
-        bail!("{}", start_message);
+        return Err(ParseArgsError::InvalidPluginArg { plugin: plugin.clone() });
       } else {
-        bail!(
-          "{}\n\nMaybe you meant to add two dashes after the plugins?\n  --plugins {} -- [files/directories/patterns]...",
-          start_message,
-          plugins[..i].join(" "),
-        )
+        return Err(ParseArgsError::InvalidPluginArgWithHint {
+          plugin: plugin.clone(),
+          plugins_before: plugins[..i].join(" "),
+        });
       }
     }
   }

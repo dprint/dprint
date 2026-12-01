@@ -1,9 +1,8 @@
 use std::path::Path;
 use std::path::PathBuf;
 
-use anyhow::Result;
-
 use crate::configuration::EditorState;
+use crate::configuration::EditorStateError;
 use crate::configuration::read_editor_state;
 use crate::configuration::update_editor_state;
 use crate::environment::Environment;
@@ -54,7 +53,10 @@ pub fn is_no_config_notification_dismissed(environment: &impl Environment, works
 
 /// Stores that the user dismissed the notification. A server can't update the
 /// editor's settings, so this is stored in the cache directory instead.
-pub async fn dismiss_no_config_notification<TEnvironment: Environment>(environment: &TEnvironment, dismissal: NoConfigNotificationDismissal) -> Result<()> {
+pub async fn dismiss_no_config_notification<TEnvironment: Environment>(
+  environment: &TEnvironment,
+  dismissal: NoConfigNotificationDismissal,
+) -> Result<(), EditorStateError> {
   update_editor_state(environment, |state| add_dismissal(state, dismissal)).await
 }
 
@@ -83,7 +85,7 @@ mod test {
   use crate::configuration::update_editor_state_without_lock;
   use crate::environment::TestEnvironment;
 
-  fn store_dismissal(environment: &TestEnvironment, dismissal: NoConfigNotificationDismissal) -> Result<()> {
+  fn store_dismissal(environment: &TestEnvironment, dismissal: NoConfigNotificationDismissal) -> Result<(), EditorStateError> {
     update_editor_state_without_lock(environment, |state| add_dismissal(state, dismissal))
   }
 
