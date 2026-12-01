@@ -28,6 +28,8 @@ const MAX_PACKUMENT_SIZE: usize = 10 * 1024 * 1024;
 const MAX_TARBALL_SIZE: usize = 100 * 1024 * 1024;
 const MAX_UNPACKED_SIZE: u64 = 256 * 1024 * 1024;
 
+const REPOSITORY_URL: &str = "git+https://github.com/dprint/dprint.git";
+
 /// A version of an npm package that has a dprint executable.
 pub struct NpmExecutablePackage {
   name: String,
@@ -81,6 +83,7 @@ impl NpmExecutablePackage {
 
   /// Downloads the package and gets the file at the path in it.
   pub async fn download_file(&self, path: &str, environment: &impl Environment) -> Result<Vec<u8>> {
+    self.ensure_has_provenance()?;
     let integrity = self.integrity()?;
     let tarball_url = Url::parse(&get_tarball_url_from_packument(&self.packument, &self.version, &self.name)?)
       .with_context(|| format!("Failed to parse tarball URL of {}", self.display()))?;
@@ -94,6 +97,34 @@ impl NpmExecutablePackage {
       bail!("The integrity of the tarball of {} did not match the registry's.", self.display());
     }
     read_tarball_file(&tarball.content, path, MAX_UNPACKED_SIZE)
+  }
+
+  /// Errors when the registry doesn't say the version was published with
+  /// provenance from dprint's repository.
+  ///
+  /// This trusts the registry. It's for preventing a version that wasn't published
+  /// from the CI (ex. with a stolen npm token) rather than a malicious registry.
+  fn ensure_has_provenance(&self) -> Result<()> {
+    let provenance = self.manifest().pointer("/dist/attestations/provenance");
+    // don't check what it says because that changes with the version of the format
+    if !provenance.is_some_and(|value| value.is_object()) {
+      bail!(
+        "Refusing to install {} because the registry ({}) does not say it was published with provenance.",
+        self.display(),
+        self.packument_url.host_str().unwrap_or_default(),
+      );
+    }
+    // IMPORTANT: Anyone's CI can publish with provenance, but npm only accepts it
+    // when it's from the repository in the package.json.
+    let repository = self.manifest().pointer("/repository/url").and_then(|value| value.as_str());
+    if repository != Some(REPOSITORY_URL) {
+      bail!(
+        "Refusing to install {} because it was published from an unexpected repository: {:?}",
+        self.display(),
+        repository.unwrap_or_default(),
+      );
+    }
+    Ok(())
   }
 
   fn integrity(&self) -> Result<Vec<u8>> {
@@ -174,6 +205,41 @@ mod test {
   }
 
   #[test]
+  fn errors_without_provenance() {
+    let expected = "Refusing to install @dprint/test-x64@1.0.0 because the registry (registry.npmjs.org) does not say it was published with provenance.";
+    let edits: [fn(&mut Value); 4] = [
+      |dist| _ = dist.as_object_mut().unwrap().remove("attestations"),
+      |dist| dist["attestations"] = json!({}),
+      |dist| dist["attestations"]["provenance"] = Value::Null,
+      |dist| dist["attestations"]["provenance"] = json!(false),
+    ];
+    for edit in edits {
+      let environment = TestEnvironment::new();
+      let err = download(&environment, |manifest| edit(&mut manifest["dist"])).unwrap_err();
+      assert_eq!(err.to_string(), expected);
+      // nothing is downloaded
+      assert_eq!(environment.remote_file_request_count(TARBALL_URL), 0);
+    }
+  }
+
+  #[test]
+  fn errors_for_other_repository() {
+    for repository in [
+      json!({ "url": "git+https://github.com/other/dprint.git" }),
+      json!({ "url": "git+https://github.com/dprint/dprint.git.example.com" }),
+      json!({}),
+      json!("dprint/dprint"),
+      Value::Null,
+    ] {
+      let environment = TestEnvironment::new();
+      let err = download(&environment, |manifest| manifest["repository"] = repository.clone()).unwrap_err();
+      assert!(err.to_string().contains("published from an unexpected repository"), "{}", err);
+      // nothing is downloaded
+      assert_eq!(environment.remote_file_request_count(TARBALL_URL), 0);
+    }
+  }
+
+  #[test]
   fn errors_for_integrity() {
     let other = format!("sha512-{}", BASE64_STANDARD.encode(Sha512::digest(b"other")));
     for (value, expected) in [
@@ -243,9 +309,11 @@ mod test {
   fn download(environment: &TestEnvironment, edit: impl FnOnce(&mut Value)) -> Result<Vec<u8>> {
     let tarball = create_test_npm_tarball(&[("package/package.json", b"{}"), (FILE_PATH, b"exe")]);
     let mut manifest = json!({
+      "repository": { "type": "git", "url": REPOSITORY_URL },
       "dist": {
         "tarball": TARBALL_URL,
         "integrity": format!("sha512-{}", BASE64_STANDARD.encode(Sha512::digest(&tarball))),
+        "attestations": { "provenance": { "predicateType": "https://slsa.dev/provenance/v1" } },
       },
     });
     edit(&mut manifest);

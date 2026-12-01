@@ -18,8 +18,6 @@ See [Install](/install) and [Setup](/setup).
 
 In versions >= 0.30, you can upgrade to the latest version by running `dprint upgrade`.
 
-Starting in version 0.66, this downloads from npm using the registry and `min-release-age` in your `~/.npmrc` (a project's `.npmrc` is ignored), or the registry in the `NPM_CONFIG_REGISTRY` environment variable. Use `--minimum-dependency-age=0` to ignore the minimum age. It only upgrades to newer versions.
-
 ## Help
 
 The information outlined here will only be for the latest version, so `dprint help` or `dprint help <SUBCOMMAND>` (ex. `dprint help fmt`) will output information on how to use the CLI and give more detail about some of the flags not mentioned here.
