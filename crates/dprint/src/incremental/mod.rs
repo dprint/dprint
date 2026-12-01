@@ -55,8 +55,9 @@ pub fn get_incremental_file<TEnvironment: Environment>(
 ///
 /// This is in the `node_modules/.cache/dprint` folder of the nearest
 /// `node_modules` (see `find_node_modules_parent_dir`), so the file lives with
-/// the project and is cleaned up along with it. Otherwise, it's stored in the
-/// cache directory with a name based on the root directory.
+/// the project and is cleaned up along with it. Otherwise, or when disabled via
+/// the `DPRINT_NODE_MODULES_CACHE` environment variable, it's stored in the cache
+/// directory with a name based on the root directory.
 fn get_incremental_file_path<TEnvironment: Environment>(
   base_path: &CanonicalizedPathBuf,
   use_file_stats: bool,
@@ -83,6 +84,9 @@ fn get_node_modules_incremental_file_path<TEnvironment: Environment>(
   suffix: &str,
   environment: &TEnvironment,
 ) -> Option<CanonicalizedPathBuf> {
+  if !is_node_modules_cache_enabled(environment) {
+    return None;
+  }
   let node_modules_parent_dir = find_node_modules_parent_dir(base_path, environment)?;
   let relative_path = base_path.strip_prefix(&node_modules_parent_dir).ok()?;
   // use forward slashes so the hash is the same on every system
@@ -107,6 +111,16 @@ fn get_node_modules_incremental_file_path<TEnvironment: Environment>(
       None
     }
   }
+}
+
+/// Storing in `node_modules` is opted out of by setting the
+/// `DPRINT_NODE_MODULES_CACHE` environment variable to `0` or `false`.
+fn is_node_modules_cache_enabled(environment: &impl Environment) -> bool {
+  !environment.env_var("DPRINT_NODE_MODULES_CACHE").is_some_and(|value| {
+    let value = value.to_string_lossy();
+    let value = value.trim();
+    value == "0" || value.eq_ignore_ascii_case("false")
+  })
 }
 
 /// Finds the nearest of the root directory and its ancestors that has a

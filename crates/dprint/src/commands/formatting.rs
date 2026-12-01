@@ -5612,6 +5612,41 @@ text2"
   }
 
   #[test]
+  fn should_not_store_incremental_file_in_node_modules_when_disabled() {
+    let cases = [
+      (Some("0"), false),
+      (Some("false"), false),
+      (Some(" FALSE "), false),
+      (Some("1"), true),
+      (Some("true"), true),
+      (Some(""), true),
+      (None, true),
+    ];
+    for (value, uses_node_modules) in cases {
+      let environment = TestEnvironmentBuilder::with_remote_wasm_plugin()
+        .with_default_config(|c| {
+          c.add_remote_wasm_plugin();
+        })
+        .write_file("/file1.txt", "text1_formatted")
+        .initialize()
+        .build();
+      environment.mk_dir_all("/node_modules").unwrap();
+      environment.set_env_var("DPRINT_NODE_MODULES_CACHE", value);
+      let cache_incremental_dir = environment.get_cache_dir().join_panic_relative("incremental");
+
+      run_test_cli(vec!["check"], &environment).unwrap();
+      assert_eq!(environment.path_exists("/node_modules/.cache"), uses_node_modules, "{:?}", value);
+      assert_eq!(environment.path_exists(&cache_incremental_dir), !uses_node_modules, "{:?}", value);
+
+      // the stored incremental file is used on the next run
+      environment.clear_logs();
+      run_test_cli(vec!["check", "--log-level=debug"], &environment).unwrap();
+      let messages = environment.take_stderr_messages();
+      assert!(messages.iter().any(|msg| msg.contains("No change: /file1.txt")), "{:?} {:?}", value, messages);
+    }
+  }
+
+  #[test]
   fn should_not_use_file_stats_on_ci() {
     let environment = TestEnvironmentBuilder::with_remote_wasm_plugin()
       .with_default_config(|c| {

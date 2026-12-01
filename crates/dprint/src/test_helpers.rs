@@ -387,6 +387,9 @@ ENVIRONMENT VARIABLES:
                        discovering files (ex. DPRINT_GLOB_READ_THREADS=8).
   DPRINT_CACHE_DIR     Directory to store the dprint cache. Note that this
                        directory may be periodically deleted by the CLI.
+  DPRINT_NODE_MODULES_CACHE
+                       Set to "0" to store the incremental cache in the dprint
+                       cache directory instead of in the node_modules folder.
   DPRINT_CONFIG_DIR    Global config directory to store a global dprint.json file.
                        Defaults to the dprint sub folder in the system configuration
                        directory.
