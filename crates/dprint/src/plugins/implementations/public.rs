@@ -12,6 +12,7 @@ use crate::plugins::PluginCacheItem;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::ReceivedPluginInfo;
 use crate::plugins::unusable_plugin_error;
+use crate::utils::Downloader;
 use crate::utils::PathSource;
 use crate::utils::PluginKind;
 
@@ -46,7 +47,8 @@ pub struct SetupPluginOptions<'a> {
   pub dest: &'a SetupPluginDest,
 }
 
-pub async fn setup_plugin<TEnvironment: Environment>(options: SetupPluginOptions<'_>, environment: &TEnvironment) -> Result<SetupPluginResult> {
+pub async fn setup_plugin<TEnvironment: Environment>(options: SetupPluginOptions<'_>, downloader: &Downloader<TEnvironment>) -> Result<SetupPluginResult> {
+  let environment = downloader.environment();
   let SetupPluginOptions {
     resolved_source,
     file_bytes,
@@ -56,7 +58,7 @@ pub async fn setup_plugin<TEnvironment: Environment>(options: SetupPluginOptions
   } = options;
   match plugin_kind {
     PluginKind::Wasm => wasm::setup_wasm_plugin(resolved_source, file_bytes, &dest.wasm_file_path, environment).await,
-    PluginKind::Process => process::setup_process_plugin(resolved_source, &file_bytes, pre_resolved_executable, &dest.process_dir_path, environment).await,
+    PluginKind::Process => process::setup_process_plugin(resolved_source, &file_bytes, pre_resolved_executable, &dest.process_dir_path, downloader).await,
   }
 }
 
@@ -187,7 +189,7 @@ mod test {
   async fn should_recompile_when_cached_wasm_module_fails_to_load() {
     let environment = TestEnvironment::new();
     environment.add_remote_file("https://plugins.dprint.dev/test.wasm", WASM_PLUGIN_BYTES);
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let wasm_module_creator = WasmModuleCreator::default();
     let plugin_reference = PluginSourceReference::new_remote_from_str("https://plugins.dprint.dev/test.wasm");
 

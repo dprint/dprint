@@ -340,7 +340,7 @@ impl<'a, TEnvironment: Environment> EditorService<'a, TEnvironment> {
 
   async fn ensure_latest_config(&mut self) -> Result<Rc<ResolvedConfig>> {
     let _update_permit = self.config_semaphore.acquire().await;
-    let config = Rc::new(resolve_config_from_args(self.args, self.environment).await?);
+    let config = Rc::new(resolve_config_from_args(self.args, self.plugin_resolver.downloader()).await?);
 
     let last_config = self.plugins_scope.as_ref().and_then(|scope| scope.config.as_ref());
     let has_config_changed = last_config.is_none() || last_config.unwrap() != &config || self.plugins_scope.is_none();

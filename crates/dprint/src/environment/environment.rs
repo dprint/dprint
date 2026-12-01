@@ -1,6 +1,4 @@
 use anyhow::Result;
-use anyhow::bail;
-use std::borrow::Cow;
 use std::ffi::OsString;
 use std::io;
 use std::io::Read;
@@ -9,7 +7,6 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use url::Url;
 
 use dprint_core::async_runtime::async_trait;
 use sys_traits::BaseEnvVar;
@@ -26,6 +23,7 @@ use sys_traits::SystemTimeNow;
 use sys_traits::ThreadSleep;
 
 use crate::plugins::CompilationResult;
+use crate::utils::AllowedRequest;
 use crate::utils::BasicShowConfirmStrategy;
 use crate::utils::DownloadPolicy;
 use crate::utils::FileStat;
@@ -85,6 +83,7 @@ pub struct TestFilePermissions {
   pub readonly: bool,
 }
 
+#[derive(Clone)]
 pub struct DownloadedFile {
   pub headers: std::collections::HashMap<String, String>,
   pub content: Vec<u8>,
@@ -149,47 +148,11 @@ pub enum DownloadProxy<'a> {
 
 #[async_trait(?Send)]
 pub trait UrlDownloader {
-  /// Downloads a file without following redirects. Returns the raw response
-  /// headers and content. A redirect response will have a `location` header
-  /// and empty content.
-  async fn download_file_no_redirects(&self, url: &Url, options: DownloadOptions<'_>) -> Result<Option<DownloadedFile>>;
-
-  /// Downloads a file, following redirects, and returns `None` on 404.
-  async fn download_file<'a>(&self, url: &'a Url, options: DownloadOptions<'_>) -> Result<(Cow<'a, Url>, Option<DownloadedFile>)> {
-    let original_origin = (url.scheme().to_string(), url.host_str().map(|h| h.to_string()), url.port_or_known_default());
-    let mut current_url = Cow::Borrowed(url);
-    let mut current_options = options;
-    for _ in 0..=10 {
-      let result = match self.download_file_no_redirects(&current_url, current_options).await? {
-        Some(r) => r,
-        None => return Ok((current_url, None)),
-      };
-      if let Some(location) = result.headers.get("location") {
-        current_url = Cow::Owned(current_url.join(location)?);
-        // drop the auth on a cross-origin redirect
-        let new_origin = (
-          current_url.scheme().to_string(),
-          current_url.host_str().map(|h| h.to_string()),
-          current_url.port_or_known_default(),
-        );
-        if new_origin != original_origin {
-          current_options.auth = None;
-        }
-        continue;
-      }
-      return Ok((current_url, Some(result)));
-    }
-    bail!("Too many redirects for {}", url)
-  }
-
-  /// Downloads a file, following redirects, and errors when not found.
-  async fn download_file_err_404<'a>(&self, url: &'a Url, options: DownloadOptions<'_>) -> Result<(Cow<'a, Url>, DownloadedFile)> {
-    match self.download_file(url, options).await {
-      Ok((url, Some(value))) => Ok((url, value)),
-      Ok((url, None)) => bail!("Error downloading {} - 404 Not Found", url),
-      Err(err) => Err(err),
-    }
-  }
+  /// Sends the request without following redirects and returns `None` on 404.
+  /// A redirect response has a `location` header and empty content.
+  ///
+  /// This is for `Downloader` to use, which is what decides if it's allowed.
+  async fn send_request(&self, request: &AllowedRequest<'_>) -> Result<Option<DownloadedFile>>;
 }
 
 // use a macro here so the expression provided is only evaluated when in debug mode

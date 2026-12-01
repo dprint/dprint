@@ -10,6 +10,7 @@ use std::str;
 
 use crate::environment::Environment;
 use crate::plugins::implementations::SetupPluginResult;
+use crate::utils::Downloader;
 use crate::utils::LogLevel;
 use crate::utils::PathSource;
 use crate::utils::extract_zip;
@@ -38,13 +39,14 @@ pub async fn setup_process_plugin<TEnvironment: Environment>(
   plugin_file_bytes: &[u8],
   pre_resolved_executable: Option<crate::plugins::npm_resolution::PreResolvedProcessPluginExecutable>,
   dest_dir_path: &Path,
-  environment: &TEnvironment,
+  downloader: &Downloader<TEnvironment>,
 ) -> Result<SetupPluginResult> {
+  let environment = downloader.environment();
   if let Some(executable) = pre_resolved_executable {
     return start_communicator_and_collect_info(executable.executable_path, None, executable.version, executable.name, environment).await;
   }
 
-  let plugin_zip_bytes = get_plugin_zip_bytes(url_or_file_path, plugin_file_bytes, environment).await?;
+  let plugin_zip_bytes = get_plugin_zip_bytes(url_or_file_path, plugin_file_bytes, downloader).await?;
 
   let result = setup_from_zip(
     dest_dir_path,
@@ -195,12 +197,13 @@ struct ProcessPluginZipBytes {
 async fn get_plugin_zip_bytes<TEnvironment: Environment>(
   url_or_file_path: &PathSource,
   plugin_file_bytes: &[u8],
-  environment: &TEnvironment,
+  downloader: &Downloader<TEnvironment>,
 ) -> Result<ProcessPluginZipBytes> {
+  let environment = downloader.environment();
   let plugin_file = parse_process_plugin_file(plugin_file_bytes)?;
   let plugin_path = get_os_path(&plugin_file, environment)?;
   let plugin_zip_path = resolve_url_or_file_path_to_path_source(&plugin_path.reference, &url_or_file_path.parent(), environment)?;
-  let plugin_zip_bytes = fetch_file_or_url_bytes(&plugin_zip_path, environment).await?;
+  let plugin_zip_bytes = fetch_file_or_url_bytes(&plugin_zip_path, downloader).await?;
   if let Err(err) = verify_sha256_checksum(&plugin_zip_bytes, &plugin_path.checksum) {
     bail!(
       concat!(

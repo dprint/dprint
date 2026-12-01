@@ -12,6 +12,7 @@ use crate::environment::Environment;
 use crate::plugins::NpmExecutablePackage;
 use crate::plugins::resolve_dependency_age_cutoff;
 use crate::utils::DependencyAgeCutoff;
+use crate::utils::Downloader;
 use crate::utils::get_running_pids_by_name;
 use crate::utils::kill_process_by_id;
 
@@ -21,13 +22,14 @@ use super::replace_executable::replace_executable;
 // Update ./crates/dprint/Cargo.toml to have a version below the current
 // released one, then run `./target/debug/dprint upgrade --log-level=debug`.
 
-pub async fn upgrade<TEnvironment: Environment>(cmd: &UpgradeSubCommand, environment: &TEnvironment) -> Result<()> {
+pub async fn upgrade<TEnvironment: Environment>(cmd: &UpgradeSubCommand, downloader: &Downloader<TEnvironment>) -> Result<()> {
+  let environment = downloader.environment();
   if environment.env_var("DPRINT_IGNORE_CERTS").is_some_and(|value| !value.is_empty()) {
     bail!("Cannot upgrade when DPRINT_IGNORE_CERTS is set because what's downloaded could be from anyone. Unset it and try again.");
   }
 
   let package_name = npm_package_name(env!("TARGET")).with_context(|| format!("dprint is not released for {}. Please open an issue.", env!("TARGET")))?;
-  let package = NpmExecutablePackage::resolve_latest(package_name, environment)
+  let package = NpmExecutablePackage::resolve_latest(package_name, downloader)
     .await
     .context("Error fetching latest CLI version.")?;
   let current_version = environment.cli_version();
@@ -70,7 +72,7 @@ pub async fn upgrade<TEnvironment: Environment>(cmd: &UpgradeSubCommand, environ
   }
 
   let exe_path_in_package = if cfg!(windows) { "package/dprint.exe" } else { "package/dprint" };
-  let exe_bytes = package.download_file(exe_path_in_package, environment).await?;
+  let exe_bytes = package.download_file(exe_path_in_package, downloader).await?;
 
   if !environment.is_real() {
     // kind of hard to test this with a test environment

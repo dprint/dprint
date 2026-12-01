@@ -11,6 +11,8 @@ use crate::environment::Environment;
 use crate::plugins::PluginNpmInfo;
 use crate::plugins::ResolveNpmLatestOptions;
 use crate::plugins::ResolvedNpmPlugin;
+use crate::utils::Downloader;
+use crate::utils::FileDownloader;
 use crate::utils::PluginKind;
 
 // note: these don't derive `Eq` because `serde_json::Value` isn't `Eq`
@@ -72,8 +74,8 @@ impl InfoFilePluginInfo {
   /// Resolves this plugin's npm package from the registry, when the info file
   /// says it's distributed on npm. `None` means it isn't, so its url is what
   /// belongs in a config file.
-  pub async fn resolve_npm(&self, environment: &impl Environment, options: ResolveNpmLatestOptions) -> Option<Result<ResolvedNpmPlugin>> {
-    Some(self.npm.as_ref()?.resolve_latest(environment, self.plugin_kind(), options).await)
+  pub async fn resolve_npm(&self, downloader: &Downloader<impl Environment>, options: ResolveNpmLatestOptions) -> Option<Result<ResolvedNpmPlugin>> {
+    Some(self.npm.as_ref()?.resolve_latest(downloader, self.plugin_kind(), options).await)
   }
 
   pub fn is_wasm(&self) -> bool {
@@ -100,8 +102,8 @@ impl InfoFilePluginInfo {
 const SCHEMA_VERSION: u8 = 4;
 pub const REMOTE_INFO_URL: &str = "https://plugins.dprint.dev/info.json";
 
-pub async fn read_info_file(environment: &impl Environment) -> Result<InfoFile> {
-  let (_, info_file) = environment
+pub async fn read_info_file(downloader: &Downloader<impl Environment>) -> Result<InfoFile> {
+  let (_, info_file) = downloader
     .download_file_err_404(&Url::parse(REMOTE_INFO_URL)?, DownloadOptions::default())
     .await?;
   let info_text = String::from_utf8(info_file.content)?;
@@ -324,7 +326,7 @@ mod test {
       })
       .build();
     environment.clone().run_in_runtime(async move {
-      let info_file = read_info_file(&environment).await.unwrap();
+      let info_file = read_info_file(&Downloader::for_testing(&environment)).await.unwrap();
       assert_eq!(
         info_file,
         InfoFile {
@@ -393,7 +395,7 @@ mod test {
       })
       .build();
     environment.clone().run_in_runtime(async move {
-      let info_file = read_info_file(&environment).await.unwrap();
+      let info_file = read_info_file(&Downloader::for_testing(&environment)).await.unwrap();
       let plugin = &info_file.latest_plugins[0];
       assert_eq!(plugin.default_config, Some(serde_json::json!({ "cwd": "${configDir}" })));
       assert_eq!(
@@ -440,7 +442,7 @@ mod test {
         .as_bytes(),
     );
     environment.clone().run_in_runtime(async move {
-      let info_file = read_info_file(&environment).await.unwrap();
+      let info_file = read_info_file(&Downloader::for_testing(&environment)).await.unwrap();
       let plugins = info_file.latest_plugins;
       assert_eq!(
         plugins[0].npm,
@@ -482,7 +484,7 @@ mod test {
         .as_bytes(),
     );
     environment.clone().run_in_runtime(async move {
-      let info_file = read_info_file(&environment).await.unwrap();
+      let info_file = read_info_file(&Downloader::for_testing(&environment)).await.unwrap();
       let plugin = &info_file.latest_plugins[0];
       // a non-boolean additive is ignored rather than failing the whole info file
       assert!(!plugin.additive);
@@ -541,7 +543,7 @@ mod test {
         .as_bytes(),
     );
     environment.clone().run_in_runtime(async move {
-      let message = read_info_file(&environment).await.err().unwrap();
+      let message = read_info_file(&Downloader::for_testing(&environment)).await.err().unwrap();
       assert_eq!(
         message.to_string(),
         "Cannot handle schema version 1. Expected 4. This might mean your dprint CLI version is old and isn't able to get the latest information."
@@ -560,7 +562,7 @@ mod test {
         .as_bytes(),
     );
     environment.clone().run_in_runtime(async move {
-      let message = read_info_file(&environment).await.err().unwrap();
+      let message = read_info_file(&Downloader::for_testing(&environment)).await.err().unwrap();
       assert_eq!(message.to_string(), "Could not find plugin system schema version.");
     });
   }
@@ -569,7 +571,7 @@ mod test {
   fn should_error_when_info_file_not_exists() {
     let environment = TestEnvironment::new();
     environment.clone().run_in_runtime(async move {
-      let message = read_info_file(&environment).await.err().unwrap();
+      let message = read_info_file(&Downloader::for_testing(&environment)).await.err().unwrap();
       assert_eq!(message.to_string(), "Error downloading https://plugins.dprint.dev/info.json - 404 Not Found");
     });
   }
@@ -579,7 +581,7 @@ mod test {
     let environment = TestEnvironment::new();
     environment.add_remote_file_error("https://plugins.dprint.dev/info.json", "Some Error");
     environment.clone().run_in_runtime(async move {
-      let message = read_info_file(&environment).await.err().unwrap();
+      let message = read_info_file(&Downloader::for_testing(&environment)).await.err().unwrap();
       assert_eq!(message.to_string(), "Some Error");
     });
   }

@@ -1,5 +1,7 @@
 use crate::environment::DownloadOptions;
 use crate::environment::Environment;
+use crate::utils::Downloader;
+use crate::utils::FileDownloader;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
@@ -8,9 +10,10 @@ use url::Url;
 
 const MAX_VERSION_FILE_SIZE: usize = 64 * 1024;
 
-pub async fn is_out_of_date(environment: &impl Environment) -> Option<String> {
+pub async fn is_out_of_date(downloader: &Downloader<impl Environment>) -> Option<String> {
+  let environment = downloader.environment();
   log_debug!(environment, "Checking if CLI out of date...");
-  match latest_cli_version(environment).await {
+  match latest_cli_version(downloader).await {
     Ok(latest_version) => {
       let current_version = environment.cli_version();
       if current_version == latest_version {
@@ -30,12 +33,12 @@ pub async fn is_out_of_date(environment: &impl Environment) -> Option<String> {
 
 /// Gets the latest version, which is always a valid version and
 /// so is safe to display.
-async fn latest_cli_version(environment: &impl Environment) -> Result<String> {
+async fn latest_cli_version(downloader: &Downloader<impl Environment>) -> Result<String> {
   let options = DownloadOptions {
     max_size: Some(MAX_VERSION_FILE_SIZE),
     ..Default::default()
   };
-  let (_, file) = environment
+  let (_, file) = downloader
     .download_file_err_404(&Url::parse("https://plugins.dprint.dev/cli.json")?, options)
     .await?;
   let data: Value = serde_json::from_slice(&file.content)?;
@@ -67,7 +70,7 @@ mod test {
       .add_remote_file("https://plugins.dprint.dev/cli.json", r#"{ "version": "0.1.0" }"#)
       .build();
     environment.clone().run_in_runtime(async move {
-      assert_eq!(latest_cli_version(&environment).await.unwrap(), "0.1.0");
+      assert_eq!(latest_cli_version(&Downloader::for_testing(&environment)).await.unwrap(), "0.1.0");
     });
   }
 
@@ -107,7 +110,7 @@ mod test {
       let error = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
       let result = error.clone();
       environment.clone().run_in_runtime(async move {
-        *result.borrow_mut() = latest_cli_version(&environment).await.unwrap_err().to_string();
+        *result.borrow_mut() = latest_cli_version(&Downloader::for_testing(&environment)).await.unwrap_err().to_string();
       });
       error.take()
     };
@@ -124,7 +127,7 @@ mod test {
       .add_remote_file("https://plugins.dprint.dev/cli.json", r#"{ "version": "2.2.1" }"#)
       .build();
     environment.clone().run_in_runtime(async move {
-      assert_eq!(is_out_of_date(&environment).await, Some("2.2.1".to_string()));
+      assert_eq!(is_out_of_date(&Downloader::for_testing(&environment)).await, Some("2.2.1".to_string()));
     });
   }
 
@@ -134,7 +137,7 @@ mod test {
       .add_remote_file("https://plugins.dprint.dev/cli.json", r#"{ "version": "0.0.0" }"#)
       .build();
     environment.clone().run_in_runtime(async move {
-      assert_eq!(is_out_of_date(&environment).await, None);
+      assert_eq!(is_out_of_date(&Downloader::for_testing(&environment)).await, None);
     });
   }
 
@@ -144,7 +147,7 @@ mod test {
       .add_remote_file("https://plugins.dprint.dev/cli.json", r#"{}"#)
       .build();
     environment.clone().run_in_runtime(async move {
-      assert_eq!(is_out_of_date(&environment).await, None);
+      assert_eq!(is_out_of_date(&Downloader::for_testing(&environment)).await, None);
     });
   }
 
@@ -153,7 +156,7 @@ mod test {
     let environment = TestEnvironmentBuilder::new().build();
     environment.add_remote_file_error("https://plugins.dprint.dev/cli.json", r#"err"#);
     environment.clone().run_in_runtime(async move {
-      assert_eq!(is_out_of_date(&environment).await, None);
+      assert_eq!(is_out_of_date(&Downloader::for_testing(&environment)).await, None);
     });
   }
 }

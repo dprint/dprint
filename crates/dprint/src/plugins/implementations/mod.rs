@@ -16,6 +16,7 @@ pub use process::parse_process_plugin_file;
 
 #[cfg(test)]
 mod test {
+  use crate::utils::Downloader;
   use std::path::PathBuf;
   use std::rc::Rc;
   use std::sync::Arc;
@@ -41,10 +42,10 @@ mod test {
     environment.run_in_runtime({
       let environment = environment.clone();
       async move {
-        let plugin_cache = PluginCache::new(environment.clone());
+        let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
         let resolver = Rc::new(PluginResolver::new(environment.clone(), plugin_cache, Default::default()));
         let cli_args = CliArgs::empty();
-        let config = Rc::new(resolve_config_from_args(&cli_args, &environment).await.unwrap());
+        let config = Rc::new(resolve_config_from_args(&cli_args, &Downloader::for_testing(&environment)).await.unwrap());
         let plugins = resolver.resolve_plugins(config.plugins.clone()).await.unwrap();
         assert_eq!(
           plugins.iter().map(|p| &p.info().name).collect::<Vec<_>>(),
@@ -106,10 +107,10 @@ mod test {
     environment.run_in_runtime({
       let environment = environment.clone();
       async move {
-        let plugin_cache = PluginCache::new(environment.clone());
+        let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
         let resolver = Rc::new(PluginResolver::new(environment.clone(), plugin_cache, Default::default()));
         let cli_args = CliArgs::empty();
-        let config = Rc::new(resolve_config_from_args(&cli_args, &environment).await.unwrap());
+        let config = Rc::new(resolve_config_from_args(&cli_args, &Downloader::for_testing(&environment)).await.unwrap());
         let plugins = resolver.resolve_plugins(config.plugins.clone()).await.unwrap();
         assert_eq!(
           plugins.iter().map(|p| &p.info().name).collect::<Vec<_>>(),

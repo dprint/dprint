@@ -23,6 +23,8 @@ use crate::plugins::AutoInstallPlugins;
 use crate::plugins::not_installed_error;
 use crate::utils::AllowedHosts;
 use crate::utils::DependencyAgeCutoff;
+use crate::utils::Downloader;
+use crate::utils::FileDownloader;
 use crate::utils::MinimumDependencyAge;
 use crate::utils::MinimumDependencyAgeArg;
 use crate::utils::NoProxy;
@@ -178,7 +180,8 @@ pub struct FetchNpmLatestInfo<'a> {
 
 /// Fetches the latest version of an npm-distributed plugin (and, when needed,
 /// the SHA-256 of its tarball). Used by `dprint config update` and `dprint add`.
-pub async fn fetch_npm_latest_info(args: FetchNpmLatestInfo<'_>, environment: &impl Environment) -> Result<NpmLatestInfo> {
+pub async fn fetch_npm_latest_info(args: FetchNpmLatestInfo<'_>, downloader: &Downloader<impl Environment>) -> Result<NpmLatestInfo> {
+  let environment = downloader.environment();
   let FetchNpmLatestInfo {
     specifier,
     start_dir,
@@ -186,7 +189,7 @@ pub async fn fetch_npm_latest_info(args: FetchNpmLatestInfo<'_>, environment: &i
     minimum_dependency_age,
   } = args;
   let registry = resolve_registry_for_package(&specifier.name, start_dir, environment)?;
-  let (packument, packument_url) = fetch_packument(&specifier.name, &registry, environment).await?;
+  let (packument, packument_url) = fetch_packument(&specifier.name, &registry, downloader).await?;
   let latest_version = select_version_from_packument(&packument, &specifier.name, minimum_dependency_age, environment)?;
   warn_if_deprecated(&packument, &specifier.name, &latest_version, environment);
 
@@ -195,7 +198,7 @@ pub async fn fetch_npm_latest_info(args: FetchNpmLatestInfo<'_>, environment: &i
     let tarball_url_str = get_tarball_url_from_packument(&packument, &latest_version, &specifier.name)?;
     let tarball_url = url::Url::parse(&tarball_url_str).with_context(|| format!("Failed to parse npm tarball URL: {}", tarball_url_str))?;
     let tarball_options = registry.tarball_download_options(&packument_url, &tarball_url);
-    let (_, tarball_file) = environment
+    let (_, tarball_file) = downloader
       .download_file_err_404(&tarball_url, tarball_options)
       .await
       .with_context(|| format!("Failed to download npm tarball for {}@{}", specifier.name, latest_version))?;
@@ -216,10 +219,11 @@ pub async fn resolve_npm_latest_version(
   name: &str,
   start_dir: Option<&Path>,
   minimum_dependency_age: Option<&DependencyAgeCutoff>,
-  environment: &impl Environment,
+  downloader: &Downloader<impl Environment>,
 ) -> Result<String> {
+  let environment = downloader.environment();
   let registry = resolve_registry_for_package(name, start_dir, environment)?;
-  let (packument, _) = fetch_packument(name, &registry, environment).await?;
+  let (packument, _) = fetch_packument(name, &registry, downloader).await?;
   let version = select_version_from_packument(&packument, name, minimum_dependency_age, environment)?;
   warn_if_deprecated(&packument, name, &version, environment);
   Ok(version)
@@ -306,10 +310,10 @@ pub struct MinimumDependencyAgeError {
 /// Fetches and parses a package's packument, returning it alongside the URL it
 /// was fetched from (needed for the same-origin check when downloading the
 /// tarball).
-async fn fetch_packument(name: &str, registry: &NpmRegistryResolution, environment: &impl Environment) -> Result<(serde_json::Value, url::Url)> {
+async fn fetch_packument(name: &str, registry: &NpmRegistryResolution, downloader: &Downloader<impl Environment>) -> Result<(serde_json::Value, url::Url)> {
   let packument_url_str = get_packument_url(&registry.url, name);
   let packument_url = url::Url::parse(&packument_url_str).with_context(|| format!("Failed to parse npm packument URL: {}", packument_url_str))?;
-  let packument = fetch_packument_with_options(name, &packument_url, registry.packument_download_options(&packument_url), environment).await?;
+  let packument = fetch_packument_with_options(name, &packument_url, registry.packument_download_options(&packument_url), downloader).await?;
   Ok((packument, packument_url))
 }
 
@@ -317,9 +321,9 @@ pub async fn fetch_packument_with_options(
   name: &str,
   packument_url: &url::Url,
   options: DownloadOptions<'_>,
-  environment: &impl Environment,
+  downloader: &Downloader<impl Environment>,
 ) -> Result<serde_json::Value> {
-  let (_, packument_file) = environment
+  let (_, packument_file) = downloader
     .download_file_err_404(packument_url, options)
     .await
     .with_context(|| format!("Failed to fetch npm packument for {}", name))?;
@@ -559,7 +563,8 @@ pub struct ResolveNpmRegistryOptions<'a> {
 /// package is extracted in the npm cache (downloading it when it's not), verifies
 /// (or establishes) its tarball's checksum, reads the plugin file, and resolves
 /// the per-platform binary for process plugins.
-pub async fn resolve_npm_from_registry(options: ResolveNpmRegistryOptions<'_>, environment: &impl Environment) -> Result<NpmResolvedPlugin> {
+pub async fn resolve_npm_from_registry(options: ResolveNpmRegistryOptions<'_>, downloader: &Downloader<impl Environment>) -> Result<NpmResolvedPlugin> {
+  let environment = downloader.environment();
   let ResolveNpmRegistryOptions {
     specifier,
     checksum,
@@ -572,7 +577,7 @@ pub async fn resolve_npm_from_registry(options: ResolveNpmRegistryOptions<'_>, e
     .version
     .as_deref()
     .ok_or_else(|| anyhow::anyhow!("Cannot resolve npm plugin without a version from the registry"))?;
-  let package = ensure_npm_package_extracted(&specifier.name, version, registry, environment).await?;
+  let package = ensure_npm_package_extracted(&specifier.name, version, registry, downloader).await?;
   let tarball_sha256 = package.tarball_checksum;
 
   // verify the checksum before using anything in the package — unless we're
@@ -643,7 +648,7 @@ pub async fn resolve_npm_from_registry(options: ResolveNpmRegistryOptions<'_>, e
   // verify its checksum (same flow as the node_modules path). File/relative
   // references resolve against the extract dir via the standard setup flow.
   let pre_resolved_executable = if plugin_kind == PluginKind::Process {
-    resolve_process_plugin_executable_from_registry(&plugin_bytes, config_dir, environment).await?
+    resolve_process_plugin_executable_from_registry(&plugin_bytes, config_dir, downloader).await?
   } else {
     None
   };
@@ -667,13 +672,14 @@ pub async fn resolve_npm_from_node_modules(
   specifier: &NpmSpecifier,
   config_dir: &Path,
   auto_install: AutoInstallPlugins,
-  environment: &impl Environment,
+  downloader: &Downloader<impl Environment>,
 ) -> Result<NpmResolvedPlugin> {
+  let environment = downloader.environment();
   let package_dir = match find_package_in_node_modules(&specifier.name, config_dir, environment)? {
     Some(dir) => dir,
     // finding the version to suggest makes a network request
     None if !auto_install.allows_download(specifier.plugin_kind()) => bail!(node_modules_missing_message_without_version(specifier)),
-    None => bail!(node_modules_missing_message(specifier, Some(config_dir), environment).await),
+    None => bail!(node_modules_missing_message(specifier, Some(config_dir), downloader).await),
   };
   let plugin_path = package_dir.join(&specifier.path);
   // IMPORTANT: Check this before reading it because a file in the package may be
@@ -699,7 +705,7 @@ pub async fn resolve_npm_from_node_modules(
     let plugin_dir = canonical
       .parent()
       .context("Internal error: expected the plugin file to have a parent directory")?;
-    resolve_process_plugin_executable_from_node_modules(&plugin_bytes, plugin_dir.as_ref(), config_dir, auto_install, environment).await?
+    resolve_process_plugin_executable_from_node_modules(&plugin_bytes, plugin_dir.as_ref(), config_dir, auto_install, downloader).await?
   } else {
     None
   };
@@ -759,8 +765,9 @@ pub async fn ensure_npm_package_extracted(
   name: &str,
   version: &str,
   registry: &NpmRegistryResolution,
-  environment: &impl Environment,
+  downloader: &Downloader<impl Environment>,
 ) -> Result<NpmPackageDir> {
+  let environment = downloader.environment();
   let registry_segment = registry_dir_segment(&registry.url);
   let extract_dir = get_npm_extract_dir(&registry_segment, name, version, environment);
 
@@ -777,7 +784,7 @@ pub async fn ensure_npm_package_extracted(
     });
   }
 
-  let tarball_bytes = fetch_npm_tarball(name, version, registry, environment).await?;
+  let tarball_bytes = fetch_npm_tarball(name, version, registry, downloader).await?;
 
   // extract in a blocking task since hashing, tarball decompression and file I/O can be slow
   let environment_clone = environment.clone();
@@ -869,10 +876,11 @@ fn npm_specifier_with_path(specifier: &NpmSpecifier, path: &str) -> String {
 async fn resolve_process_plugin_executable_from_registry(
   plugin_json_bytes: &[u8],
   config_dir: Option<&Path>,
-  environment: &impl Environment,
+  downloader: &Downloader<impl Environment>,
 ) -> Result<Option<PreResolvedProcessPluginExecutable>> {
+  let environment = downloader.environment();
   match NpmExecutableReference::parse(plugin_json_bytes, environment)? {
-    Some(reference) => Ok(Some(get_npm_cache_executable(reference, config_dir, environment).await?)),
+    Some(reference) => Ok(Some(get_npm_cache_executable(reference, config_dir, downloader).await?)),
     None => Ok(None),
   }
 }
@@ -882,8 +890,9 @@ async fn resolve_process_plugin_executable_from_registry(
 async fn get_npm_cache_executable(
   reference: NpmExecutableReference,
   config_dir: Option<&Path>,
-  environment: &impl Environment,
+  downloader: &Downloader<impl Environment>,
 ) -> Result<PreResolvedProcessPluginExecutable> {
+  let environment = downloader.environment();
   let name = &reference.specifier.name;
   let version = reference.specifier.version.as_deref().ok_or_else(|| {
     anyhow::anyhow!(
@@ -894,7 +903,7 @@ async fn get_npm_cache_executable(
   })?;
 
   let registry = resolve_registry_for_package(name, config_dir, environment)?;
-  let package = ensure_npm_package_extracted(name, version, &registry, environment)
+  let package = ensure_npm_package_extracted(name, version, &registry, downloader)
     .await
     .with_context(|| format!("Resolving npm dependency for process plugin '{}'", reference.plugin_name))?;
   if package.tarball_checksum != reference.checksum {
@@ -950,8 +959,9 @@ async fn resolve_process_plugin_executable_from_node_modules(
   plugin_dir: &Path,
   config_dir: &Path,
   auto_install: AutoInstallPlugins,
-  environment: &impl Environment,
+  downloader: &Downloader<impl Environment>,
 ) -> Result<Option<PreResolvedProcessPluginExecutable>> {
+  let environment = downloader.environment();
   let Some(reference) = NpmExecutableReference::parse(plugin_json_bytes, environment)? else {
     return Ok(None);
   };
@@ -967,7 +977,7 @@ async fn resolve_process_plugin_executable_from_node_modules(
     if !auto_install.allows_download(PluginKind::Process) && !reference.is_in_npm_cache(config_dir, environment)? {
       return Err(not_installed_error().context(message));
     }
-    return Ok(Some(get_npm_cache_executable(reference, Some(config_dir), environment).await.context(message)?));
+    return Ok(Some(get_npm_cache_executable(reference, Some(config_dir), downloader).await.context(message)?));
   };
   let executable_path = package_dir.join(&reference.specifier.path);
   // IMPORTANT: Check this before looking it up because a file in the package may
@@ -1044,11 +1054,12 @@ impl NpmExecutableReference {
 }
 
 /// Fetches the tarball of `name@version` from `registry`.
-async fn fetch_npm_tarball(name: &str, version: &str, registry: &NpmRegistryResolution, environment: &impl Environment) -> Result<Vec<u8>> {
+async fn fetch_npm_tarball(name: &str, version: &str, registry: &NpmRegistryResolution, downloader: &Downloader<impl Environment>) -> Result<Vec<u8>> {
+  let environment = downloader.environment();
   let packument_url_str = get_packument_url(&registry.url, name);
   let packument_url = url::Url::parse(&packument_url_str).with_context(|| format!("Failed to parse npm packument URL: {}", packument_url_str))?;
   log_debug!(environment, "Fetching npm packument: {}", packument_url);
-  let (_, packument_file) = environment
+  let (_, packument_file) = downloader
     .download_file_err_404(&packument_url, registry.packument_download_options(&packument_url))
     .await
     .with_context(|| format!("Failed to fetch npm packument for {}", name))?;
@@ -1059,7 +1070,7 @@ async fn fetch_npm_tarball(name: &str, version: &str, registry: &NpmRegistryReso
   let tarball_url = url::Url::parse(&tarball_url_str).with_context(|| format!("Failed to parse npm tarball URL: {}", tarball_url_str))?;
   log_debug!(environment, "Downloading npm tarball: {}", tarball_url);
   let tarball_options = registry.tarball_download_options(&packument_url, &tarball_url);
-  let (_, tarball_file) = environment
+  let (_, tarball_file) = downloader
     .download_file_err_404(&tarball_url, tarball_options)
     .await
     .with_context(|| format!("Failed to download npm tarball for {}@{}", name, version))?;
@@ -1878,8 +1889,8 @@ pub fn find_package_in_node_modules(package_name: &str, start_dir: &Path, enviro
 /// the bare `npm install` hint. We deliberately don't append the tarball
 /// checksum here — for non-wasm plugins the next resolve step bails with a
 /// "must have a checksum" error that quotes the exact value to use.
-async fn node_modules_missing_message(specifier: &NpmSpecifier, start_dir: Option<&Path>, environment: &impl Environment) -> String {
-  match fetch_npm_latest_version(&specifier.name, start_dir, environment).await {
+async fn node_modules_missing_message(specifier: &NpmSpecifier, start_dir: Option<&Path>, downloader: &Downloader<impl Environment>) -> String {
+  match fetch_npm_latest_version(&specifier.name, start_dir, downloader).await {
     Some(version) => {
       // hide the default `plugin.wasm` path so the suggestion matches what
       // a user would actually type. Non-default paths (e.g. `plugin.json`)
@@ -1915,10 +1926,11 @@ fn node_modules_missing_message_without_version(specifier: &NpmSpecifier) -> Str
 /// as a best-effort hint, not a hard requirement, so we don't bubble the
 /// error up. Unlike [`fetch_npm_latest_info`] this never downloads the
 /// tarball, so it's cheap enough to call inside an error path.
-async fn fetch_npm_latest_version(package_name: &str, start_dir: Option<&Path>, environment: &impl Environment) -> Option<String> {
+async fn fetch_npm_latest_version(package_name: &str, start_dir: Option<&Path>, downloader: &Downloader<impl Environment>) -> Option<String> {
+  let environment = downloader.environment();
   let registry = resolve_registry_for_package(package_name, start_dir, environment).ok()?;
   let packument_url = url::Url::parse(&get_packument_url(&registry.url, package_name)).ok()?;
-  let (_, packument_file) = environment
+  let (_, packument_file) = downloader
     .download_file_err_404(&packument_url, registry.packument_download_options(&packument_url))
     .await
     .ok()?;
@@ -2428,6 +2440,7 @@ mod tests {
       path: "plugin.wasm".to_string(),
     };
     let registry = resolve_registry_for_package("foo", Some(Path::new("/repo")), &environment).unwrap();
+    let downloader = Downloader::for_testing(&environment);
     let resolve = || {
       resolve_npm_from_registry(
         ResolveNpmRegistryOptions {
@@ -2438,7 +2451,7 @@ mod tests {
           registry: &registry,
           config_dir: None,
         },
-        &environment,
+        &downloader,
       )
     };
 
@@ -2515,7 +2528,7 @@ mod tests {
         minimum_dependency_age: None,
         want_tarball_sha: false,
       },
-      &environment,
+      &Downloader::for_testing(&environment),
     )
     .await
     .unwrap();
@@ -2560,7 +2573,7 @@ mod tests {
     environment.add_remote_file_bytes("https://registry.npmjs.org/foo", packument.to_string().into_bytes());
     let age = MinimumDependencyAgeArg::from_str(age).unwrap();
     let cutoff = resolve_dependency_age_cutoff(Some(&age), None, &environment);
-    let result = resolve_npm_latest_version("foo", None, cutoff.as_ref(), &environment).await;
+    let result = resolve_npm_latest_version("foo", None, cutoff.as_ref(), &Downloader::for_testing(&environment)).await;
     let logged = environment.take_stderr_messages();
     (result, logged)
   }
@@ -2782,7 +2795,7 @@ mod tests {
         minimum_dependency_age: None,
         want_tarball_sha: false,
       },
-      &environment,
+      &Downloader::for_testing(&environment),
     )
     .await
     .unwrap();
@@ -2811,14 +2824,18 @@ mod tests {
     let tarball = create_test_npm_tarball(&[("package/plugin.wasm", b"\0asm")]);
     environment.add_remote_file_bytes("https://registry.npmjs.org/foo/-/foo-8.0.0.tgz", tarball);
 
-    let version = resolve_npm_latest_version("foo", None, None, &environment).await.unwrap();
+    let version = resolve_npm_latest_version("foo", None, None, &Downloader::for_testing(&environment))
+      .await
+      .unwrap();
     assert_eq!(
       environment.take_stderr_messages(),
       vec!["npm package foo@8.0.0 is deprecated: Use bar instead.".to_string()]
     );
 
     let registry = resolve_registry_for_package("foo", None, &environment).unwrap();
-    let package = ensure_npm_package_extracted("foo", &version, &registry, &environment).await.unwrap();
+    let package = ensure_npm_package_extracted("foo", &version, &registry, &Downloader::for_testing(&environment))
+      .await
+      .unwrap();
     assert!(package.is_first_download);
     assert!(environment.take_stderr_messages().is_empty());
   }
@@ -2840,7 +2857,9 @@ mod tests {
     environment.add_remote_file_bytes("https://registry.npmjs.org/foo/-/foo-9.0.0.tgz", tarball);
 
     let registry = resolve_registry_for_package("foo", None, &environment).unwrap();
-    ensure_npm_package_extracted("foo", "9.0.0", &registry, &environment).await.unwrap();
+    ensure_npm_package_extracted("foo", "9.0.0", &registry, &Downloader::for_testing(&environment))
+      .await
+      .unwrap();
     assert_eq!(
       environment.take_stderr_messages(),
       vec!["npm package foo@9.0.0 is deprecated: Use bar instead.".to_string()]
@@ -2998,7 +3017,7 @@ mod tests {
         minimum_dependency_age: None,
         want_tarball_sha: false,
       },
-      &environment,
+      &Downloader::for_testing(&environment),
     )
     .await
     .unwrap();
@@ -3033,7 +3052,7 @@ mod tests {
         minimum_dependency_age: None,
         want_tarball_sha: true,
       },
-      &environment,
+      &Downloader::for_testing(&environment),
     )
     .await
     .unwrap();
@@ -3066,7 +3085,7 @@ mod tests {
         minimum_dependency_age: None,
         want_tarball_sha: false,
       },
-      &environment,
+      &Downloader::for_testing(&environment),
     )
     .await
     .unwrap();
@@ -3135,7 +3154,7 @@ mod tests {
         registry: &registry,
         config_dir: None,
       },
-      &environment,
+      &Downloader::for_testing(&environment),
     )
     .await
     .unwrap();
@@ -3462,7 +3481,6 @@ mod tests {
   #[tokio::test]
   async fn download_with_auth_keeps_header_on_same_origin_redirect() {
     use crate::environment::TestEnvironment;
-    use crate::environment::UrlDownloader;
     let environment = TestEnvironment::new();
     let start = "https://registry.example.com/foo";
     let redirected = "https://registry.example.com/foo/latest";
@@ -3474,7 +3492,7 @@ mod tests {
       auth: Some("Bearer T"),
       ..Default::default()
     };
-    let _ = environment.download_file_err_404(&url, options).await.unwrap();
+    let _ = Downloader::for_testing(&environment).download_file_err_404(&url, options).await.unwrap();
 
     assert_eq!(environment.take_remote_file_auth(start).as_deref(), Some("Bearer T"));
     assert_eq!(environment.take_remote_file_auth(redirected).as_deref(), Some("Bearer T"));
@@ -3483,7 +3501,6 @@ mod tests {
   #[tokio::test]
   async fn download_with_auth_drops_header_on_cross_origin_redirect() {
     use crate::environment::TestEnvironment;
-    use crate::environment::UrlDownloader;
     let environment = TestEnvironment::new();
     let start = "https://registry.example.com/foo";
     let cdn = "https://cdn.example.net/foo.tgz";
@@ -3495,7 +3512,7 @@ mod tests {
       auth: Some("Bearer T"),
       ..Default::default()
     };
-    let _ = environment.download_file_err_404(&url, options).await.unwrap();
+    let _ = Downloader::for_testing(&environment).download_file_err_404(&url, options).await.unwrap();
 
     // initial registry request gets the token; CDN does not
     assert_eq!(environment.take_remote_file_auth(start).as_deref(), Some("Bearer T"));
@@ -3535,7 +3552,7 @@ mod tests {
         registry: &registry,
         config_dir: None,
       },
-      &environment,
+      &Downloader::for_testing(&environment),
     )
     .await
     .unwrap();
@@ -3585,7 +3602,7 @@ mod tests {
         registry: &registry,
         config_dir: None,
       },
-      &environment,
+      &Downloader::for_testing(&environment),
     )
     .await
     .unwrap();
@@ -3642,7 +3659,7 @@ mod tests {
     let tarball_checksum = stage_per_platform_npm_package(&environment, "foo-linux-x86_64", "1.0.0", &[("package/foo", b"fake-binary-contents")]);
     let manifest = process_plugin_manifest("npm:foo-linux-x86_64@1.0.0/foo", &tarball_checksum);
 
-    let executable = resolve_process_plugin_executable_from_registry(&manifest, None, &environment)
+    let executable = resolve_process_plugin_executable_from_registry(&manifest, None, &Downloader::for_testing(&environment))
       .await
       .unwrap()
       .unwrap();
@@ -3664,7 +3681,7 @@ mod tests {
 
     // errors on the download and also when the package is already in the npm cache
     for _ in 0..2 {
-      let err = resolve_process_plugin_executable_from_registry(&manifest, None, &environment)
+      let err = resolve_process_plugin_executable_from_registry(&manifest, None, &Downloader::for_testing(&environment))
         .await
         .err()
         .unwrap();
@@ -3688,7 +3705,7 @@ mod tests {
     // we need a specific tarball to verify against the checksum.
     let environment = linux_environment("x86_64");
     let manifest = process_plugin_manifest("npm:foo-linux-x86_64/foo", &"0".repeat(64));
-    let err = resolve_process_plugin_executable_from_registry(&manifest, None, &environment)
+    let err = resolve_process_plugin_executable_from_registry(&manifest, None, &Downloader::for_testing(&environment))
       .await
       .err()
       .unwrap();
@@ -3774,9 +3791,14 @@ mod tests {
         version: None,
         path: "plugin.json".to_string(),
       };
-      let resolved = resolve_npm_from_node_modules(&specifier, Path::new(case.config_dir), AutoInstallPlugins::Never, &environment)
-        .await
-        .unwrap();
+      let resolved = resolve_npm_from_node_modules(
+        &specifier,
+        Path::new(case.config_dir),
+        AutoInstallPlugins::Never,
+        &Downloader::for_testing(&environment),
+      )
+      .await
+      .unwrap();
       let executable = resolved.pre_resolved_executable.unwrap();
       assert_eq!(executable.executable_path, PathBuf::from(case.expected), "{}", case.description);
       assert_eq!(executable.name, "foo");
@@ -3797,7 +3819,7 @@ mod tests {
         Path::new("/node_modules/foo"),
         Path::new("/"),
         auto_install,
-        &environment,
+        &Downloader::for_testing(&environment),
       )
       .await
       .map(|executable| executable.unwrap())
@@ -3881,10 +3903,16 @@ mod tests {
       environment.mk_dir_all(plugin_dir).unwrap();
       environment.mk_dir_all(Path::new(link).parent().unwrap()).unwrap();
       environment.symlink(original, link).unwrap();
-      let err = resolve_process_plugin_executable_from_node_modules(&manifest, plugin_dir, Path::new("/repo"), AutoInstallPlugins::Always, &environment)
-        .await
-        .err()
-        .unwrap();
+      let err = resolve_process_plugin_executable_from_node_modules(
+        &manifest,
+        plugin_dir,
+        Path::new("/repo"),
+        AutoInstallPlugins::Always,
+        &Downloader::for_testing(&environment),
+      )
+      .await
+      .err()
+      .unwrap();
       assert!(UntrustedDownloadError::find(&err).is_some(), "{:#}", err);
     }
   }
@@ -3900,7 +3928,9 @@ mod tests {
     environment.write_file(extract_dir.join("file.txt"), "old").unwrap();
     environment.write_file(extract_dir.join("stale.txt"), "old").unwrap();
 
-    let package = ensure_npm_package_extracted("foo", "1.0.0", &registry, &environment).await.unwrap();
+    let package = ensure_npm_package_extracted("foo", "1.0.0", &registry, &Downloader::for_testing(&environment))
+      .await
+      .unwrap();
     assert_eq!(package.dir, extract_dir);
     assert_eq!(package.tarball_checksum, tarball_checksum);
     assert!(package.is_first_download);
@@ -3909,7 +3939,9 @@ mod tests {
 
     // now it has a recorded checksum, so it's used as-is
     environment.write_file(extract_dir.join("file.txt"), "kept").unwrap();
-    let package = ensure_npm_package_extracted("foo", "1.0.0", &registry, &environment).await.unwrap();
+    let package = ensure_npm_package_extracted("foo", "1.0.0", &registry, &Downloader::for_testing(&environment))
+      .await
+      .unwrap();
     assert_eq!(package.tarball_checksum, tarball_checksum);
     assert!(!package.is_first_download);
     assert_eq!(environment.read_file(extract_dir.join("file.txt")).unwrap(), "kept");
@@ -3932,7 +3964,14 @@ mod tests {
       version: None,
       path: "plugin.json".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstallPlugins::Always, &environment).await {
+    let err = match resolve_npm_from_node_modules(
+      &specifier,
+      std::path::Path::new("/"),
+      AutoInstallPlugins::Always,
+      &Downloader::for_testing(&environment),
+    )
+    .await
+    {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -3967,7 +4006,14 @@ mod tests {
       version: None,
       path: "plugin.json".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstallPlugins::Always, &environment).await {
+    let err = match resolve_npm_from_node_modules(
+      &specifier,
+      std::path::Path::new("/"),
+      AutoInstallPlugins::Always,
+      &Downloader::for_testing(&environment),
+    )
+    .await
+    {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -4010,7 +4056,7 @@ mod tests {
         registry: &registry,
         config_dir: None,
       },
-      &environment,
+      &Downloader::for_testing(&environment),
     )
     .await
     {
@@ -4085,7 +4131,14 @@ mod tests {
       version: None,
       path: "plugin.wasm".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstallPlugins::Always, &environment).await {
+    let err = match resolve_npm_from_node_modules(
+      &specifier,
+      std::path::Path::new("/"),
+      AutoInstallPlugins::Always,
+      &Downloader::for_testing(&environment),
+    )
+    .await
+    {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -4117,7 +4170,14 @@ mod tests {
       version: None,
       path: "plugin.json".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstallPlugins::Always, &environment).await {
+    let err = match resolve_npm_from_node_modules(
+      &specifier,
+      std::path::Path::new("/"),
+      AutoInstallPlugins::Always,
+      &Downloader::for_testing(&environment),
+    )
+    .await
+    {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -4141,7 +4201,14 @@ mod tests {
       version: None,
       path: "plugin.wasm".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstallPlugins::Always, &environment).await {
+    let err = match resolve_npm_from_node_modules(
+      &specifier,
+      std::path::Path::new("/"),
+      AutoInstallPlugins::Always,
+      &Downloader::for_testing(&environment),
+    )
+    .await
+    {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };
@@ -4169,7 +4236,14 @@ mod tests {
       version: None,
       path: "plugin.json".to_string(),
     };
-    let err = match resolve_npm_from_node_modules(&specifier, std::path::Path::new("/"), AutoInstallPlugins::Always, &environment).await {
+    let err = match resolve_npm_from_node_modules(
+      &specifier,
+      std::path::Path::new("/"),
+      AutoInstallPlugins::Always,
+      &Downloader::for_testing(&environment),
+    )
+    .await
+    {
       Ok(_) => panic!("expected an error"),
       Err(e) => e,
     };

@@ -10,12 +10,14 @@ use thiserror::Error;
 
 use crate::AppError;
 use crate::arg_parser::parse_args;
+use crate::env_settings::EnvSettings;
 use crate::environment::Environment;
 use crate::environment::TestEnvironment;
 use crate::plugins::PluginCache;
 use crate::plugins::PluginResolver;
 use crate::plugins::PluginResolverOptions;
 use crate::run_cli::run_cli;
+use crate::utils::Downloader;
 use crate::utils::TestStdInReader;
 
 // macro lifted from Deno's codebase
@@ -206,14 +208,15 @@ pub fn run_test_cli(args: Vec<&str>, environment: &TestEnvironment) -> Result<()
 pub fn run_test_cli_with_stdin(args: Vec<&str>, environment: &TestEnvironment, stdin_reader: TestStdInReader) -> Result<(), TestAppError> {
   let mut args: Vec<String> = args.into_iter().map(String::from).collect();
   args.insert(0, String::from(""));
-  let args = parse_args(args, stdin_reader).map_err(|err| Into::<AppError>::into(err))?;
-  let plugin_cache = PluginCache::new(environment.clone());
+  let env_settings = EnvSettings::for_testing(environment);
+  let args = parse_args(args, stdin_reader, env_settings.clone()).map_err(|err| Into::<AppError>::into(err))?;
+  let plugin_cache = PluginCache::new(Downloader::new(environment.clone(), env_settings));
   let plugin_resolver = Rc::new(PluginResolver::new(
     environment.clone(),
     plugin_cache,
     PluginResolverOptions {
       reload_plugins: args.reload.plugins,
-      auto_install: args.auto_install(environment).plugins,
+      auto_install: args.auto_install().plugins,
     },
   ));
   environment.set_stdout_machine_readable(args.is_stdout_machine_readable());
@@ -387,6 +390,8 @@ ENVIRONMENT VARIABLES:
                        discovering files (ex. DPRINT_GLOB_READ_THREADS=8).
   DPRINT_CACHE_DIR     Directory to store the dprint cache. Note that this
                        directory may be periodically deleted by the CLI.
+  DPRINT_INCREMENTAL   Sets the incremental mode. Possible values: "true"/"1",
+                       "false"/"0", "content", and "metadata".
   DPRINT_NODE_MODULES_CACHE
                        Set to "0" to store the incremental cache in the dprint
                        cache directory instead of in the node_modules folder.

@@ -9,8 +9,6 @@ use crate::configuration::ResolveConfigError;
 use crate::environment::Environment;
 use crate::paths::NoFilesFoundError;
 use crate::plugins::PluginResolver;
-use crate::plugins::warn_unknown_auto_install_values;
-use crate::utils::warn_invalid_allowed_hosts;
 
 use crate::arg_parser::CliArgs;
 use crate::arg_parser::ConfigSubCommand;
@@ -114,12 +112,16 @@ impl From<CheckError> for AppError {
 }
 
 pub async fn run_cli<TEnvironment: Environment>(args: &CliArgs, environment: &TEnvironment, plugin_resolver: &Rc<PluginResolver<TEnvironment>>) -> Result<()> {
+  let env_settings = args.env_settings();
   if args.uses_auto_install() {
-    warn_unknown_auto_install_values(environment);
+    env_settings.auto_install.log_warnings(environment);
   }
   // the others don't send requests
   if !matches!(args.sub_command, SubCommand::Version | SubCommand::Completions(_) | SubCommand::ClearCache) {
-    warn_invalid_allowed_hosts(environment);
+    env_settings.allowed_hosts.log_warnings(environment);
+  }
+  if matches!(args.sub_command, SubCommand::Check(_) | SubCommand::Fmt(_)) {
+    env_settings.incremental.log_warnings(environment);
   }
   match &args.sub_command {
     SubCommand::Help(help_text) => commands::output_help(args, environment, plugin_resolver, help_text).await,
@@ -200,7 +202,7 @@ pub async fn run_cli<TEnvironment: Environment>(args: &CliArgs, environment: &TE
         )
         .await
       }
-      ConfigSubCommand::Edit => commands::edit_config_file(args, environment).await,
+      ConfigSubCommand::Edit => commands::edit_config_file(args, plugin_resolver.downloader()).await,
     },
     SubCommand::Version => commands::output_version(environment),
     SubCommand::StdInFmt(cmd) => commands::stdin_fmt(cmd, args, environment, plugin_resolver).await,
@@ -211,7 +213,7 @@ pub async fn run_cli<TEnvironment: Environment>(args: &CliArgs, environment: &TE
     SubCommand::Check(cmd) => commands::check(cmd, args, environment, plugin_resolver).await,
     SubCommand::Fmt(cmd) => commands::format(cmd, args, environment, plugin_resolver).await,
     SubCommand::Completions(shell) => commands::completions(shell.to_owned(), environment),
-    SubCommand::Upgrade(cmd) => commands::upgrade(cmd, environment).await,
+    SubCommand::Upgrade(cmd) => commands::upgrade(cmd, plugin_resolver.downloader()).await,
     #[cfg(target_os = "windows")]
     SubCommand::Hidden(hidden_command) => match hidden_command {
       crate::arg_parser::HiddenSubCommand::WindowsInstall(install_path) => commands::handle_windows_install(environment, install_path),

@@ -574,7 +574,13 @@ Alternatively, specify the value on the CLI:
 dprint fmt --incremental=false
 ```
 
-Specifying only `--incremental` (or `--incremental=true`) uses the value in the configuration file when it's `"content"` or `"metadata"`.
+Or set the `DPRINT_INCREMENTAL` environment variable, which is useful for choosing what's best for your machine in every project:
+
+```sh
+export DPRINT_INCREMENTAL=metadata
+```
+
+Specifying only to enable it (`--incremental`, `--incremental=true`, or `DPRINT_INCREMENTAL=true`) still uses `content` or `metadata` when that's what the environment variable or otherwise the configuration file specifies.
 
 ## Global Configuration
 

@@ -7,11 +7,14 @@ mod environment;
 
 use anyhow::Result;
 use dprint_core::plugins::process::setup_exit_process_panic_hook;
+use env_settings::EnvSettings;
 use environment::RealEnvironment;
 use environment::RealEnvironmentOptions;
 use run_cli::AppError;
 use std::io::Write;
 use std::rc::Rc;
+use std::sync::Arc;
+use utils::Downloader;
 use utils::LogLevel;
 use utils::RealStdInReader;
 
@@ -19,6 +22,7 @@ mod arg_parser;
 mod cache;
 mod commands;
 mod configuration;
+mod env_settings;
 mod format;
 mod incremental;
 mod paths;
@@ -63,7 +67,8 @@ fn main() {
 }
 
 async fn run() -> Result<(), (AppError, LogLevel)> {
-  let args = arg_parser::parse_args(std::env::args().collect(), RealStdInReader).map_err(|err| (err.into(), LogLevel::Info))?;
+  let env_settings = Arc::new(EnvSettings::new(|name| std::env::var_os(name)));
+  let args = arg_parser::parse_args(std::env::args().collect(), RealStdInReader, env_settings.clone()).map_err(|err| (err.into(), LogLevel::Info))?;
 
   let environment = RealEnvironment::new(RealEnvironmentOptions {
     log_level: args.log_level,
@@ -71,13 +76,13 @@ async fn run() -> Result<(), (AppError, LogLevel)> {
     closed_stdout_exit_code: args.closed_stdout_exit_code(),
   })
   .map_err(|err| (err.into(), args.log_level))?;
-  let plugin_cache = plugins::PluginCache::new(environment.clone());
+  let plugin_cache = plugins::PluginCache::new(Downloader::new(environment.clone(), env_settings));
   let plugin_resolver = Rc::new(plugins::PluginResolver::new(
     environment.clone(),
     plugin_cache,
     plugins::PluginResolverOptions {
       reload_plugins: args.reload.plugins,
-      auto_install: args.auto_install(&environment).plugins,
+      auto_install: args.auto_install().plugins,
     },
   ));
 

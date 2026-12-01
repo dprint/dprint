@@ -21,6 +21,8 @@ use super::npm_resolution::resolve_registry_for_package;
 use crate::environment::DownloadOptions;
 use crate::environment::Environment;
 use crate::utils::DependencyAgeCutoff;
+use crate::utils::Downloader;
+use crate::utils::FileDownloader;
 use crate::utils::is_strict_version;
 
 // several times larger than what's published
@@ -45,7 +47,8 @@ impl NpmExecutablePackage {
   /// IMPORTANT: This only uses the user's own `.npmrc` and never one found from
   /// the current directory, because a project must not be able to choose
   /// where the executable is downloaded from.
-  pub async fn resolve_latest(name: &str, environment: &impl Environment) -> Result<Self> {
+  pub async fn resolve_latest(name: &str, downloader: &Downloader<impl Environment>) -> Result<Self> {
+    let environment = downloader.environment();
     let registry = resolve_registry_for_package(name, None, environment)?;
     let packument_url = Url::parse(&get_packument_url(&registry.url, name)).context("Failed to parse npm registry URL.")?;
     let options = DownloadOptions {
@@ -53,7 +56,7 @@ impl NpmExecutablePackage {
       max_size: Some(MAX_PACKUMENT_SIZE),
       ..registry.packument_download_options(&packument_url)
     };
-    let packument = fetch_packument_with_options(name, &packument_url, options, environment).await?;
+    let packument = fetch_packument_with_options(name, &packument_url, options, downloader).await?;
     let version = latest_version_from_packument(&packument, name)?;
     ensure_valid_version(name, &version)?;
     Ok(Self {
@@ -94,7 +97,7 @@ impl NpmExecutablePackage {
   }
 
   /// Downloads the package and gets the file at the path in it.
-  pub async fn download_file(&self, path: &str, environment: &impl Environment) -> Result<Vec<u8>> {
+  pub async fn download_file(&self, path: &str, downloader: &Downloader<impl Environment>) -> Result<Vec<u8>> {
     self.ensure_has_provenance()?;
     let integrity = self.integrity()?;
     let tarball_url = Url::parse(&get_tarball_url_from_packument(&self.packument, &self.version, &self.name)?)
@@ -104,7 +107,7 @@ impl NpmExecutablePackage {
       max_size: Some(MAX_TARBALL_SIZE),
       ..self.registry.tarball_download_options(&self.packument_url, &tarball_url)
     };
-    let (_, tarball) = environment.download_file_err_404(&tarball_url, options).await?;
+    let (_, tarball) = downloader.download_file_err_404(&tarball_url, options).await?;
     if Sha512::digest(&tarball.content).as_slice() != integrity {
       bail!("The integrity of the tarball of {} did not match the registry's.", self.display());
     }
@@ -338,8 +341,8 @@ mod test {
   fn resolve_and_download(environment: &TestEnvironment) -> Result<Vec<u8>> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
-      let package = NpmExecutablePackage::resolve_latest(NAME, environment).await?;
-      package.download_file(FILE_PATH, environment).await
+      let package = NpmExecutablePackage::resolve_latest(NAME, &Downloader::for_testing(environment)).await?;
+      package.download_file(FILE_PATH, &Downloader::for_testing(environment)).await
     })
   }
 }

@@ -260,7 +260,7 @@ pub async fn run_language_server<TEnvironment: Environment>(
     environment,
     plugin_resolver,
     config_path,
-    args.extends_remote_cache_mode(environment),
+    args.extends_remote_cache_mode(),
     session_permissions.clone(),
     rx,
   );
@@ -335,7 +335,7 @@ fn start_message_handler<TEnvironment: Environment>(
     remote_cache_mode,
     session_permissions.clone(),
   ));
-  let config_completions = Rc::new(ConfigCompletions::new(environment.clone(), scope_container.clone()));
+  let config_completions = Rc::new(ConfigCompletions::new(plugin_resolver.downloader().clone(), scope_container.clone()));
   dprint_core::async_runtime::spawn(async move {
     let mut workspace = None;
     let mut shutdown_received = false;
@@ -1858,6 +1858,7 @@ fn get_config_override_path(environment: &impl Environment, config: &str) -> Res
 
 #[cfg(test)]
 mod test {
+  use crate::utils::Downloader;
   mod editor_extension;
 
   use std::str::FromStr;
@@ -5469,7 +5470,7 @@ mod test {
     config_override: Option<PathBuf>,
     remote_cache_mode: RemoteCacheMode,
   ) -> (Backend<TestEnvironment>, JoinHandle<bool>, Arc<TestClient>) {
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let plugin_resolver = Rc::new(PluginResolver::new(environment.clone(), plugin_cache, Default::default()));
     let (tx, rx) = mpsc::unbounded_channel();
     let session_permissions = Arc::new(SessionPermissions::default());

@@ -28,6 +28,7 @@ use crate::resolution::PluginsScope;
 use crate::resolution::get_unapproved_process_plugins;
 use crate::resolution::resolve_plugins_scope_with_approval;
 use crate::utils::AsyncMutex;
+use crate::utils::Downloader;
 use crate::utils::PathSource;
 
 type ScopeCell<TEnvironment> = AsyncMutex<Option<CachedScope<TEnvironment>>>;
@@ -79,6 +80,10 @@ impl<TEnvironment: Environment> PluginsScopeContainer<TEnvironment> {
       session_permissions,
       has_unused_plugins_to_shut_down: Default::default(),
     }
+  }
+
+  pub fn downloader(&self) -> &Downloader<TEnvironment> {
+    self.plugin_resolver.downloader()
   }
 
   /// Makes the remote files (ex. a config file a config file extends) be
@@ -284,7 +289,7 @@ impl<TEnvironment: Environment> PluginsScopeContainer<TEnvironment> {
       RemoteCacheMode::Reload => RemoteCacheMode::ReceivedSince { since_secs, reload: true },
       mode @ (RemoteCacheMode::ReceivedSince { .. } | RemoteCacheMode::CacheOnly { .. }) => mode,
     };
-    Ok(resolve_config_from_path_with_ancestors(config_file, remote_cache_mode, &self.environment).await?)
+    Ok(resolve_config_from_path_with_ancestors(config_file, remote_cache_mode, self.plugin_resolver.downloader()).await?)
   }
 
   /// Shuts down the plugins that none of the scopes use anymore (ex. a plugin

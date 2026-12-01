@@ -1,7 +1,9 @@
+use std::ffi::OsString;
+
 use anyhow::Error;
 use anyhow::anyhow;
 
-use crate::environment::Environment;
+use crate::env_settings::EnvSetting;
 use crate::plugins::PluginSourceReference;
 use crate::utils::PluginKind;
 
@@ -26,52 +28,37 @@ impl AutoInstall {
     config_files: false,
   };
 
-  /// Gets the value of the `DPRINT_AUTO_INSTALL` environment variable.
+  /// Parses the value of the `DPRINT_AUTO_INSTALL` environment variable.
   ///
   /// IMPORTANT: What's not known allows nothing (ex. a typo, or a value of a
   /// newer version of dprint) so that it doesn't install what the user was trying
-  /// to prevent. It's warned about by `warn_unknown_auto_install_values`.
-  pub fn from_env(environment: &impl Environment) -> Self {
-    Self::parse_env(environment).0
-  }
-
-  /// Gets the value along with the values in it that aren't known.
-  fn parse_env(environment: &impl Environment) -> (Self, Vec<String>) {
-    let Some(value) = environment.env_var(AUTO_INSTALL_ENV_VAR_NAME).filter(|value| !value.is_empty()) else {
-      return (AutoInstall::ALL, Vec::new());
+  /// to prevent.
+  pub fn parse_env_var(value: Option<OsString>) -> EnvSetting<Self> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+      return EnvSetting::new(AutoInstall::ALL);
     };
     let value = value.to_string_lossy();
     match value.as_ref() {
-      "1" | "true" => (AutoInstall::ALL, Vec::new()),
-      "0" | "false" => (AutoInstall::NONE, Vec::new()),
+      "1" | "true" => EnvSetting::new(AutoInstall::ALL),
+      "0" | "false" => EnvSetting::new(AutoInstall::NONE),
       list => {
         let mut result = AutoInstall::NONE;
-        let mut unknown_values = Vec::new();
+        let mut warnings = Vec::new();
         for item in list.split(',') {
           if item.eq_ignore_ascii_case("wasm") {
             result.plugins = AutoInstallPlugins::Wasm;
           } else if item.eq_ignore_ascii_case("config") {
             result.config_files = true;
           } else {
-            unknown_values.push(item.to_string());
+            warnings.push(format!(
+              "Ignoring unknown value \"{}\" in {}. Expected \"1\", \"0\", or a comma-separated list of \"wasm\" and \"config\" without spaces.",
+              item, AUTO_INSTALL_ENV_VAR_NAME,
+            ));
           }
         }
-        (result, unknown_values)
+        EnvSetting::with_warnings(result, warnings)
       }
     }
-  }
-}
-
-/// Warns about what's not known in the `DPRINT_AUTO_INSTALL` environment
-/// variable, which is separate from getting its value so it's only done once.
-pub fn warn_unknown_auto_install_values(environment: &impl Environment) {
-  for value in AutoInstall::parse_env(environment).1 {
-    log_warn!(
-      environment,
-      "Ignoring unknown value \"{}\" in {}. Expected \"1\", \"0\", or a comma-separated list of \"wasm\" and \"config\" without spaces.",
-      value,
-      AUTO_INSTALL_ENV_VAR_NAME,
-    );
   }
 }
 
@@ -139,6 +126,7 @@ pub fn unusable_plugin_error(err: Error) -> Error {
 
 #[cfg(test)]
 mod test {
+  use crate::utils::Downloader;
   use std::path::PathBuf;
 
   use pretty_assertions::assert_eq;
@@ -147,6 +135,7 @@ mod test {
 
   use super::AUTO_INSTALL_ENV_VAR_NAME as ENV_VAR;
   use super::*;
+  use crate::environment::Environment;
   use crate::environment::TestEnvironment;
   use crate::environment::TestEnvironmentBuilder;
   use crate::plugins::PluginCache;
@@ -205,8 +194,9 @@ mod test {
       (Some("true,config"), only_config, vec!["true"]),
     ] {
       environment.set_env_var(ENV_VAR, value);
-      assert_eq!(AutoInstall::from_env(&environment), expected, "{:?}", value);
-      warn_unknown_auto_install_values(&environment);
+      let setting = &crate::env_settings::EnvSettings::for_testing(&environment).auto_install;
+      assert_eq!(setting.value, expected, "{:?}", value);
+      setting.log_warnings(&environment);
       assert_eq!(
         environment.take_stderr_messages(),
         unknown_values.into_iter().map(unknown_value_message).collect::<Vec<_>>(),
@@ -475,7 +465,7 @@ mod test {
         auto_install,
         ..Default::default()
       };
-      let resolver = PluginResolver::new(environment.clone(), PluginCache::new(environment.clone()), options);
+      let resolver = PluginResolver::new(environment.clone(), PluginCache::new(Downloader::for_testing(&environment)), options);
       assert_eq!(!resolver.get_disallowed_downloads(&reference).is_empty(), asks_wasm, "{:?}", auto_install);
       assert_eq!(
         !resolver.get_disallowed_downloads(&process_reference).is_empty(),

@@ -221,7 +221,7 @@ pub async fn set_up_and_allow_process_plugins_in_editors<TEnvironment: Environme
   if !args.plugins.is_empty() || environment.is_ci() {
     return;
   }
-  let config = match resolve_config_from_args(args, environment).await {
+  let config = match resolve_config_from_args(args, plugin_resolver.downloader()).await {
     // the global config file's process plugins run in editors without being allowed
     Ok(config) if config.is_global => return,
     Ok(config) => config,

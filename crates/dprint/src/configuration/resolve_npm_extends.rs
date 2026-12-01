@@ -17,7 +17,7 @@ use crate::plugins::config_file_not_installed_error;
 use crate::plugins::ensure_npm_package_extracted;
 use crate::plugins::find_package_in_node_modules;
 use crate::plugins::is_npm_package_extracted;
-use crate::utils::AllowedHosts;
+use crate::utils::Downloader;
 use crate::utils::NpmPathSource;
 use crate::utils::NpmSpecifier;
 use crate::utils::NpmrcProxy;
@@ -72,8 +72,9 @@ impl NpmExtendsResolver {
     text: &str,
     base: &PathSource,
     remote_cache_mode: RemoteCacheMode,
-    environment: &impl Environment,
+    downloader: &Downloader<impl Environment>,
   ) -> Result<ResolvedFilePathWithBytes> {
+    let environment = downloader.environment();
     let parsed = parse_npm_specifier(text)?;
     let checksum = parsed.checksum;
     let name = parsed.specifier.name;
@@ -87,7 +88,7 @@ impl NpmExtendsResolver {
           PathSource::Remote(_) => None,
         };
         let package = self
-          .ensure_registry_package(&name, &version, base_dir.as_ref(), remote_cache_mode, environment)
+          .ensure_registry_package(&name, &version, base_dir.as_ref(), remote_cache_mode, downloader)
           .await?;
         if let Some(checksum) = &checksum
           && package.tarball_checksum != checksum.to_ascii_lowercase()
@@ -170,8 +171,9 @@ impl NpmExtendsResolver {
     &self,
     text: &str,
     base: &PathSource,
-    environment: &impl Environment,
+    downloader: &Downloader<impl Environment>,
   ) -> Result<Option<(Url, Option<NpmrcProxy>)>, UntrustedDownloadError> {
+    let environment = downloader.environment();
     let Ok(parsed) = parse_npm_specifier(text) else {
       return Ok(None);
     };
@@ -192,7 +194,7 @@ impl NpmExtendsResolver {
     let Ok(url) = Url::parse(&registry.url) else {
       return Ok(None);
     };
-    let proxy = registry.npmrc_proxy_for(&url, &AllowedHosts::from_env(environment)).cloned();
+    let proxy = registry.npmrc_proxy_for(&url, downloader.allowed_hosts()).cloned();
     Ok(Some((url, proxy)))
   }
 
@@ -203,8 +205,9 @@ impl NpmExtendsResolver {
     relative_path: &str,
     base: &NpmPathSource,
     remote_cache_mode: RemoteCacheMode,
-    environment: &impl Environment,
+    downloader: &Downloader<impl Environment>,
   ) -> Result<ResolvedFilePathWithBytes> {
+    let environment = downloader.environment();
     let specifier = &base.specifier;
     let Some(version) = &specifier.version else {
       // configuration files from node_modules are local files
@@ -216,7 +219,7 @@ impl NpmExtendsResolver {
     let path = join_package_path(&specifier.path, relative_path)
       .with_context(|| format!("Failed resolving '{}' in the \"extends\" of {}", relative_path, specifier.display()))?;
     let package = self
-      .ensure_registry_package(&specifier.name, version, base.base_dir.as_ref(), remote_cache_mode, environment)
+      .ensure_registry_package(&specifier.name, version, base.base_dir.as_ref(), remote_cache_mode, downloader)
       .await?;
     let content = read_package_file(&package.dir, &specifier.name, &path, environment)?;
     Ok(ResolvedFilePathWithBytes {
@@ -252,8 +255,9 @@ impl NpmExtendsResolver {
     version: &str,
     base_dir: Option<&CanonicalizedPathBuf>,
     remote_cache_mode: RemoteCacheMode,
-    environment: &impl Environment,
+    downloader: &Downloader<impl Environment>,
   ) -> Result<RegistryPackageDir> {
+    let environment = downloader.environment();
     let base_dir = base_dir.map(|d| -> &Path { d.as_ref() });
     let key = RegistryPackageKey {
       base_dir: base_dir.map(|d| d.to_path_buf()),
@@ -270,7 +274,7 @@ impl NpmExtendsResolver {
     if matches!(remote_cache_mode, RemoteCacheMode::CacheOnly { .. }) && !is_npm_package_extracted(name, version, &registry, environment) {
       return Err(config_file_not_installed_error(&format!("npm:{}@{}", name, version)));
     }
-    let package = ensure_npm_package_extracted(name, version, &registry, environment).await?;
+    let package = ensure_npm_package_extracted(name, version, &registry, downloader).await?;
     let package = RegistryPackageDir {
       dir: package.dir,
       tarball_checksum: package.tarball_checksum,
@@ -1012,7 +1016,7 @@ mod tests {
       // the plugin uses the package the config was extended from
       environment.add_remote_file_error(packument_url, "must not be fetched again");
       environment.add_remote_file_error(tarball_url, "must not be fetched again");
-      let plugin_cache = PluginCache::new(environment.clone());
+      let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
       let plugin = |text: &str| crate::plugins::parse_plugin_source_reference(text, &PathSource::new_local(environment.cwd()), &environment).unwrap();
       let cache_item = plugin_cache
         .get_plugin_cache_item(&plugin(&format!("npm:config@1.0.0@{}", checksum)))
@@ -1079,7 +1083,7 @@ Expected: wrong",
 
       // plugins at different sub paths of a package
       environment.remove_dir_all(environment.get_cache_dir().join("npm")).unwrap();
-      let plugin_cache = PluginCache::new(environment.clone());
+      let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
       let plugin = |text: &str| crate::plugins::parse_plugin_source_reference(text, &PathSource::new_local(environment.cwd()), &environment).unwrap();
       let (one, two) = (plugin("npm:config@1.0.0/one/plugin.wasm"), plugin("npm:config@1.0.0/two/plugin.wasm"));
       let (one, two) = dprint_core::async_runtime::future::join(plugin_cache.get_plugin_cache_item(&one), plugin_cache.get_plugin_cache_item(&two)).await;
@@ -1111,7 +1115,10 @@ Expected: wrong",
     environment.clone().run_in_runtime(async move {
       let resolver = NpmExtendsResolver::default();
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/project"));
-      let file = resolver.resolve("npm:config@1.0.0/a", &base, RemoteCacheMode::Use, &environment).await.unwrap();
+      let file = resolver
+        .resolve("npm:config@1.0.0/a", &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
+        .await
+        .unwrap();
       assert_eq!(file.source.display(), "npm:config@1.0.0/a.json");
       assert!(file.is_first_download);
 
@@ -1120,12 +1127,15 @@ Expected: wrong",
       environment.write_file(package_dir.join("package.json"), "{}").unwrap();
       environment.remove_file("/project/.npmrc").unwrap();
 
-      let file = resolver.resolve("npm:config@1.0.0/b", &base, RemoteCacheMode::Use, &environment).await.unwrap();
+      let file = resolver
+        .resolve("npm:config@1.0.0/b", &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
+        .await
+        .unwrap();
       assert_eq!(file.source.display(), "npm:config@1.0.0/b.json");
       assert!(!file.is_first_download);
       let PathSource::Npm(npm_source) = &file.source else { unreachable!() };
       let file = resolver
-        .resolve_relative("./c.json", npm_source, RemoteCacheMode::Use, &environment)
+        .resolve_relative("./c.json", npm_source, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(file.source.display(), "npm:config@1.0.0/c.json");
@@ -1292,9 +1302,10 @@ Expected: wrong",
     let args = parse_args(
       vec![String::new(), "check".to_string(), "-c".to_string(), config_path.to_string()],
       TestStdInReader::default(),
+      crate::env_settings::EnvSettings::for_testing(environment),
     )
     .unwrap();
-    Ok(resolve_config_from_args(&args, environment).await?)
+    Ok(resolve_config_from_args(&args, &Downloader::for_testing(environment)).await?)
   }
 
   /// Adds a package to the test npm registry, returning its tarball's checksum.

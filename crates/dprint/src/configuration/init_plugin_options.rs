@@ -10,6 +10,7 @@ use crate::environment::Environment;
 use crate::plugins::FormatConfig;
 use crate::plugins::PluginResolver;
 use crate::plugins::parse_plugin_source_reference;
+use crate::utils::FileDownloader;
 use crate::utils::PathSource;
 use crate::utils::SettingsOption;
 use crate::utils::SettingsOptionKind;
@@ -43,7 +44,11 @@ impl<TEnvironment: Environment> PluginResolverOptionsLoader<TEnvironment> {
     }
     let result = async {
       let url = Url::parse(schema_url)?;
-      let (_, file) = self.environment.download_file_err_404(&url, DownloadOptions::default()).await?;
+      let (_, file) = self
+        .plugin_resolver
+        .downloader()
+        .download_file_err_404(&url, DownloadOptions::default())
+        .await?;
       Ok::<_, anyhow::Error>(serde_json::from_slice::<serde_json::Value>(&file.content)?)
     }
     .await;
