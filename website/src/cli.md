@@ -222,7 +222,7 @@ Alternatively, specify the value in your dprint configuration file:
 }
 ```
 
-Or set the `DPRINT_INCREMENTAL` environment variable, which is useful for choosing what's best for your machine in every project. It overrides the value in the configuration file and is overridden by the CLI flag:
+Or set the `DPRINT_INCREMENTAL` environment variable, which is useful for choosing what's best for your machine in every project:
 
 ```sh
 export DPRINT_INCREMENTAL=metadata
