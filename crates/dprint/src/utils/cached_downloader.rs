@@ -7,7 +7,7 @@ use url::Url;
 
 use crate::environment::DownloadOptions;
 use crate::environment::DownloadedFile;
-use crate::environment::UrlDownloader;
+use crate::utils::FileDownloader;
 use crate::utils::get_bytes_hash;
 
 /// The content and whether it was a 304 Not Modified response.
@@ -15,12 +15,12 @@ type CachedDownloadResult = Result<Option<(Vec<u8>, bool)>, String>;
 /// The url, a hash of the auth, the proxy, and the cache validators.
 type CachedDownloadKey = (String, Option<u64>, String, String);
 
-pub struct CachedDownloader<TInner: UrlDownloader> {
+pub struct CachedDownloader<TInner: FileDownloader> {
   inner: TInner,
   results: RefCell<HashMap<CachedDownloadKey, CachedDownloadResult>>,
 }
 
-impl<TInner: UrlDownloader> CachedDownloader<TInner> {
+impl<TInner: FileDownloader> CachedDownloader<TInner> {
   pub fn new(inner: TInner) -> Self {
     Self {
       inner,
@@ -30,7 +30,7 @@ impl<TInner: UrlDownloader> CachedDownloader<TInner> {
 }
 
 #[async_trait(?Send)]
-impl<TInner: UrlDownloader> UrlDownloader for CachedDownloader<TInner> {
+impl<TInner: FileDownloader> FileDownloader for CachedDownloader<TInner> {
   async fn download_file_no_redirects(&self, url: &Url, options: DownloadOptions<'_>) -> Result<Option<DownloadedFile>> {
     let key = (
       url.to_string(),
@@ -66,6 +66,7 @@ impl<TInner: UrlDownloader> UrlDownloader for CachedDownloader<TInner> {
 mod test {
   use super::*;
   use crate::environment::TestEnvironmentBuilder;
+  use crate::utils::Downloader;
 
   #[test]
   fn should_download_and_cache() {
@@ -74,7 +75,7 @@ mod test {
     let not_exists_url = Url::parse("http://localhost/non-existent.txt").unwrap();
     let environment = builder.add_remote_file(exists_url.as_str(), "1").build();
     environment.clone().run_in_runtime(async move {
-      let downloader = CachedDownloader::new(environment.clone());
+      let downloader = CachedDownloader::new(Downloader::for_testing(&environment));
 
       // should cache when not exists
       assert!(
@@ -128,7 +129,7 @@ mod test {
     let url = Url::parse("http://localhost/test.txt").unwrap();
     let environment = builder.add_remote_file(url.as_str(), "1").build();
     environment.clone().run_in_runtime(async move {
-      let downloader = CachedDownloader::new(environment.clone());
+      let downloader = CachedDownloader::new(Downloader::for_testing(&environment));
       let with_proxy = DownloadOptions {
         proxy: crate::environment::DownloadProxy::Url("http://proxy:8080"),
         ..Default::default()
@@ -150,7 +151,7 @@ mod test {
     let url = Url::parse("http://localhost/test.txt").unwrap();
     let environment = builder.add_remote_file(url.as_str(), "1").build();
     environment.clone().run_in_runtime(async move {
-      let downloader = CachedDownloader::new(environment.clone());
+      let downloader = CachedDownloader::new(Downloader::for_testing(&environment));
       let bearer = DownloadOptions {
         auth: Some("Bearer T"),
         ..Default::default()

@@ -9,6 +9,7 @@ use crate::plugins::FetchNpmLatestInfo;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::fetch_npm_latest_info;
 use crate::utils::DependencyAgeCutoff;
+use crate::utils::Downloader;
 use crate::utils::NpmSpecifier;
 use crate::utils::PathSource;
 use crate::utils::PluginKind;
@@ -71,7 +72,12 @@ impl PluginNpmInfo {
   /// `plugin_kind` says whether the package ships a wasm or a process plugin,
   /// which decides the file within it and whether a checksum is required. A
   /// package that declares its own `path` decides both from that instead.
-  pub async fn resolve_latest(&self, environment: &impl Environment, plugin_kind: PluginKind, options: ResolveNpmLatestOptions) -> Result<ResolvedNpmPlugin> {
+  pub async fn resolve_latest(
+    &self,
+    downloader: &Downloader<impl Environment>,
+    plugin_kind: PluginKind,
+    options: ResolveNpmLatestOptions,
+  ) -> Result<ResolvedNpmPlugin> {
     let ResolveNpmLatestOptions {
       force_checksum,
       base_dir,
@@ -87,7 +93,7 @@ impl PluginNpmInfo {
         want_tarball_sha: force_checksum,
         minimum_dependency_age: minimum_dependency_age.as_ref(),
       },
-      environment,
+      downloader,
     )
     .await?;
     // the registry's `latest` tag hasn't been through the specifier parser, so
@@ -249,14 +255,23 @@ mod test {
       };
 
       // a wasm plugin is written without a checksum...
-      let resolved = npm.resolve_latest(&environment, PluginKind::Wasm, options(false)).await.unwrap();
+      let resolved = npm
+        .resolve_latest(&Downloader::for_testing(&environment), PluginKind::Wasm, options(false))
+        .await
+        .unwrap();
       assert_eq!(resolved.version, "1.2.3");
       assert_eq!(resolved.config_file_entry(), "npm:@dprint/json@1.2.3");
       // ...unless one was asked for
-      let resolved = npm.resolve_latest(&environment, PluginKind::Wasm, options(true)).await.unwrap();
+      let resolved = npm
+        .resolve_latest(&Downloader::for_testing(&environment), PluginKind::Wasm, options(true))
+        .await
+        .unwrap();
       assert_eq!(resolved.config_file_entry(), format!("npm:@dprint/json@1.2.3@{}", tarball_checksum));
       // a process plugin always carries the package's checksum
-      let resolved = npm.resolve_latest(&environment, PluginKind::Process, options(false)).await.unwrap();
+      let resolved = npm
+        .resolve_latest(&Downloader::for_testing(&environment), PluginKind::Process, options(false))
+        .await
+        .unwrap();
       assert_eq!(resolved.config_file_entry(), format!("npm:@dprint/json@1.2.3/plugin.json@{}", tarball_checksum));
       assert_eq!(resolved.as_source_reference().to_full_string(), resolved.config_file_entry());
 
@@ -267,12 +282,12 @@ mod test {
         path: Some(path.to_string()),
       };
       let resolved = with_path("json/plugin.wasm")
-        .resolve_latest(&environment, PluginKind::Process, options(false))
+        .resolve_latest(&Downloader::for_testing(&environment), PluginKind::Process, options(false))
         .await
         .unwrap();
       assert_eq!(resolved.config_file_entry(), "npm:@dprint/json@1.2.3/json/plugin.wasm");
       let resolved = with_path("exec/plugin.json")
-        .resolve_latest(&environment, PluginKind::Wasm, options(false))
+        .resolve_latest(&Downloader::for_testing(&environment), PluginKind::Wasm, options(false))
         .await
         .unwrap();
       assert_eq!(

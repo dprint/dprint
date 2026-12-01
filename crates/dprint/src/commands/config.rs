@@ -50,6 +50,7 @@ use crate::resolution::resolve_plugins_scope;
 use crate::resolution::resolve_plugins_scope_and_paths;
 use crate::utils::CachedDownloader;
 use crate::utils::DependencyAgeCutoff;
+use crate::utils::Downloader;
 use crate::utils::HostNotAllowedError;
 use crate::utils::MinimumDependencyAgeArg;
 use crate::utils::PathSource;
@@ -149,7 +150,7 @@ async fn init_config_file_inner<TEnvironment: Environment>(
   // relative to the cwd; resolved so the .npmrc walk starts from the right place
   let config_dir = environment.cwd().join(&config_file_path).parent().map(|dir| dir.to_path_buf());
   let text = get_init_config_file_text(
-    environment,
+    plugin_resolver.downloader(),
     GetInitConfigFileTextOptions {
       non_interactive,
       minimum_dependency_age: options.minimum_dependency_age,
@@ -180,7 +181,7 @@ pub async fn edit_init_preferences<TEnvironment: Environment>(environment: &TEnv
     bail!("Changing the plugins to prefer needs an interactive terminal.");
   }
   let options_loader = Rc::new(PluginResolverOptionsLoader::new(environment.clone(), plugin_resolver.clone()));
-  let result = prompt_for_init_preferences(environment, Some(options_loader)).await;
+  let result = prompt_for_init_preferences(plugin_resolver.downloader(), Some(options_loader)).await;
   // a plugin may have been started in order to show its options
   plugin_resolver.clear_and_shutdown_initialized().await;
   result
@@ -214,7 +215,7 @@ async fn add_missing_plugins_to_config_file<TEnvironment: Environment>(
       found_path: None,
     },
     options.remote_cache_mode,
-    environment,
+    plugin_resolver.downloader(),
   )
   .await?;
   // the plugins of the file's own `plugins` array go first in its order
@@ -240,7 +241,7 @@ async fn add_missing_plugins_to_config_file<TEnvironment: Environment>(
     .collect::<Vec<_>>();
   existing_plugins.sort_by_key(|(_, file_index)| file_index.unwrap_or(usize::MAX));
   let plugins_to_add = get_init_plugins_to_add(
-    environment,
+    plugin_resolver.downloader(),
     GetInitPluginsToAddOptions {
       existing_plugin_names: existing_plugins.iter().map(|(name, _)| name.clone()).collect(),
       minimum_dependency_age: options.minimum_dependency_age.clone(),
@@ -297,8 +298,9 @@ async fn add_missing_plugins_to_config_file<TEnvironment: Environment>(
   Ok(())
 }
 
-pub async fn edit_config_file<TEnvironment: Environment>(args: &CliArgs, environment: &TEnvironment) -> Result<()> {
-  let config_path_and_bytes = resolve_main_config_path_and_bytes(args, environment).await?.ok_or_else(|| {
+pub async fn edit_config_file<TEnvironment: Environment>(args: &CliArgs, downloader: &Downloader<TEnvironment>) -> Result<()> {
+  let environment = downloader.environment();
+  let config_path_and_bytes = resolve_main_config_path_and_bytes(args, downloader).await?.ok_or_else(|| {
     let is_global = args.config_discovery(environment).is_global();
     anyhow::anyhow!(
       "Could not find a configuration file. Create one with `dprint init{}`",
@@ -368,7 +370,7 @@ pub async fn add_plugin_config_file<TEnvironment: Environment>(
     checksum,
     minimum_dependency_age,
   } = options;
-  let config = resolve_config_from_args(args, environment).await?;
+  let config = resolve_config_from_args(args, plugin_resolver.downloader()).await?;
   let config_path = match config.source {
     PathSource::Local(source) => source.path,
     PathSource::Remote(_) | PathSource::Npm(_) => bail!("Cannot update plugins in a remote configuration."),
@@ -406,7 +408,7 @@ pub async fn add_plugin_config_file<TEnvironment: Environment>(
       base_dir: config_dir.clone(),
       minimum_dependency_age: age_cutoff.clone(),
     };
-    let url = match selected.resolve_npm(environment, npm_options).await {
+    let url = match selected.resolve_npm(plugin_resolver.downloader(), npm_options).await {
       Some(resolved) => resolved?.config_file_entry(),
       None if checksum => ensure_url_checksum(selected.full_url(), plugin_resolver).await?,
       None => selected.full_url_no_wasm_checksum(),
@@ -535,7 +537,7 @@ async fn resolve_plugin_url_to_add<TEnvironment: Environment>(
       Ok(Some(url))
     }
     Err(_) => {
-      let cached_downloader = CachedDownloader::new(environment.clone());
+      let cached_downloader = CachedDownloader::new(plugin_resolver.downloader().clone());
       let plugin_name = if plugin_name_or_url.contains('/') {
         plugin_name_or_url.to_string()
       } else {
@@ -602,7 +604,7 @@ async fn resolve_plugin_url_to_add<TEnvironment: Environment>(
             let file_text = environment.read_file(config_path)?;
             // a user who pinned a checksum on the entry being replaced keeps one
             let keep_checksum = checksum || config_plugin_reference.checksum.is_some();
-            let npm_resolution = plugin.resolve_npm(environment, npm_options(keep_checksum)).await.transpose()?;
+            let npm_resolution = plugin.resolve_npm(plugin_resolver.downloader(), npm_options(keep_checksum)).await.transpose()?;
             // re-adding should never take the user backwards, which the
             // minimum dependency age can do by holding a newer release back
             if let Some(resolved) = &npm_resolution
@@ -638,7 +640,7 @@ async fn resolve_plugin_url_to_add<TEnvironment: Environment>(
           }
         }
       }
-      match plugin.resolve_npm(environment, npm_options(checksum)).await.transpose()? {
+      match plugin.resolve_npm(plugin_resolver.downloader(), npm_options(checksum)).await.transpose()? {
         Some(resolved) => Ok(Some(resolved.config_file_entry())),
         None if checksum => Ok(Some(ensure_url_checksum(plugin.full_url(), plugin_resolver).await?)),
         None => Ok(Some(plugin.full_url_no_wasm_checksum())),
@@ -788,7 +790,7 @@ async fn resolve_npm_plugin_to_add<TEnvironment: Environment>(
           want_tarball_sha: false,
           minimum_dependency_age,
         },
-        environment,
+        plugin_resolver.downloader(),
       )
       .await
       .with_context(|| format!("Resolving latest version for package.json entry of {}", name))?;
@@ -818,7 +820,7 @@ async fn resolve_npm_plugin_to_add<TEnvironment: Environment>(
   // download) when there's actually something to compute: a pathless specifier
   // (to detect the kind), a process plugin, or `--checksum`. A wasm plugin with
   // an explicit path and no `--checksum` just needs the version.
-  let version = resolve_npm_latest_version(&name, Some(start_dir_ref), minimum_dependency_age, environment).await?;
+  let version = resolve_npm_latest_version(&name, Some(start_dir_ref), minimum_dependency_age, plugin_resolver.downloader()).await?;
   let needs_setup = !explicit_path || checksum || parsed.specifier.plugin_kind() == PluginKind::Process;
   if !needs_setup {
     let pinned = crate::utils::NpmSpecifier {
@@ -981,7 +983,7 @@ async fn get_possible_plugins_to_add<TEnvironment: Environment>(
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
   current_plugins: Vec<PluginSourceReference>,
 ) -> Result<Vec<InfoFilePluginInfo>> {
-  let info_file = read_info_file(environment)
+  let info_file = read_info_file(plugin_resolver.downloader())
     .await
     .map_err(|err| anyhow!("Failed downloading info file. {:#}", err))?;
   let current_plugin_names = get_config_file_plugin_names(environment, plugin_resolver, current_plugins).await;
@@ -1027,7 +1029,7 @@ pub async fn install_plugins<TEnvironment: Environment>(
       .collect::<Vec<_>>()
   } else {
     // only resolve the plugins, as there's no need to start them up
-    let config = resolve_config_from_args(args, environment).await?;
+    let config = resolve_config_from_args(args, plugin_resolver.downloader()).await?;
     let plugins = plugin_resolver
       .resolve_plugins(config.plugins.clone())
       .await
@@ -1105,7 +1107,7 @@ pub async fn update_plugins_config_file<TEnvironment: Environment>(
   .await?;
   // the plugins the registry says are distributed on npm — their config
   // entries move over to an npm specifier instead of a url
-  let npm_info_plugins = Rc::new(get_npm_info_plugins(environment).await);
+  let npm_info_plugins = Rc::new(get_npm_info_plugins(plugin_resolver.downloader()).await);
   let npm_extends_resolver = NpmExtendsResolver::default();
   let mut plugin_responses = HashMap::new();
   let mut extends_responses = HashMap::new();
@@ -1140,7 +1142,14 @@ pub async fn update_plugins_config_file<TEnvironment: Environment>(
       format!(" in {}", config_path.display())
     };
 
-    let extends_to_update = get_extends_to_update(environment, &npm_extends_resolver, config_path, &file_text, age_cutoff.as_ref()).await?;
+    let extends_to_update = get_extends_to_update(
+      plugin_resolver.downloader(),
+      &npm_extends_resolver,
+      config_path,
+      &file_text,
+      age_cutoff.as_ref(),
+    )
+    .await?;
     for result in extends_to_update {
       match result {
         Ok(info) => {
@@ -1594,7 +1603,8 @@ async fn get_plugins_to_update<TEnvironment: Environment>(
         return None;
       };
       let start_dir = npm_source.base_dir.as_ref().map(|d| d.as_ref());
-      let new_version = match resolve_npm_latest_version(&npm_source.specifier.name, start_dir, context.age_cutoff.as_ref(), environment).await {
+      let new_version = match resolve_npm_latest_version(&npm_source.specifier.name, start_dir, context.age_cutoff.as_ref(), plugin_resolver.downloader()).await
+      {
         Ok(version) => version,
         Err(err) => {
           // being held back by the minimum dependency age isn't a failure to
@@ -1678,7 +1688,7 @@ async fn get_plugins_to_update<TEnvironment: Environment>(
       }));
     }
 
-    let latest = read_plugin_latest_info(environment, &plugin).await;
+    let latest = read_plugin_latest_info(plugin_resolver.downloader(), &plugin).await;
     if let Some(latest) = &latest {
       latest.warn_if_deprecated(plugin.info().name.as_str(), environment);
     }
@@ -1686,7 +1696,10 @@ async fn get_plugins_to_update<TEnvironment: Environment>(
     // the plugin may have moved to npm, in which case the entry goes to its
     // package at the registry's latest version instead of following its url
     if let Some((npm, plugin_kind)) = npm_package_for_update(&plugin_reference, plugin.info().name.as_str(), latest.as_ref(), &context) {
-      match npm.resolve_latest(environment, plugin_kind, context.npm_options(old_had_checksum)).await {
+      match npm
+        .resolve_latest(plugin_resolver.downloader(), plugin_kind, context.npm_options(old_had_checksum))
+        .await
+      {
         // a package lagging the plugin's releases isn't checked for here: there's
         // no package version in the config yet, so the only comparison available
         // is the plugin's own version against the package's, and those are
@@ -1791,7 +1804,7 @@ struct ExtendsUpdateError {
 /// Only the configuration file's own `extends` are updated. What an extended
 /// configuration file extends isn't ours to rewrite.
 async fn get_extends_to_update(
-  environment: &impl Environment,
+  downloader: &Downloader<impl Environment>,
   npm_extends_resolver: &NpmExtendsResolver,
   config_path: &CanonicalizedPathBuf,
   file_text: &str,
@@ -1807,7 +1820,7 @@ async fn get_extends_to_update(
   let results = future::join_all(
     specifiers
       .iter()
-      .map(|specifier| resolve_extends_update(environment, npm_extends_resolver, config_path, specifier, age_cutoff)),
+      .map(|specifier| resolve_extends_update(downloader, npm_extends_resolver, config_path, specifier, age_cutoff)),
   )
   .await;
   Ok(
@@ -1823,12 +1836,13 @@ async fn get_extends_to_update(
 }
 
 async fn resolve_extends_update(
-  environment: &impl Environment,
+  downloader: &Downloader<impl Environment>,
   npm_extends_resolver: &NpmExtendsResolver,
   config_path: &CanonicalizedPathBuf,
   specifier: &str,
   age_cutoff: Option<&DependencyAgeCutoff>,
 ) -> Result<Option<ExtendsUpdateInfo>> {
+  let environment = downloader.environment();
   let parsed = parse_npm_specifier(specifier)?;
   let package_name = parsed.specifier.name;
   let Some(current_version) = parsed.specifier.version else {
@@ -1841,7 +1855,7 @@ async fn resolve_extends_update(
     return Ok(None);
   };
   let config_dir = config_path.parent();
-  let new_version = match resolve_npm_latest_version(&package_name, config_dir.as_ref().map(|dir| dir.as_ref()), age_cutoff, environment).await {
+  let new_version = match resolve_npm_latest_version(&package_name, config_dir.as_ref().map(|dir| dir.as_ref()), age_cutoff, downloader).await {
     Ok(version) => version,
     Err(err) => {
       // being held back by the minimum dependency age isn't a failure to update
@@ -1874,7 +1888,7 @@ async fn resolve_extends_update(
   // resolving the new version ensures it still has the configuration file and
   // gets the checksum of its tarball
   let resolved = npm_extends_resolver
-    .resolve(&new_specifier, &PathSource::new_local(config_path.clone()), RemoteCacheMode::Use, environment)
+    .resolve(&new_specifier, &PathSource::new_local(config_path.clone()), RemoteCacheMode::Use, downloader)
     .await?;
   let has_checksum = parsed.checksum.is_some();
   if has_checksum {
@@ -1888,7 +1902,7 @@ async fn resolve_extends_update(
     new_specifier.push('@');
     new_specifier.push_str(&checksum);
   }
-  ensure_extends_resolves(&new_specifier, config_path, environment).await?;
+  ensure_extends_resolves(&new_specifier, config_path, downloader).await?;
 
   Ok(Some(ExtendsUpdateInfo {
     package_name,
@@ -1904,7 +1918,7 @@ async fn resolve_extends_update(
 /// configuration file is used, so an update that wouldn't resolve (ex. the new
 /// version has invalid configuration or extends something without the checksum
 /// required of it) is reported instead of breaking the configuration file.
-async fn ensure_extends_resolves(specifier: &str, config_path: &CanonicalizedPathBuf, environment: &impl Environment) -> Result<()> {
+async fn ensure_extends_resolves(specifier: &str, config_path: &CanonicalizedPathBuf, downloader: &Downloader<impl Environment>) -> Result<()> {
   let Some(base_path) = config_path.parent() else {
     bail!("Failed getting the directory of {}.", config_path.display());
   };
@@ -1917,7 +1931,7 @@ async fn ensure_extends_resolves(specifier: &str, config_path: &CanonicalizedPat
     is_global_config: false,
     found_path: None,
   };
-  resolve_config_from_path_with_bytes(&config_file, RemoteCacheMode::Use, environment).await?;
+  resolve_config_from_path_with_bytes(&config_file, RemoteCacheMode::Use, downloader).await?;
   Ok(())
 }
 
@@ -1925,10 +1939,11 @@ async fn ensure_extends_resolves(specifier: &str, config_path: &CanonicalizedPat
 /// declare an update url (the caller decides whether that's worth a warning,
 /// since the plugin may still move to npm) or when the read failed, which is
 /// warned about here.
-async fn read_plugin_latest_info(environment: &impl Environment, plugin: &PluginWrapper) -> Option<PluginUpdateUrlInfo> {
+async fn read_plugin_latest_info(downloader: &Downloader<impl Environment>, plugin: &PluginWrapper) -> Option<PluginUpdateUrlInfo> {
+  let environment = downloader.environment();
   let update_url = plugin.info().update_url.as_ref()?;
   let result = match Url::parse(update_url) {
-    Ok(update_url) => match read_update_url(environment, &update_url).await {
+    Ok(update_url) => match read_update_url(downloader, &update_url).await {
       Ok(Some(info)) => Ok(info),
       Ok(None) => Err(anyhow!("Failed downloading {} - 404 Not Found", update_url)),
       Err(err) => Err(err),
@@ -1974,8 +1989,9 @@ fn npm_package_for_update<'a>(
 ///
 /// Failing to read the info file only means no plugin moves to npm — they
 /// still update via their own update urls — so it's logged and ignored.
-async fn get_npm_info_plugins(environment: &impl Environment) -> HashMap<String, InfoFilePluginInfo> {
-  match read_info_file(environment).await {
+async fn get_npm_info_plugins(downloader: &Downloader<impl Environment>) -> HashMap<String, InfoFilePluginInfo> {
+  let environment = downloader.environment();
+  match read_info_file(downloader).await {
     Ok(info) => info
       .latest_plugins
       .into_iter()
@@ -2025,7 +2041,7 @@ pub async fn output_resolved_config<TEnvironment: Environment>(
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
 ) -> Result<()> {
-  let config = Rc::new(resolve_config_from_args(args, environment).await?);
+  let config = Rc::new(resolve_config_from_args(args, plugin_resolver.downloader()).await?);
   let plugins_scope = resolve_plugins_scope(config.clone(), environment, plugin_resolver).await?;
   plugins_scope.ensure_no_global_config_diagnostics()?;
   // resolving the configuration of the plugins runs them, and the plugins provided as arguments aren't the config file's
@@ -2163,6 +2179,7 @@ fn select_editor_args(env: &impl Environment) -> Vec<String> {
 
 #[cfg(test)]
 mod test {
+  use crate::utils::Downloader;
   use std::path::Path;
 
   use anyhow::Result;
@@ -2213,7 +2230,9 @@ mod test {
     let expected_text = environment.clone().run_in_runtime({
       let environment = environment.clone();
       async move {
-        let expected_text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+        let expected_text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+          .await
+          .unwrap();
         environment.clear_logs();
         expected_text
       }
@@ -2404,7 +2423,9 @@ mod test {
     let expected_text = environment.clone().run_in_runtime({
       let environment = environment.clone();
       async move {
-        let expected_text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+        let expected_text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+          .await
+          .unwrap();
         environment.clear_logs();
         expected_text
       }
@@ -2436,7 +2457,9 @@ mod test {
     let expected_text = environment.clone().run_in_runtime({
       let environment = environment.clone();
       async move {
-        let expected_text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+        let expected_text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+          .await
+          .unwrap();
         environment.clear_logs();
         expected_text
       }
@@ -2728,7 +2751,9 @@ Created {}",
     let expected_text = environment.clone().run_in_runtime({
       let environment = environment.clone();
       async move {
-        let expected_text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+        let expected_text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+          .await
+          .unwrap();
         environment.clear_logs();
         expected_text
       }
@@ -2773,7 +2798,9 @@ Created {}",
     let expected_text = environment.clone().run_in_runtime({
       let environment = environment.clone();
       async move {
-        let expected_text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+        let expected_text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+          .await
+          .unwrap();
         environment.clear_logs();
         expected_text
       }
@@ -4839,7 +4866,7 @@ text",
   }
 
   fn test_plugin_resolver(environment: &TestEnvironment) -> std::rc::Rc<crate::plugins::PluginResolver<TestEnvironment>> {
-    let plugin_cache = crate::plugins::PluginCache::new(environment.clone());
+    let plugin_cache = crate::plugins::PluginCache::new(Downloader::for_testing(environment));
     std::rc::Rc::new(crate::plugins::PluginResolver::new(environment.clone(), plugin_cache, Default::default()))
   }
 

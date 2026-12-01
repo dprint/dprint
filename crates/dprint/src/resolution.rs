@@ -989,7 +989,7 @@ struct PluginsAndPathsResolver<'a, TEnvironment: Environment> {
 
 impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
   pub async fn resolve_for_config(&'a self) -> Result<PluginsScopeAndPathsCollection<TEnvironment>> {
-    let config = Rc::new(resolve_config_from_args(self.args, self.environment).await?);
+    let config = Rc::new(resolve_config_from_args(self.args, self.plugin_resolver.downloader()).await?);
     let scope = resolve_plugins_scope(config.clone(), self.environment, self.plugin_resolver).await?;
     let config_discovery = self.args.config_discovery(self.environment);
     let mut glob_output = if self.skip_traversal {
@@ -1243,7 +1243,7 @@ impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
     async move {
       // a config file that opts into inheriting does so from the config
       // files in its own ancestor directories
-      let mut config = resolve_config_from_path_with_ancestors(&config_path, self.args.extends_remote_cache_mode(self.environment), self.environment).await?;
+      let mut config = resolve_config_from_path_with_ancestors(&config_path, self.args.extends_remote_cache_mode(), self.plugin_resolver.downloader()).await?;
       if !self.args.plugins.is_empty() {
         config.plugins.clone_from(&parent_config.plugins);
       }
@@ -1333,7 +1333,7 @@ pub async fn get_plugins_scope_from_args<TEnvironment: Environment>(
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
 ) -> Result<PluginsScope<TEnvironment>, ResolvePluginsError> {
-  match resolve_config_from_args(args, environment).await {
+  match resolve_config_from_args(args, plugin_resolver.downloader()).await {
     Ok(config) => resolve_plugins_scope(Rc::new(config), environment, plugin_resolver).await,
     Err(err) => {
       match err {

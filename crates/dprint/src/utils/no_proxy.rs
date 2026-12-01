@@ -21,26 +21,16 @@ struct IpMatcher(Vec<Ip>);
 #[derive(Clone, Debug, Default)]
 struct DomainMatcher(Vec<String>);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum NoProxyInner {
   Some { domains: DomainMatcher, ips: IpMatcher },
   None,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NoProxy(NoProxyInner);
 
 impl NoProxy {
-  /// Returns a new no-proxy configuration based on environment variables
-  /// see [self::NoProxy::from_string()] for the string format
-  pub fn from_env() -> NoProxy {
-    // ok to use because we only use this when constructing the environment
-    #[allow(clippy::disallowed_methods)]
-    let raw = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")).unwrap_or_default();
-
-    Self::from_string(&raw)
-  }
-
   /// Returns a new no-proxy configuration based on a `no_proxy` string.
   /// The rules are as follows:
   /// * The environment variable `NO_PROXY` is checked, if it is not set, `no_proxy` is checked

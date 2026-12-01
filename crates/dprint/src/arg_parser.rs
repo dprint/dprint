@@ -6,6 +6,7 @@ use clap::ArgMatches;
 use thiserror::Error;
 
 use crate::cache::RemoteCacheMode;
+use crate::env_settings::EnvSettings;
 use crate::environment::Environment;
 use crate::incremental::IncrementalMode;
 use crate::plugins::AutoInstall;
@@ -90,6 +91,11 @@ pub struct CliArgs {
   /// What to check for newer versions of instead of using the cached ones.
   pub reload: ReloadArg,
   config_discovery: Option<ConfigDiscovery>,
+  /// What the `DPRINT_AUTO_INSTALL` environment variable says, which allows
+  /// nothing until it's set so that forgetting to do so is noticed.
+  env_auto_install: AutoInstall,
+  /// What the `DPRINT_INCREMENTAL` environment variable says.
+  pub env_incremental: Option<IncrementalMode>,
 }
 
 impl CliArgs {
@@ -102,6 +108,8 @@ impl CliArgs {
       config: None,
       reload: ReloadArg::default(),
       config_discovery: None,
+      env_auto_install: AutoInstall::ALL,
+      env_incremental: None,
     }
   }
 
@@ -145,7 +153,14 @@ impl CliArgs {
       plugins: Vec::new(),
       reload: ReloadArg::default(),
       config_discovery: None,
+      env_auto_install: AutoInstall::NONE,
+      env_incremental: None,
     }
+  }
+
+  pub fn set_env_settings(&mut self, env_settings: &EnvSettings) {
+    self.env_auto_install = env_settings.auto_install.value;
+    self.env_incremental = env_settings.incremental.value;
   }
 
   pub fn remote_cache_mode(&self) -> RemoteCacheMode {
@@ -156,8 +171,8 @@ impl CliArgs {
   /// extends are used, which are only downloaded when what may be installed
   /// automatically allows it. This isn't for the configuration file specified
   /// on the command line, because specifying it is choosing to download it.
-  pub fn extends_remote_cache_mode(&self, environment: &impl Environment) -> RemoteCacheMode {
-    if self.auto_install(environment).config_files {
+  pub fn extends_remote_cache_mode(&self) -> RemoteCacheMode {
+    if self.auto_install().config_files {
       self.remote_cache_mode()
     } else {
       RemoteCacheMode::CacheOnly { reload: self.reload.config }
@@ -168,10 +183,10 @@ impl CliArgs {
   /// doesn't apply to the `config` sub commands (ex. `dprint install`, `dprint
   /// add`, and `dprint config update`) because running one is choosing to
   /// change the plugins and configuration files.
-  pub fn auto_install(&self, environment: &impl Environment) -> AutoInstall {
+  pub fn auto_install(&self) -> AutoInstall {
     match self.sub_command {
       SubCommand::Config(_) => AutoInstall::ALL,
-      _ => environment.env_settings().auto_install.value,
+      _ => self.env_auto_install,
     }
   }
 
@@ -742,6 +757,8 @@ fn inner_parse_args<TStdInReader: StdInReader>(args: Vec<String>, std_in_reader:
     log_level,
     config: matches.get_one::<String>("config").map(String::from),
     reload: matches.get_one::<ReloadArg>("reload").copied().unwrap_or_default(),
+    env_auto_install: AutoInstall::NONE,
+    env_incremental: None,
     config_discovery: if is_global_config {
       Some(ConfigDiscovery::Global)
     } else if is_config_update {

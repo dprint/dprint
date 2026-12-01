@@ -22,6 +22,7 @@ use crate::plugins::read_info_file;
 use crate::plugins::resolve_dependency_age_cutoff;
 use crate::utils::DependencyAgeCutoff;
 use crate::utils::DirEntriesHint;
+use crate::utils::Downloader;
 use crate::utils::GitIgnoreTree;
 use crate::utils::GitIgnoreTreeOptions;
 use crate::utils::MinimumDependencyAgeArg;
@@ -115,8 +116,9 @@ pub struct InitPluginToAdd {
   pub config: Option<(String, serde_json::Value)>,
 }
 
-pub async fn get_init_config_file_text(environment: &impl Environment, options: GetInitConfigFileTextOptions) -> Result<String> {
-  let info = read_plugin_info_file(environment).await;
+pub async fn get_init_config_file_text(downloader: &Downloader<impl Environment>, options: GetInitConfigFileTextOptions) -> Result<String> {
+  let environment = downloader.environment();
+  let info = read_plugin_info_file(downloader).await;
 
   let selected_plugins = if let Some(info) = info {
     let latest_plugins = info.latest_plugins;
@@ -144,7 +146,7 @@ pub async fn get_init_config_file_text(environment: &impl Environment, options: 
       order.iter().copied().filter(|&i| defaults[i]).collect::<Vec<_>>()
     } else {
       prompt_for_plugins(
-        environment,
+        downloader,
         PluginPrompt {
           message: "Select plugins:",
           plugins: &latest_plugins,
@@ -168,7 +170,7 @@ pub async fn get_init_config_file_text(environment: &impl Environment, options: 
     let entries = future::join_all(
       selected_indexes
         .iter()
-        .map(|&index| loaded.entry(index, &latest_plugins[index], age_cutoff.as_ref(), environment)),
+        .map(|&index| loaded.entry(index, &latest_plugins[index], age_cutoff.as_ref(), downloader)),
     )
     .await
     .into_iter()
@@ -202,8 +204,9 @@ pub async fn get_init_config_file_text(environment: &impl Environment, options: 
 /// pre-selecting the ones that match files in the current directory the config
 /// doesn't already have a plugin for. The plugins it does have are shown in
 /// the prompt for context, but can't be selected.
-pub async fn get_init_plugins_to_add(environment: &impl Environment, options: GetInitPluginsToAddOptions) -> Result<InitPluginsToAdd> {
-  let Some(info) = read_plugin_info_file(environment).await else {
+pub async fn get_init_plugins_to_add(downloader: &Downloader<impl Environment>, options: GetInitPluginsToAddOptions) -> Result<InitPluginsToAdd> {
+  let environment = downloader.environment();
+  let Some(info) = read_plugin_info_file(downloader).await else {
     bail!("Could not get the latest plugin info, so there's nothing to select from.");
   };
   let latest_plugins = info.latest_plugins;
@@ -263,7 +266,7 @@ pub async fn get_init_plugins_to_add(environment: &impl Environment, options: Ge
   let age_cutoff = resolve_dependency_age_cutoff(options.minimum_dependency_age.as_ref(), options.config_dir.as_deref(), environment);
   let loaded = LoadedPlugins::default();
   let shown_indexes = prompt_for_plugins(
-    environment,
+    downloader,
     PluginPrompt {
       message: "Select plugins to add:",
       plugins: &latest_plugins,
@@ -297,7 +300,7 @@ pub async fn get_init_plugins_to_add(environment: &impl Environment, options: Ge
   let entries = future::join_all(
     selected_indexes
       .iter()
-      .map(|&index| loaded.entry(index, &latest_plugins[index], age_cutoff.as_ref(), environment)),
+      .map(|&index| loaded.entry(index, &latest_plugins[index], age_cutoff.as_ref(), downloader)),
   )
   .await
   .into_iter()
@@ -330,8 +333,9 @@ pub async fn get_init_plugins_to_add(environment: &impl Environment, options: Ge
 /// This has nothing to do with the directory it's run in or a config file, so
 /// no file is highlighted and nothing is initialized. What's saved is what
 /// `dprint init` starts out with from then on.
-pub async fn prompt_for_init_preferences(environment: &impl Environment, options_loader: Option<Rc<dyn InitPluginOptionsLoader>>) -> Result<()> {
-  let Some(info) = read_plugin_info_file(environment).await else {
+pub async fn prompt_for_init_preferences(downloader: &Downloader<impl Environment>, options_loader: Option<Rc<dyn InitPluginOptionsLoader>>) -> Result<()> {
+  let environment = downloader.environment();
+  let Some(info) = read_plugin_info_file(downloader).await else {
     bail!("Could not get the latest plugin info, so there's nothing to select from.");
   };
   let plugins = info.latest_plugins;
@@ -381,7 +385,7 @@ pub async fn prompt_for_init_preferences(environment: &impl Environment, options
           age_cutoff: age_cutoff.as_ref(),
           loaded: &loaded,
         });
-        edit_plugin_choices(environment, &title, index, plugin, &no_project_files, options_source, &mut choices[index]).await?;
+        edit_plugin_choices(downloader, &title, index, plugin, &no_project_files, options_source, &mut choices[index]).await?;
         state.items[item_index].detail = plugin_prompt_detail(plugin, &choices[index], &no_project_files, false);
         // what was changed is only remembered for a preferred plugin
         if choices[index] != old_choices && !state.items[item_index].is_selected {
@@ -509,11 +513,17 @@ struct LoadedPlugins {
 
 impl LoadedPlugins {
   /// The entry to write the plugin with (see [`resolve_plugin_entry`]).
-  async fn entry(&self, index: usize, plugin: &InfoFilePluginInfo, age_cutoff: Option<&DependencyAgeCutoff>, environment: &impl Environment) -> Result<String> {
+  async fn entry(
+    &self,
+    index: usize,
+    plugin: &InfoFilePluginInfo,
+    age_cutoff: Option<&DependencyAgeCutoff>,
+    downloader: &Downloader<impl Environment>,
+  ) -> Result<String> {
     if let Some(entry) = self.entries.borrow().get(&index) {
       return Ok(entry.clone());
     }
-    let entry = resolve_plugin_entry(plugin, age_cutoff, environment).await?;
+    let entry = resolve_plugin_entry(plugin, age_cutoff, downloader).await?;
     self.entries.borrow_mut().insert(index, entry.clone());
     Ok(entry)
   }
@@ -543,11 +553,12 @@ struct PluginOptionsSource<'a> {
 /// changed in a prompt of their own (see [`prompt_for_init_preferences`]), and
 /// nothing done in either changes the other.
 async fn prompt_for_plugins(
-  environment: &impl Environment,
+  downloader: &Downloader<impl Environment>,
   prompt: PluginPrompt<'_>,
   choices: &mut [PluginChoices],
   preferences: &InitPreferences,
 ) -> Result<Vec<usize>> {
+  let environment = downloader.environment();
   let is_already_configured = |index: usize| prompt.already_configured.get(index).copied().unwrap_or(false);
   let items = prompt
     .order
@@ -604,7 +615,7 @@ async fn prompt_for_plugins(
           age_cutoff: prompt.age_cutoff,
           loaded: prompt.loaded,
         });
-        edit_plugin_choices(environment, title, index, plugin, prompt.project_files, options_source, &mut choices[index]).await?;
+        edit_plugin_choices(downloader, title, index, plugin, prompt.project_files, options_source, &mut choices[index]).await?;
         state.items[item_index].detail = plugin_prompt_detail(plugin, &choices[index], prompt.project_files, is_already_configured(index));
       }
     }
@@ -684,7 +695,7 @@ fn get_updated_preferences(
 /// are those of the version that would be written, which a dependency age
 /// holds back.
 async fn edit_plugin_choices(
-  environment: &impl Environment,
+  downloader: &Downloader<impl Environment>,
   title: &str,
   index: usize,
   plugin: &InfoFilePluginInfo,
@@ -692,6 +703,7 @@ async fn edit_plugin_choices(
   options_source: Option<PluginOptionsSource<'_>>,
   choices: &mut PluginChoices,
 ) -> Result<()> {
+  let environment = downloader.environment();
   let file_types = plugin_file_types(plugin);
   let mut editor = SettingsEditorState::new(title);
   editor.show_key_help = true;
@@ -724,7 +736,7 @@ async fn edit_plugin_choices(
       editor.options = SettingsOptions::Loading("Downloading the plugin to get its options... (\u{2190} to cancel)".to_string());
       Some(
         async move {
-          let plugin_entry = source.loaded.entry(index, plugin, source.age_cutoff, environment).await?;
+          let plugin_entry = source.loaded.entry(index, plugin, source.age_cutoff, downloader).await?;
           let mut options = source.loader.load(&plugin_entry).await?;
           source.loaded.options.borrow_mut().insert(index, options.clone());
           apply_config_to_settings_options(&mut options, &config);
@@ -763,8 +775,9 @@ async fn edit_plugin_choices(
 
 /// Reads the plugin info file, logging why the command is going to be less
 /// helpful when it can't be read or is too new for this version of dprint.
-async fn read_plugin_info_file(environment: &impl Environment) -> Option<InfoFile> {
-  match read_info_file(environment).await {
+async fn read_plugin_info_file(downloader: &Downloader<impl Environment>) -> Option<InfoFile> {
+  let environment = downloader.environment();
+  match read_info_file(downloader).await {
     Ok(info) => {
       // ok to only check wasm here because the configuration file is only ever initialized with wasm plugins
       if wasm::PLUGIN_SYSTEM_SCHEMA_VERSION < info.plugin_system_schema_version {
@@ -819,13 +832,18 @@ struct SelectedPlugin {
 /// The npm registry is resolved from the current directory: that's where the
 /// config file lands in the normal case, and where the user ran the command in
 /// any case.
-async fn resolve_plugin_entry(plugin: &InfoFilePluginInfo, age_cutoff: Option<&DependencyAgeCutoff>, environment: &impl Environment) -> Result<String> {
+async fn resolve_plugin_entry(
+  plugin: &InfoFilePluginInfo,
+  age_cutoff: Option<&DependencyAgeCutoff>,
+  downloader: &Downloader<impl Environment>,
+) -> Result<String> {
+  let environment = downloader.environment();
   let options = ResolveNpmLatestOptions {
     force_checksum: false,
     base_dir: Some(environment.cwd()),
     minimum_dependency_age: age_cutoff.cloned(),
   };
-  match plugin.resolve_npm(environment, options).await {
+  match plugin.resolve_npm(downloader, options).await {
     Some(Ok(resolved)) => Ok(resolved.config_file_entry()),
     Some(Err(err)) if err.downcast_ref::<MinimumDependencyAgeError>().is_some() => Err(err),
     Some(Err(err)) => {
@@ -1576,7 +1594,9 @@ mod test {
       .build();
     press_keys(&environment, &["enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       assert_eq!(
         text,
         r#"{
@@ -1626,7 +1646,9 @@ mod test {
       .build();
     press_keys(&environment, &["enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       // the config item overrides cwd, keeps indentWidth, and appends commands
       assert_eq!(
         text,
@@ -1688,7 +1710,7 @@ mod test {
       .build();
     environment.clone().run_in_runtime(async move {
       let text = get_init_config_file_text(
-        &environment,
+        &Downloader::for_testing(&environment),
         GetInitConfigFileTextOptions {
           non_interactive: true,
           ..Default::default()
@@ -1729,7 +1751,7 @@ mod test {
       .build();
     environment.clone().run_in_runtime(async move {
       let text = get_init_config_file_text(
-        &environment,
+        &Downloader::for_testing(&environment),
         GetInitConfigFileTextOptions {
           non_interactive: true,
           ..Default::default()
@@ -1756,7 +1778,7 @@ mod test {
       .build();
     environment.clone().run_in_runtime(async move {
       let text = get_init_config_file_text(
-        &environment,
+        &Downloader::for_testing(&environment),
         GetInitConfigFileTextOptions {
           non_interactive: true,
           ..Default::default()
@@ -1780,7 +1802,7 @@ mod test {
       .build();
     environment.clone().run_in_runtime(async move {
       let text = get_init_config_file_text(
-        &environment,
+        &Downloader::for_testing(&environment),
         GetInitConfigFileTextOptions {
           non_interactive: true,
           ..Default::default()
@@ -1825,7 +1847,9 @@ mod test {
     environment.clone().run_in_runtime({
       let environment = environment.clone();
       async move {
-        let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+        let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+          .await
+          .unwrap();
         // it matches the .txt file, but it's only offered rather than suggested
         assert_eq!(take_shown_items(&environment), vec!["[ ] a (.txt)"]);
         assert!(!text.contains("a-1.0.0.wasm"), "{text}");
@@ -1847,7 +1871,7 @@ mod test {
       .build();
     environment.clone().run_in_runtime(async move {
       let text = get_init_config_file_text(
-        &environment,
+        &Downloader::for_testing(&environment),
         GetInitConfigFileTextOptions {
           non_interactive: true,
           ..Default::default()
@@ -1876,7 +1900,7 @@ mod test {
       let environment = environment.clone();
       async move {
         let plugins = get_init_plugins_to_add(
-          &environment,
+          &Downloader::for_testing(&environment),
           GetInitPluginsToAddOptions {
             existing_plugin_names: Vec::from(["a".to_string()]),
             minimum_dependency_age: None,
@@ -1908,7 +1932,7 @@ mod test {
       .build();
     environment.clone().run_in_runtime(async move {
       let text = get_init_config_file_text(
-        &environment,
+        &Downloader::for_testing(&environment),
         GetInitConfigFileTextOptions {
           non_interactive: true,
           ..Default::default()
@@ -1933,7 +1957,9 @@ mod test {
       .build();
     press_keys(&environment, &["enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       // exec is pre-selected by the .rs file; cwd comes from defaultConfig and the
       // rustfmt command from the matching config item (gofmt is not added)
       assert_eq!(
@@ -1970,7 +1996,9 @@ mod test {
       .build();
     press_keys(&environment, &["enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       // both commands are appended in info.json order
       assert_eq!(
         text,
@@ -2009,7 +2037,9 @@ mod test {
     // manually select exec even though no matching files are present
     press_keys(&environment, &["space", "enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       assert_eq!(
         text,
         r#"{
@@ -2064,7 +2094,9 @@ mod test {
     environment.clone().run_in_runtime({
       let environment = environment.clone();
       async move {
-        let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+        let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+          .await
+          .unwrap();
         // the display name is only for showing the plugin
         assert_eq!(take_shown_items(&environment), vec!["[x] someone/a (.ts)", "[ ] b (.md)"]);
         assert!(text.contains("dprint_plugin_a-1.0.0.wasm"), "{text}");
@@ -2090,7 +2122,7 @@ mod test {
       let environment = environment.clone();
       async move {
         let plugins = get_init_plugins_to_add(
-          &environment,
+          &Downloader::for_testing(&environment),
           GetInitPluginsToAddOptions {
             existing_plugin_names: Vec::from(["a".to_string()]),
             minimum_dependency_age: None,
@@ -2130,7 +2162,7 @@ mod test {
       let environment = environment.clone();
       async move {
         let plugins = get_init_plugins_to_add(
-          &environment,
+          &Downloader::for_testing(&environment),
           GetInitPluginsToAddOptions {
             existing_plugin_names: Vec::from(["custom".to_string(), "a".to_string()]),
             minimum_dependency_age: None,
@@ -2173,7 +2205,7 @@ mod test {
       let environment = environment.clone();
       async move {
         let plugins = get_init_plugins_to_add(
-          &environment,
+          &Downloader::for_testing(&environment),
           GetInitPluginsToAddOptions {
             existing_plugin_names: Vec::from(["a".to_string()]),
             minimum_dependency_age: None,
@@ -2207,7 +2239,7 @@ mod test {
       let environment = environment.clone();
       async move {
         let plugins = get_init_plugins_to_add(
-          &environment,
+          &Downloader::for_testing(&environment),
           GetInitPluginsToAddOptions {
             existing_plugin_names: Vec::from(["a".to_string()]),
             minimum_dependency_age: None,
@@ -2243,7 +2275,9 @@ mod test {
       .build();
     press_keys(&environment, &["enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       // only the first plugin claims `ts`
       assert!(text.contains("a-1.0.0.wasm"), "{text}");
       assert!(!text.contains("b-1.0.0.wasm"), "{text}");
@@ -2265,7 +2299,9 @@ mod test {
       .build();
     press_keys(&environment, &["enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       assert!(text.contains("a-1.0.0.wasm"), "{text}");
       assert!(text.contains("b-1.0.0.wasm"), "{text}");
       assert!(environment.take_stderr_messages().is_empty());
@@ -2286,7 +2322,9 @@ mod test {
       .build();
     press_keys(&environment, &["enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       assert!(text.contains("a-1.0.0.wasm"), "{text}");
       assert!(!text.contains("b-1.0.0.wasm"), "{text}");
       assert!(environment.take_stderr_messages().is_empty());
@@ -2306,7 +2344,9 @@ mod test {
       .build();
     press_keys(&environment, &["down", "space", "shift+down", "enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       let a_pos = text.find("a-1.0.0.wasm").expect("a present");
       let b_pos = text.find("b-1.0.0.wasm").expect("b present");
       // b was left first, so it's written first
@@ -2334,7 +2374,9 @@ mod test {
       .build();
     press_keys(&environment, &["enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       // plugins without a config key never collide on it
       assert!(text.contains("a-1.0.0.wasm"), "{text}");
       assert!(text.contains("b-1.0.0.wasm"), "{text}");
@@ -2368,7 +2410,9 @@ mod test {
       .build();
     press_keys(&environment, &["enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       // `b` matches `.rs` via a config item but shares the "shared" key with `a`
       assert!(text.contains("a-1.0.0.wasm"), "{text}");
       assert!(!text.contains("b-1.0.0.wasm"), "{text}");
@@ -2442,7 +2486,9 @@ mod test {
       .build();
     press_keys(&environment, &["enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       assert_eq!(
         text,
         format!(
@@ -2481,7 +2527,7 @@ mod test {
       .build();
     press_keys(&environment, &["enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default()).await.unwrap();
       assert!(text.contains("\"https://plugins.dprint.dev/a-1.0.0.wasm\""), "{text}");
       let mut expected_messages = Vec::new();
       expected_messages.push("Failed resolving the npm package for a. Using its url instead. Failed to fetch npm packument for @dprint/a: Error downloading https://registry.npmjs.org/@dprint/a - 404 Not Found");
@@ -2494,7 +2540,7 @@ mod test {
     let environment = age_test_builder("2099-12-31T00:00:00Z").build();
     environment.set_fs_time(AGE_TEST_NOW);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, age_test_options("P3D")).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), age_test_options("P3D")).await.unwrap();
       // 1.1.0 landed the day before "now", so the release before it is written
       assert!(text.contains("\"npm:@dprint/a@1.0.0\""), "{text}");
       let mut expected_messages = Vec::new();
@@ -2511,7 +2557,10 @@ mod test {
     let environment = age_test_builder("2099-12-31T00:00:00Z").build();
     environment.set_fs_time(AGE_TEST_NOW);
     environment.clone().run_in_runtime(async move {
-      let err = get_init_config_file_text(&environment, age_test_options("P400D")).await.err().unwrap();
+      let err = get_init_config_file_text(&Downloader::for_testing(&environment), age_test_options("P400D"))
+        .await
+        .err()
+        .unwrap();
       assert_eq!(
         err.to_string(),
         "No version of @dprint/a at or below 1.1.0 is old enough for the minimum dependency age (--minimum-dependency-age P400D)."
@@ -2582,7 +2631,9 @@ mod test {
       .build();
     press_keys(&environment, &["enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       assert_eq!(
         text,
         r#"{
@@ -2619,7 +2670,9 @@ mod test {
       .build();
     press_keys(&environment, &["enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       assert_eq!(
         text,
         r#"{
@@ -2652,7 +2705,9 @@ mod test {
       .build();
     press_keys(&environment, &["enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       assert_eq!(
         text,
         r#"{
@@ -2688,7 +2743,9 @@ mod test {
       .build();
     press_keys(&environment, &["enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       assert_eq!(
         text,
         r#"{
@@ -2721,7 +2778,9 @@ mod test {
       .build();
     press_keys(&environment, &["enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       // the typescript plugin is selected from the nested file
       assert!(text.contains("https://plugins.dprint.dev/typescript-0.17.2.wasm"), "{text}");
       assert!(environment.take_stderr_messages().is_empty());
@@ -2742,7 +2801,9 @@ mod test {
       .build();
     press_keys(&environment, &["enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       // only the json plugin, which is selected for the config file itself
       assert_eq!(
         text,
@@ -2775,7 +2836,9 @@ mod test {
       .build();
     press_keys(&environment, &["enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       assert!(text.contains("https://plugins.dprint.dev/json-0.2.3.wasm"), "{text}");
       assert!(environment.take_stderr_messages().is_empty());
     });
@@ -2796,7 +2859,9 @@ mod test {
       .build();
     press_keys(&environment, &["enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       // only the json plugin, which is selected for the config file itself
       assert_eq!(
         text,
@@ -2828,7 +2893,9 @@ mod test {
       .build();
     press_keys(&environment, &["enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       assert!(text.contains("https://plugins.dprint.dev/typescript-0.17.2.wasm"), "{text}");
       assert!(environment.take_stderr_messages().is_empty());
     });
@@ -2846,7 +2913,7 @@ mod test {
       .build();
     environment.clone().run_in_runtime(async move {
       let text = get_init_config_file_text(
-        &environment,
+        &Downloader::for_testing(&environment),
         GetInitConfigFileTextOptions {
           non_interactive: true,
           ..Default::default()
@@ -2889,7 +2956,9 @@ mod test {
       .build();
     press_keys(&environment, &["down", "space", "down", "down", "space", "enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       // the json plugin is pre-selected (the config file is JSON), and the
       // ones selected from the rest go where dprint lists them among it
       assert_eq!(
@@ -2929,7 +2998,9 @@ mod test {
     // only the json plugin is pre-selected
     press_keys(&environment, &["enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       assert_eq!(
         text,
         r#"{
@@ -2960,7 +3031,9 @@ mod test {
       .build();
     press_keys(&environment, &["space", "enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       assert_eq!(
         text,
         r#"{
@@ -2988,7 +3061,9 @@ mod test {
     // unselects the json plugin, which is the active one, and selects the last
     press_keys(&environment, &["space", "down", "down", "space", "enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       assert_eq!(
         text,
         r#"{
@@ -3008,7 +3083,9 @@ mod test {
   fn should_get_initialization_text_when_cannot_access_url() {
     let environment = TestEnvironment::new();
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       assert_eq!(
         text,
         r#"{
@@ -3048,7 +3125,9 @@ mod test {
     environment.set_selection_result(1);
     press_keys(&environment, &["space", "enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       assert_eq!(
         text,
         r#"{
@@ -3085,7 +3164,9 @@ mod test {
       .build();
     press_keys(&environment, &["space", "enter"]);
     environment.clone().run_in_runtime(async move {
-      let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+      let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+        .await
+        .unwrap();
       assert_eq!(
         text,
         r#"{
@@ -3222,12 +3303,16 @@ mod test {
     environment.clone().run_in_runtime({
       let environment = environment.clone();
       async move {
-        let text = get_init_config_file_text(&environment, non_interactive_options()).await.unwrap();
+        let text = get_init_config_file_text(&Downloader::for_testing(&environment), non_interactive_options())
+          .await
+          .unwrap();
         assert!(text.contains("b-1.0.0.wasm"), "{text}");
         assert!(!text.contains("a-1.0.0.wasm"), "{text}");
 
         // shown first and marked in the prompt
-        get_init_config_file_text(&environment, Default::default()).await.unwrap();
+        get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+          .await
+          .unwrap();
         assert_eq!(take_shown_items(&environment), vec!["[x] b \u{2605} (.ts)", "[ ] a (.ts)"]);
         environment.take_stderr_messages();
       }
@@ -3254,7 +3339,9 @@ mod test {
     environment.clone().run_in_runtime({
       let environment = environment.clone();
       async move {
-        get_init_config_file_text(&environment, Default::default()).await.unwrap();
+        get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+          .await
+          .unwrap();
         // both preferred plugins for .ts are selected because the user asked for
         // each of them, which includes the one that's otherwise never pre-selected
         assert_eq!(
@@ -3280,7 +3367,7 @@ mod test {
       let environment = environment.clone();
       async move {
         get_init_plugins_to_add(
-          &environment,
+          &Downloader::for_testing(&environment),
           GetInitPluginsToAddOptions {
             existing_plugin_names: Vec::from(["a".to_string()]),
             minimum_dependency_age: None,
@@ -3323,7 +3410,7 @@ mod test {
       let environment = environment.clone();
       async move {
         get_init_plugins_to_add(
-          &environment,
+          &Downloader::for_testing(&environment),
           GetInitPluginsToAddOptions {
             existing_plugin_names: Vec::from(["a".to_string()]),
             minimum_dependency_age: None,
@@ -3361,7 +3448,7 @@ mod test {
     environment.clone().run_in_runtime({
       let environment = environment.clone();
       async move {
-        prompt_for_init_preferences(&environment, None).await.unwrap();
+        prompt_for_init_preferences(&Downloader::for_testing(&environment), None).await.unwrap();
         let screens = take_screens(&environment);
         // nothing in the directory is highlighted or selected here
         assert_eq!(screens[0], vec!["> [ ] a (.ts)", "  [ ] b (.ts)", "  [ ] c (.md)"]);
@@ -3386,7 +3473,9 @@ mod test {
         // the next time `b` is selected instead of `a`, and `c` has no files
         // here but keeps its place ahead of the plugins that aren't preferred
         press_keys(&environment, &["enter"]);
-        get_init_config_file_text(&environment, Default::default()).await.unwrap();
+        get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+          .await
+          .unwrap();
         assert_eq!(
           take_screens(&environment)[0],
           vec!["> [x] b \u{2605} (.ts)", "  [ ] c \u{2605} (.md)", "  [ ] a (.ts)"]
@@ -3420,11 +3509,11 @@ mod test {
       async move {
         // it stays where it is, so nothing was changed
         press_keys(&environment, &["enter"]);
-        prompt_for_init_preferences(&environment, None).await.unwrap();
+        prompt_for_init_preferences(&Downloader::for_testing(&environment), None).await.unwrap();
         assert_eq!(environment.take_stdout_messages(), vec!["\nThe plugin preferences are the same as they were."]);
         // and it stays ahead of what's selected after it
         press_keys(&environment, &["down", "space", "enter"]);
-        prompt_for_init_preferences(&environment, None).await.unwrap();
+        prompt_for_init_preferences(&Downloader::for_testing(&environment), None).await.unwrap();
         assert_eq!(
           read_init_preferences(&environment),
           InitPreferences {
@@ -3435,7 +3524,7 @@ mod test {
 
         // `b` is listed first, and goes from preferred to avoided to neither
         press_keys(&environment, &["space", "space", "enter"]);
-        prompt_for_init_preferences(&environment, None).await.unwrap();
+        prompt_for_init_preferences(&Downloader::for_testing(&environment), None).await.unwrap();
         assert_eq!(
           read_init_preferences(&environment),
           InitPreferences {
@@ -3470,12 +3559,16 @@ mod test {
       let environment = environment.clone();
       async move {
         // `b` gets the .ts files `a` would have claimed
-        let text = get_init_config_file_text(&environment, non_interactive_options()).await.unwrap();
+        let text = get_init_config_file_text(&Downloader::for_testing(&environment), non_interactive_options())
+          .await
+          .unwrap();
         assert!(text.contains("b-1.0.0.wasm"), "{text}");
         assert!(!text.contains("a-1.0.0.wasm"), "{text}");
 
         // and `a` is marked under the plugins that aren't avoided
-        get_init_config_file_text(&environment, Default::default()).await.unwrap();
+        get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+          .await
+          .unwrap();
         let lines = environment.take_prompt_screens().remove(0).lines;
         assert!(
           lines[1].ends_with("\u{2605}: preferred, \u{2717}: avoided (dprint init --preferences)"),
@@ -3487,7 +3580,7 @@ mod test {
         // a config file that has it still has it handle its files
         press_keys(&environment, &["enter"]);
         get_init_plugins_to_add(
-          &environment,
+          &Downloader::for_testing(&environment),
           GetInitPluginsToAddOptions {
             existing_plugin_names: Vec::from(["a".to_string()]),
             minimum_dependency_age: None,
@@ -3526,7 +3619,7 @@ mod test {
       async move {
         // `a` goes from neither to preferred to avoided
         press_keys(&environment, &["down", "space", "space", "enter"]);
-        prompt_for_init_preferences(&environment, None).await.unwrap();
+        prompt_for_init_preferences(&Downloader::for_testing(&environment), None).await.unwrap();
         assert_eq!(take_screens(&environment)[3], vec!["  [x] b (.ts)", "> [-] a (.ts)"]);
         assert_eq!(
           read_init_preferences(&environment),
@@ -3539,7 +3632,7 @@ mod test {
 
         // it starts out avoided at the bottom and goes back to neither
         press_keys(&environment, &["down", "space", "enter"]);
-        prompt_for_init_preferences(&environment, None).await.unwrap();
+        prompt_for_init_preferences(&Downloader::for_testing(&environment), None).await.unwrap();
         assert_eq!(take_screens(&environment)[0], vec!["> [x] b (.ts)", "  [-] a (.ts)"]);
         assert_eq!(read_init_preferences(&environment), preferences);
         environment.take_stdout_messages();
@@ -3570,7 +3663,7 @@ mod test {
       async move {
         // `a` goes from neither to preferred to avoided
         press_keys(&environment, &["down", "space", "space", "enter"]);
-        prompt_for_init_preferences(&environment, None).await.unwrap();
+        prompt_for_init_preferences(&Downloader::for_testing(&environment), None).await.unwrap();
         let settings = serde_json::from_str::<serde_json::Value>(&environment.read_file(&settings_file_path).unwrap()).unwrap();
         assert_eq!(
           settings,
@@ -3601,24 +3694,30 @@ mod test {
     environment.clone().run_in_runtime({
       let environment = environment.clone();
       async move {
-        get_init_config_file_text(&environment, non_interactive_options()).await.unwrap();
-        get_init_config_file_text(&environment, Default::default()).await.unwrap();
+        get_init_config_file_text(&Downloader::for_testing(&environment), non_interactive_options())
+          .await
+          .unwrap();
+        get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+          .await
+          .unwrap();
         assert!(!environment.path_exists(PREFERENCES_PATH));
 
         // selecting and moving the config file's plugins isn't remembered
         press_keys(&environment, &["space", "shift+down", "enter"]);
-        get_init_config_file_text(&environment, Default::default()).await.unwrap();
+        get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+          .await
+          .unwrap();
         assert!(!environment.path_exists(PREFERENCES_PATH));
 
         // and neither is what was done to the preferred plugins before cancelling
         press_keys(&environment, &["space", "esc"]);
-        let err = prompt_for_init_preferences(&environment, None).await.unwrap_err();
+        let err = prompt_for_init_preferences(&Downloader::for_testing(&environment), None).await.unwrap_err();
         assert_eq!(err.to_string(), "Selection cancelled.");
         assert!(!environment.path_exists(PREFERENCES_PATH));
 
         // saving them unchanged doesn't write anything either
         press_keys(&environment, &["enter"]);
-        prompt_for_init_preferences(&environment, None).await.unwrap();
+        prompt_for_init_preferences(&Downloader::for_testing(&environment), None).await.unwrap();
         assert!(!environment.path_exists(PREFERENCES_PATH));
         assert_eq!(environment.take_stdout_messages(), vec!["\nThe plugin preferences are the same as they were."]);
         environment.take_stderr_messages();
@@ -3643,7 +3742,9 @@ mod test {
     environment.clone().run_in_runtime({
       let environment = environment.clone();
       async move {
-        let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+        let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+          .await
+          .unwrap();
         let screens = take_screens(&environment);
         // no loader was provided and nothing was chosen yet
         assert_eq!(
@@ -3689,7 +3790,7 @@ mod test {
     environment.clone().run_in_runtime({
       let environment = environment.clone();
       async move {
-        prompt_for_init_preferences(&environment, None).await.unwrap();
+        prompt_for_init_preferences(&Downloader::for_testing(&environment), None).await.unwrap();
         let screens = take_screens(&environment);
         assert_eq!(screens[4], vec!["> [x] a (.ts) \u{2014} customized", "  [ ] b (.yaml)"]);
         environment.take_stdout_messages();
@@ -3706,7 +3807,9 @@ mod test {
         );
 
         // the next time `a` doesn't claim .yaml, so `b` is selected for it
-        let text = get_init_config_file_text(&environment, non_interactive_options()).await.unwrap();
+        let text = get_init_config_file_text(&Downloader::for_testing(&environment), non_interactive_options())
+          .await
+          .unwrap();
         assert_eq!(
           text,
           r#"{
@@ -3742,7 +3845,9 @@ mod test {
     environment.clone().run_in_runtime({
       let environment = environment.clone();
       async move {
-        let text = get_init_config_file_text(&environment, Default::default()).await.unwrap();
+        let text = get_init_config_file_text(&Downloader::for_testing(&environment), Default::default())
+          .await
+          .unwrap();
         assert_eq!(take_screens(&environment)[1][..3], ["  Files to format:", "> [x] .rs", "  [x] .go"]);
         // the plugin doesn't match .go on its own, so there's nothing to negate
         assert!(text.contains("rustfmt"), "{text}");
@@ -3787,7 +3892,9 @@ mod test {
     environment.clone().run_in_runtime({
       let environment = environment.clone();
       async move {
-        prompt_for_init_preferences(&environment, Some(options_loader.clone())).await.unwrap();
+        prompt_for_init_preferences(&Downloader::for_testing(&environment), Some(options_loader.clone()))
+          .await
+          .unwrap();
         environment.take_stdout_messages();
         assert_eq!(load_count.get(), 1);
         assert_eq!(
@@ -3817,14 +3924,18 @@ mod test {
         assert_eq!(read_init_preferences(&environment), expected_preferences);
 
         // the next time it's written without anything being downloaded
-        let text = get_init_config_file_text(&environment, non_interactive_options()).await.unwrap();
+        let text = get_init_config_file_text(&Downloader::for_testing(&environment), non_interactive_options())
+          .await
+          .unwrap();
         assert_eq!(text, expected_text);
         assert_eq!(load_count.get(), 1);
 
         // and the editor starts out with what was remembered, where resetting
         // the line width to its default is only for this config file
         press_keys(&environment, &["right", "wait", "down", "delete", "left", "enter"]);
-        let text = get_init_config_file_text(&environment, options_with_loader(options_loader)).await.unwrap();
+        let text = get_init_config_file_text(&Downloader::for_testing(&environment), options_with_loader(options_loader))
+          .await
+          .unwrap();
         assert!(text.contains("\"lineWidth\": 100"), "{text}");
         let screens = take_screens(&environment);
         assert_eq!(
@@ -3866,7 +3977,9 @@ mod test {
     environment.clone().run_in_runtime({
       let environment = environment.clone();
       async move {
-        let text = get_init_config_file_text(&environment, options_with_loader(options_loader)).await.unwrap();
+        let text = get_init_config_file_text(&Downloader::for_testing(&environment), options_with_loader(options_loader))
+          .await
+          .unwrap();
         // what was loading the options was dropped without being started
         assert_eq!(load_count.get(), 0);
         assert_eq!(
@@ -3930,7 +4043,9 @@ mod test {
     environment.clone().run_in_runtime({
       let environment = environment.clone();
       async move {
-        let text = get_init_config_file_text(&environment, options_with_loader(options_loader)).await.unwrap();
+        let text = get_init_config_file_text(&Downloader::for_testing(&environment), options_with_loader(options_loader))
+          .await
+          .unwrap();
         assert_eq!(load_count.get(), 1);
         assert_eq!(
           take_screens(&environment)[11],
@@ -3963,7 +4078,7 @@ mod test {
       let environment = environment.clone();
       async move {
         let plugins = get_init_plugins_to_add(
-          &environment,
+          &Downloader::for_testing(&environment),
           GetInitPluginsToAddOptions {
             existing_plugin_names: Vec::from(["a".to_string()]),
             minimum_dependency_age: None,

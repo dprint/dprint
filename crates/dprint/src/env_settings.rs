@@ -1,27 +1,29 @@
-use std::ffi::OsString;
-
-use super::Environment;
+use crate::environment::Environment;
 use crate::incremental::INCREMENTAL_ENV_VAR_NAME;
 use crate::incremental::IncrementalMode;
 use crate::plugins::AUTO_INSTALL_ENV_VAR_NAME;
 use crate::plugins::AutoInstall;
 use crate::utils::ALLOWED_HOSTS_ENV_VAR_NAME;
 use crate::utils::AllowedHosts;
+use crate::utils::EnvProxies;
 
 /// The settings from dprint's environment variables, which are only read and
-/// parsed when the environment is created.
+/// parsed once.
 #[derive(Debug)]
 pub struct EnvSettings {
   pub allowed_hosts: EnvSetting<AllowedHosts>,
   pub auto_install: EnvSetting<AutoInstall>,
   pub incremental: EnvSetting<Option<IncrementalMode>>,
+  pub proxies: EnvProxies,
 }
 
 impl EnvSettings {
-  pub fn new(env_var: impl Fn(&str) -> Option<OsString>) -> Self {
+  pub fn new(environment: &impl Environment) -> Self {
+    let env_var = |name: &str| environment.env_var(name);
     EnvSettings {
       allowed_hosts: AllowedHosts::parse_env_var(env_var(ALLOWED_HOSTS_ENV_VAR_NAME)),
       auto_install: AutoInstall::parse_env_var(env_var(AUTO_INSTALL_ENV_VAR_NAME)),
+      proxies: EnvProxies::new(env_var),
       incremental: IncrementalMode::parse_env_var(env_var(INCREMENTAL_ENV_VAR_NAME)),
     }
   }

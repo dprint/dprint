@@ -10,12 +10,14 @@ use thiserror::Error;
 
 use crate::AppError;
 use crate::arg_parser::parse_args;
+use crate::env_settings::EnvSettings;
 use crate::environment::Environment;
 use crate::environment::TestEnvironment;
 use crate::plugins::PluginCache;
 use crate::plugins::PluginResolver;
 use crate::plugins::PluginResolverOptions;
 use crate::run_cli::run_cli;
+use crate::utils::Downloader;
 use crate::utils::TestStdInReader;
 
 // macro lifted from Deno's codebase
@@ -206,14 +208,16 @@ pub fn run_test_cli(args: Vec<&str>, environment: &TestEnvironment) -> Result<()
 pub fn run_test_cli_with_stdin(args: Vec<&str>, environment: &TestEnvironment, stdin_reader: TestStdInReader) -> Result<(), TestAppError> {
   let mut args: Vec<String> = args.into_iter().map(String::from).collect();
   args.insert(0, String::from(""));
-  let args = parse_args(args, stdin_reader).map_err(|err| Into::<AppError>::into(err))?;
-  let plugin_cache = PluginCache::new(environment.clone());
+  let mut args = parse_args(args, stdin_reader).map_err(|err| Into::<AppError>::into(err))?;
+  let env_settings = EnvSettings::new(environment);
+  args.set_env_settings(&env_settings);
+  let plugin_cache = PluginCache::new(Downloader::new(environment.clone(), &env_settings));
   let plugin_resolver = Rc::new(PluginResolver::new(
     environment.clone(),
     plugin_cache,
     PluginResolverOptions {
       reload_plugins: args.reload.plugins,
-      auto_install: args.auto_install(environment).plugins,
+      auto_install: args.auto_install().plugins,
     },
   ));
   environment.set_stdout_machine_readable(args.is_stdout_machine_readable());
@@ -222,7 +226,7 @@ pub fn run_test_cli_with_stdin(args: Vec<&str>, environment: &TestEnvironment, s
   environment.run_in_runtime({
     let environment = environment.clone();
     async move {
-      let result = run_cli(&args, &environment, &plugin_resolver).await;
+      let result = run_cli(&args, &env_settings, &environment, &plugin_resolver).await;
       plugin_resolver.clear_and_shutdown_initialized().await;
       Ok(result?)
     }

@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 
-use crate::environment::EnvSetting;
+use crate::env_settings::EnvSetting;
 
 pub const INCREMENTAL_ENV_VAR_NAME: &str = "DPRINT_INCREMENTAL";
 
@@ -75,7 +75,6 @@ impl IncrementalMode {
 #[cfg(test)]
 mod test {
   use super::*;
-  use crate::environment::Environment;
   use crate::environment::TestEnvironment;
 
   #[test]
@@ -121,7 +120,7 @@ mod test {
       (Some("Other"), None, vec![warning("Other")]),
     ] {
       environment.set_env_var(INCREMENTAL_ENV_VAR_NAME, value);
-      let setting = &environment.env_settings().incremental;
+      let setting = crate::env_settings::EnvSettings::new(&environment).incremental;
       assert_eq!(setting.value, expected, "{:?}", value);
       setting.log_warnings(&environment);
       assert_eq!(environment.take_stderr_messages(), warnings, "{:?}", value);

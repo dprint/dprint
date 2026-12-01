@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use anyhow::Error;
 use anyhow::anyhow;
 
-use crate::environment::EnvSetting;
+use crate::env_settings::EnvSetting;
 use crate::plugins::PluginSourceReference;
 use crate::utils::PluginKind;
 
@@ -126,6 +126,7 @@ pub fn unusable_plugin_error(err: Error) -> Error {
 
 #[cfg(test)]
 mod test {
+  use crate::utils::Downloader;
   use std::path::PathBuf;
 
   use pretty_assertions::assert_eq;
@@ -193,7 +194,7 @@ mod test {
       (Some("true,config"), only_config, vec!["true"]),
     ] {
       environment.set_env_var(ENV_VAR, value);
-      let setting = &environment.env_settings().auto_install;
+      let setting = crate::env_settings::EnvSettings::new(&environment).auto_install;
       assert_eq!(setting.value, expected, "{:?}", value);
       setting.log_warnings(&environment);
       assert_eq!(
@@ -464,7 +465,7 @@ mod test {
         auto_install,
         ..Default::default()
       };
-      let resolver = PluginResolver::new(environment.clone(), PluginCache::new(environment.clone()), options);
+      let resolver = PluginResolver::new(environment.clone(), PluginCache::new(Downloader::for_testing(&environment)), options);
       assert_eq!(!resolver.get_disallowed_downloads(&reference).is_empty(), asks_wasm, "{:?}", auto_install);
       assert_eq!(
         !resolver.get_disallowed_downloads(&process_reference).is_empty(),

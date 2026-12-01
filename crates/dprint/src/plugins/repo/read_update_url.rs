@@ -10,11 +10,12 @@ use url::Url;
 
 use crate::environment::DownloadOptions;
 use crate::environment::Environment;
-use crate::environment::UrlDownloader;
 use crate::plugins::PluginNpmInfo;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::ResolveNpmLatestOptions;
 use crate::plugins::ResolvedNpmPlugin;
+use crate::utils::Downloader;
+use crate::utils::FileDownloader;
 use crate::utils::PathSource;
 use crate::utils::PluginKind;
 use crate::utils::replace_control_chars;
@@ -38,8 +39,8 @@ impl PluginUpdateUrlInfo {
   /// Resolves this plugin's npm package from the registry, when it's
   /// distributed on npm. `None` means it isn't, so its url is what belongs in
   /// a config file.
-  pub async fn resolve_npm(&self, environment: &impl Environment, options: ResolveNpmLatestOptions) -> Option<Result<ResolvedNpmPlugin>> {
-    Some(self.npm.as_ref()?.resolve_latest(environment, self.plugin_kind(), options).await)
+  pub async fn resolve_npm(&self, downloader: &Downloader<impl Environment>, options: ResolveNpmLatestOptions) -> Option<Result<ResolvedNpmPlugin>> {
+    Some(self.npm.as_ref()?.resolve_latest(downloader, self.plugin_kind(), options).await)
   }
 
   /// The plugin's url as a source reference.
@@ -89,7 +90,7 @@ thread_local! {
   static WARNED_DEPRECATED_PLUGINS: RefCell<HashSet<String>> = Default::default();
 }
 
-pub async fn read_update_url(downloader: &impl UrlDownloader, url: &Url) -> Result<Option<PluginUpdateUrlInfo>> {
+pub async fn read_update_url(downloader: &impl FileDownloader, url: &Url) -> Result<Option<PluginUpdateUrlInfo>> {
   let info_bytes = match downloader.download_file(url, DownloadOptions::default()).await?.1 {
     Some(result) => result.content,
     None => return Ok(None),
@@ -142,6 +143,7 @@ pub async fn read_update_url(downloader: &impl UrlDownloader, url: &Url) -> Resu
 mod test {
   use super::*;
   use crate::environment::TestEnvironmentBuilder;
+  use crate::utils::Downloader;
 
   #[test]
   fn should_get_valid() {
@@ -158,9 +160,12 @@ mod test {
     let environment = builder.build();
     environment.clone().run_in_runtime(async move {
       assert_eq!(
-        read_update_url(&environment, &Url::parse("https://plugins.dprint.dev/plugin/latest.json").unwrap())
-          .await
-          .unwrap(),
+        read_update_url(
+          &Downloader::for_testing(&environment),
+          &Url::parse("https://plugins.dprint.dev/plugin/latest.json").unwrap()
+        )
+        .await
+        .unwrap(),
         Some(PluginUpdateUrlInfo {
           version: "version".to_string(),
           url: "url".to_string(),
@@ -170,9 +175,12 @@ mod test {
         })
       );
       assert_eq!(
-        read_update_url(&environment, &Url::parse("https://plugins.dprint.dev/plugin/latest-checksum.json").unwrap())
-          .await
-          .unwrap(),
+        read_update_url(
+          &Downloader::for_testing(&environment),
+          &Url::parse("https://plugins.dprint.dev/plugin/latest-checksum.json").unwrap()
+        )
+        .await
+        .unwrap(),
         Some(PluginUpdateUrlInfo {
           version: "version2".to_string(),
           url: "url2".to_string(),
@@ -200,7 +208,12 @@ mod test {
     environment.clone().run_in_runtime(async move {
       let read = |url: &'static str| {
         let environment = environment.clone();
-        async move { read_update_url(&environment, &Url::parse(url).unwrap()).await.unwrap().unwrap() }
+        async move {
+          read_update_url(&Downloader::for_testing(&environment), &Url::parse(url).unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+        }
       };
       assert_eq!(
         read("https://plugins.dprint.dev/plugin/latest.json").await.deprecated,
@@ -233,10 +246,13 @@ mod test {
       );
     let environment = builder.build();
     environment.clone().run_in_runtime(async move {
-      let plugin = read_update_url(&environment, &Url::parse("https://plugins.dprint.dev/plugin/latest.json").unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+      let plugin = read_update_url(
+        &Downloader::for_testing(&environment),
+        &Url::parse("https://plugins.dprint.dev/plugin/latest.json").unwrap(),
+      )
+      .await
+      .unwrap()
+      .unwrap();
       assert_eq!(
         plugin.npm,
         Some(PluginNpmInfo {
@@ -247,7 +263,7 @@ mod test {
 
       let resolved = plugin
         .resolve_npm(
-          &environment,
+          &Downloader::for_testing(&environment),
           ResolveNpmLatestOptions {
             minimum_dependency_age: None,
             force_checksum: false,
@@ -272,20 +288,26 @@ mod test {
     let environment = builder.build();
     environment.clone().run_in_runtime(async move {
       assert_eq!(
-        read_update_url(&environment, &Url::parse("https://plugins.dprint.dev/plugin/latest.json").unwrap())
-          .await
-          .err()
-          .unwrap()
-          .to_string(),
+        read_update_url(
+          &Downloader::for_testing(&environment),
+          &Url::parse("https://plugins.dprint.dev/plugin/latest.json").unwrap()
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string(),
         concat!(
           "Cannot handle schema version 205. Expected 1. This might mean your dprint CLI version ",
           "is old and isn't able to get the latest information or the registry needs to update its schema version.",
         )
       );
       assert_eq!(
-        read_update_url(&environment, &Url::parse("https://plugins.dprint.dev/plugin/not-exists.json").unwrap())
-          .await
-          .unwrap(),
+        read_update_url(
+          &Downloader::for_testing(&environment),
+          &Url::parse("https://plugins.dprint.dev/plugin/not-exists.json").unwrap()
+        )
+        .await
+        .unwrap(),
         None,
       );
     });

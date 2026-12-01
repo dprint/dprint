@@ -45,6 +45,8 @@ use crate::plugins::AutoInstallPlugins;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::ReceivedPluginInfo;
 use crate::plugins::not_installed_error;
+use crate::utils::Downloader;
+use crate::utils::FileDownloader;
 use crate::utils::NpmSpecifier;
 use crate::utils::NpmrcProxy;
 use crate::utils::PathSource;
@@ -109,6 +111,7 @@ const MAX_FILE_MATCHING_CONFIG_FILES: usize = 50;
 /// plugin never rewrites state for the others.
 pub struct PluginCache<TEnvironment: Environment> {
   environment: TEnvironment,
+  downloader: Downloader<TEnvironment>,
   fs_locks: CacheFsLockPool<TEnvironment>,
   /// Memoized npm registry resolutions keyed on (package name, config dir).
   /// The same key is hit multiple times per plugin (cache lookup, store,
@@ -128,7 +131,8 @@ impl<TEnvironment> PluginCache<TEnvironment>
 where
   TEnvironment: Environment,
 {
-  pub fn new(environment: TEnvironment) -> Self {
+  pub fn new(downloader: Downloader<TEnvironment>) -> Self {
+    let environment = downloader.environment().clone();
     PluginCache {
       fs_locks: CacheFsLockPool::new(environment.clone()),
       registry_cache: Mutex::new(HashMap::new()),
@@ -136,7 +140,12 @@ where
       set_up_hashes: Mutex::new(HashSet::new()),
       auto_install: AutoInstallPlugins::Always,
       environment,
+      downloader,
     }
+  }
+
+  pub fn downloader(&self) -> &Downloader<TEnvironment> {
+    &self.downloader
   }
 
   pub fn with_auto_install(mut self, auto_install: AutoInstallPlugins) -> Self {
@@ -364,7 +373,7 @@ where
     let start_dir = npm_source.base_dir.as_ref().map(|d| d.as_ref());
     let registry = self.resolve_registry(&npm_source.specifier.name, start_dir).ok()?;
     let url = Url::parse(&registry.url).ok()?;
-    registry.npmrc_proxy_for(&url, &self.environment.env_settings().allowed_hosts.value).cloned()
+    registry.npmrc_proxy_for(&url, self.downloader.allowed_hosts()).cloned()
   }
 
   pub async fn get_plugin_cache_item(&self, source_reference: &PluginSourceReference) -> Result<PluginCacheItem> {
@@ -379,7 +388,7 @@ where
           let base_dir = npm_source.base_dir.as_ref().map(|d| d.as_ref());
           let fallback_dir = self.environment.cwd();
           let config_dir = base_dir.unwrap_or(fallback_dir.as_ref());
-          let resolved = npm_resolution::resolve_npm_from_node_modules(&npm_source.specifier, config_dir, self.auto_install, &self.environment)
+          let resolved = npm_resolution::resolve_npm_from_node_modules(&npm_source.specifier, config_dir, self.auto_install, &self.downloader)
             .await
             .with_context(|| format!("Resolving {}", npm_source.specifier.display()))?;
           let local_ref = PluginSourceReference {
@@ -416,7 +425,7 @@ where
         registry: &registry,
         config_dir: base_dir,
       },
-      &self.environment,
+      &self.downloader,
     )
     .await?;
 
@@ -483,7 +492,7 @@ where
         registry: &registry,
         config_dir: base_dir_ref,
       },
-      &self.environment,
+      &self.downloader,
     )
     .await?;
     let checksum = resolved
@@ -533,7 +542,7 @@ where
     let plugin_kind = source_reference
       .plugin_kind()
       .ok_or_else(|| anyhow::anyhow!("Could not determine plugin kind for {}", source_reference.display()))?;
-    let (resolved_url, file) = self.environment.download_file_err_404(&remote.url, DownloadOptions::default()).await?;
+    let (resolved_url, file) = self.downloader.download_file_err_404(&remote.url, DownloadOptions::default()).await?;
     let file_bytes = file.content;
     let checksum = get_sha256_checksum(&file_bytes);
 
@@ -621,7 +630,7 @@ where
     // get bytes (resolved_source may differ from the original due to redirects)
     let (file_bytes, resolved_source) = match &source_reference.path_source {
       PathSource::Remote(remote) => {
-        let (url, file) = self.environment.download_file_err_404(&remote.url, DownloadOptions::default()).await?;
+        let (url, file) = self.downloader.download_file_err_404(&remote.url, DownloadOptions::default()).await?;
         (file.content, PathSource::new_remote(url.into_owned()))
       }
       PathSource::Local(local) => {
@@ -776,7 +785,7 @@ where
         pre_resolved_executable,
         dest: &dest,
       },
-      &self.environment,
+      &self.downloader,
     )
     .await?;
 
@@ -1068,7 +1077,7 @@ mod test {
       "/net/server/share/plugin.zip"
     };
     environment.set_download_policy(crate::utils::DownloadPolicy::for_editor(&environment));
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let mut meta = make_wasm_meta("local:/repo/plugin.json", "plugin", "1.0.0", &environment);
     let plugin_stamp = plugin_cache.stamp_for("/repo/plugin.json").unwrap();
     meta.local_stamps = Some(vec![
@@ -1123,7 +1132,7 @@ mod test {
     environment.add_remote_file("https://plugins.dprint.dev/test.wasm", WASM_PLUGIN_BYTES);
     environment.set_cpu_arch("aarch64");
 
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let plugin_source = PluginSourceReference::new_remote_from_str("https://plugins.dprint.dev/test.wasm");
     let cache_key = plugin_cache.compute_cache_key(&plugin_source.path_source)?;
     let hash = entry_hash(&cache_key, &environment);
@@ -1161,7 +1170,7 @@ mod test {
     let environment = TestEnvironment::new();
     environment.add_remote_file("https://plugins.dprint.dev/test.wasm", WASM_PLUGIN_BYTES);
     environment.set_cpu_arch("aarch64");
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let plugin_source = PluginSourceReference::new_remote_from_str("https://plugins.dprint.dev/test.wasm");
     plugin_cache.get_plugin_cache_item(&plugin_source).await?;
     environment.take_stderr_messages();
@@ -1210,7 +1219,7 @@ mod test {
     environment.set_cpu_arch("aarch64");
     environment.add_remote_file("https://plugins.dprint.dev/test.wasm", WASM_PLUGIN_BYTES);
     let expected = crate::utils::get_sha256_checksum(WASM_PLUGIN_BYTES);
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let plugin_source = PluginSourceReference::new_remote_from_str("https://plugins.dprint.dev/test.wasm");
 
     let checksum = plugin_cache.resolve_remote_for_add(&plugin_source).await?;
@@ -1237,7 +1246,7 @@ mod test {
     let tarball = create_test_npm_tarball(&[("package/plugin.wasm", WASM_PLUGIN_BYTES)]);
     let expected = crate::utils::get_sha256_checksum(&tarball);
     environment.add_remote_file_bytes("https://registry.npmjs.org/foo/-/foo-1.0.0.tgz", tarball);
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     // pathless specifier → kind detected from the package
     let specifier = NpmSpecifier {
       name: "foo".to_string(),
@@ -1269,7 +1278,7 @@ mod test {
     let original_file_path = PathBuf::from("/test.wasm");
     environment.write_file_bytes(&original_file_path, &WASM_PLUGIN_BYTES).unwrap();
 
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let plugin_source = PluginSourceReference::new_local(original_file_path.clone());
     let cache_key = plugin_cache.compute_cache_key(&plugin_source.path_source)?;
     let hash = entry_hash(&cache_key, &environment);
@@ -1313,7 +1322,7 @@ mod test {
     let path = PathBuf::from("/test.wasm");
     environment.write_file_bytes(&path, &WASM_PLUGIN_BYTES).unwrap();
 
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let source = PluginSourceReference::new_local(path.clone());
     plugin_cache.get_plugin_cache_item(&source).await?;
     assert_eq!(environment.take_stderr_messages(), vec!["Compiling /test.wasm"]);
@@ -1334,7 +1343,7 @@ mod test {
   #[tokio::test]
   async fn forget_removes_npm_extract_dir_and_artifact() -> Result<()> {
     let environment = TestEnvironment::new();
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
 
     let specifier = NpmSpecifier {
       name: "@dprint/test".to_string(),
@@ -1378,7 +1387,7 @@ mod test {
   #[tokio::test]
   async fn forget_unversioned_npm_removes_node_modules_entry() -> Result<()> {
     let environment = TestEnvironment::new();
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
 
     // simulate a node_modules layout so find_npm_plugin_local_path resolves
     let plugin_path = environment.cwd().join("node_modules").join("foo").join("plugin.wasm");
@@ -1420,7 +1429,7 @@ mod test {
     // path we have no entry to remove, so forget should be a no-op instead of
     // surfacing the internal "unversioned npm" cache-key error.
     let environment = TestEnvironment::new();
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
 
     let plugin_source = PluginSourceReference {
       path_source: PathSource::new_npm(
@@ -1441,7 +1450,7 @@ mod test {
   #[tokio::test]
   async fn cache_key_distinguishes_specifier_paths() -> Result<()> {
     let environment = TestEnvironment::new();
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let key = |path: &str| {
       let ps = PathSource::new_npm(
         NpmSpecifier {
@@ -1464,7 +1473,7 @@ mod test {
     // the cache-key code; if that's ever skipped we want a loud error rather
     // than silently bucketing all unversioned specifiers into one entry.
     let environment = TestEnvironment::new();
-    let plugin_cache = PluginCache::new(environment);
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let ps = PathSource::new_npm(
       NpmSpecifier {
         name: "foo".to_string(),
@@ -1480,7 +1489,7 @@ mod test {
   #[tokio::test]
   async fn cache_key_includes_registry() -> Result<()> {
     let environment = TestEnvironment::new();
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let ps = PathSource::new_npm(
       NpmSpecifier {
         name: "foo".to_string(),
@@ -1493,7 +1502,7 @@ mod test {
 
     // a cache pointed at a private registry resolves to a different key
     environment.set_env_var("NPM_CONFIG_REGISTRY", Some("https://private.example.com"));
-    let private_cache = PluginCache::new(environment.clone());
+    let private_cache = PluginCache::new(Downloader::for_testing(&environment));
     let private_key = private_cache.compute_cache_key(&ps)?;
     assert_ne!(default_key, private_key);
     Ok(())
@@ -1528,7 +1537,7 @@ mod test {
     environment.write_file_bytes(&plugin_json_path, plugin_json.as_bytes()).unwrap();
     environment.write_file_bytes(&archive_path, zip_bytes_v1).unwrap();
 
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let source = PathSource::new_local(environment.canonicalize(&plugin_json_path).unwrap());
     let plugin_bytes = environment.read_file_bytes(&plugin_json_path).unwrap();
 
@@ -1581,7 +1590,7 @@ mod test {
     environment.add_remote_file_bytes(packument_url, packument.to_string().into_bytes());
     environment.add_remote_file_bytes(tarball_url, create_test_npm_tarball(&[("package/plugin.wasm", WASM_PLUGIN_BYTES)]));
 
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let plugin_source = PluginSourceReference {
       path_source: PathSource::new_npm(
         NpmSpecifier {
@@ -1623,7 +1632,7 @@ mod test {
     environment.write_file("/repo/.npmrc", "@dprint:registry=https://dprint.example.com").unwrap();
     environment.write_file("/home/.npmrc", "https-proxy=http://proxy.corp:8080").unwrap();
 
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let start_dir = Some(std::path::Path::new("/repo/sub"));
     let typescript = plugin_cache.resolve_registry("@dprint/typescript", start_dir).unwrap();
     let json = plugin_cache.resolve_registry("@dprint/json", start_dir).unwrap();
@@ -1652,7 +1661,7 @@ mod test {
     environment.mk_dir_all("/project/sub").unwrap();
     environment.set_cwd("/project/sub");
 
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let plugin_source = PluginSourceReference {
       path_source: PathSource::new_npm(
         NpmSpecifier {
@@ -1675,7 +1684,7 @@ mod test {
   #[tokio::test]
   async fn npm_node_modules_resolve_missing_package_errors() -> Result<()> {
     let environment = TestEnvironment::new();
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let plugin_source = PluginSourceReference {
       path_source: PathSource::new_npm(
         NpmSpecifier {
@@ -1705,7 +1714,7 @@ mod test {
     environment.mk_dir_all("/node_modules/foo").unwrap();
     environment.write_file(&PathBuf::from("/node_modules/foo/package.json"), "{}").unwrap();
 
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let plugin_source = PluginSourceReference {
       path_source: PathSource::new_npm(
         NpmSpecifier {
@@ -1730,7 +1739,7 @@ mod test {
   #[tokio::test]
   async fn npm_node_modules_resolve_suggests_the_plugin_file_the_package_ships() -> Result<()> {
     let environment = TestEnvironment::new();
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let resolve_error = |path: &str| {
       let plugin_cache = &plugin_cache;
       let path = path.to_string();
@@ -1790,7 +1799,7 @@ mod test {
     let tarball = create_test_npm_tarball_raw_paths(&[("package/plugin.wasm", b"good"), ("package/../../../etc/passwd", b"pwned")]);
     environment.add_remote_file_bytes("https://registry.npmjs.org/evil/-/evil-1.0.0.tgz", tarball);
 
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let plugin_source = PluginSourceReference {
       path_source: PathSource::new_npm(
         NpmSpecifier {
@@ -1839,7 +1848,7 @@ mod test {
     environment.add_remote_file_redirect(original_url, cdn_plugin_url);
 
     let plugin_json_checksum = crate::utils::get_sha256_checksum(plugin_json.as_bytes());
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let plugin_source = PluginSourceReference {
       path_source: PathSource::new_remote(url::Url::parse(original_url).unwrap()),
       checksum: Some(plugin_json_checksum),

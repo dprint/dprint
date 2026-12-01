@@ -583,7 +583,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
   ) -> Self {
     let workspace = Self {
       ensure_stable_format: EnsureStableFormat::for_editor(&environment),
-      config_schema_builder: ConfigJsonSchemaBuilder::new(environment.clone()),
+      config_schema_builder: ConfigJsonSchemaBuilder::new(scope_container.downloader().clone()),
       initial_log_level: environment.log_level(),
       client_kind: Cell::new(ClientKind::LanguageClient {
         supports_message_actions: false,

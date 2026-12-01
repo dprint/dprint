@@ -5,10 +5,8 @@ use url::Url;
 
 use super::HostPattern;
 use super::get_proxy_url;
-use crate::environment::DownloadOptions;
+use crate::env_settings::EnvSetting;
 use crate::environment::DownloadProxy;
-use crate::environment::EnvSetting;
-use crate::environment::Environment;
 
 pub const ALLOWED_HOSTS_ENV_VAR_NAME: &str = "DPRINT_ALLOWED_HOSTS";
 
@@ -30,20 +28,6 @@ pub enum AllowedHosts {
 }
 
 impl AllowedHosts {
-  #[cfg(test)]
-  pub fn any() -> Self {
-    AllowedHosts::Any
-  }
-
-  /// Gets the hosts that a request with the options may connect to.
-  pub fn for_download(environment: &impl Environment, options: &DownloadOptions<'_>) -> Self {
-    match environment.env_settings().allowed_hosts.value.clone() {
-      AllowedHosts::Any if options.https_only => AllowedHosts::AnyHttps,
-      // these already only allow https
-      allowed_hosts => allowed_hosts,
-    }
-  }
-
   /// Parses the value of the environment variable, where the values that aren't
   /// valid match nothing.
   pub fn parse_env_var(value: Option<OsString>) -> EnvSetting<Self> {
@@ -165,9 +149,10 @@ mod test {
   use pretty_assertions::assert_eq;
 
   use super::*;
+  use crate::environment::DownloadOptions;
+  use crate::environment::Environment;
   use crate::environment::TestEnvironment;
   use crate::environment::TestEnvironmentBuilder;
-  use crate::environment::UrlDownloader;
   use crate::plugins::PluginCache;
   use crate::plugins::PluginResolver;
   use crate::plugins::PluginResolverOptions;
@@ -176,6 +161,8 @@ mod test {
   use crate::test_helpers::get_singular_formatted_text;
   use crate::test_helpers::run_test_cli;
   use crate::utils::DownloadPolicy;
+  use crate::utils::Downloader;
+  use crate::utils::FileDownloader;
   use crate::utils::NpmrcProxy;
   use crate::utils::UntrustedDownloadError;
 
@@ -230,7 +217,7 @@ mod test {
       (Some("a.com/path"), Some(vec![]), vec!["a.com/path"]),
     ] {
       environment.set_env_var(ENV_VAR, value);
-      let setting = &environment.env_settings().allowed_hosts;
+      let setting = crate::env_settings::EnvSettings::new(&environment).allowed_hosts;
       assert_eq!(setting.value, expected.map_or(AllowedHosts::Any, AllowedHosts::Listed), "{:?}", value);
       setting.log_warnings(&environment);
       assert_eq!(
@@ -434,7 +421,11 @@ mod test {
     environment.add_remote_file_bytes("https://other.com/a", Vec::new());
     environment.clone().run_in_runtime(async move {
       let url = parse("https://example.com/a");
-      let err = environment.download_file(&url, DownloadOptions::default()).await.err().unwrap();
+      let err = Downloader::for_testing(&environment)
+        .download_file(&url, DownloadOptions::default())
+        .await
+        .err()
+        .unwrap();
       assert!(HostNotAllowedError::is_in(&err));
       assert_eq!(environment.remote_file_request_count("https://other.com/a"), 0);
     });
@@ -467,7 +458,12 @@ mod test {
     environment.add_remote_file_bytes(other_url, Vec::new());
     environment.set_env_var(ENV_VAR, Some("registry.npmjs.org,example.com"));
     environment.clone().run_in_runtime(async move {
-      let download = async |url: &str| environment.download_file(&parse(url), DownloadOptions::default()).await.map(|_| ());
+      let download = async |url: &str| {
+        Downloader::for_testing(&environment)
+          .download_file(&parse(url), DownloadOptions::default())
+          .await
+          .map(|_| ())
+      };
       assert!(download(npm_url).await.is_ok());
       // it's allowed, but isn't trusted
       assert!(UntrustedDownloadError::find(&download(other_url).await.err().unwrap()).is_some());
@@ -498,7 +494,11 @@ mod test {
       setting: "http://proxy.example".to_string(),
     };
     let get_downloads = |plugin: &PluginSourceReference| {
-      let resolver = PluginResolver::new(environment.clone(), PluginCache::new(environment.clone()), PluginResolverOptions::default());
+      let resolver = PluginResolver::new(
+        environment.clone(),
+        PluginCache::new(Downloader::for_testing(&environment)),
+        PluginResolverOptions::default(),
+      );
       resolver.get_disallowed_downloads(plugin)
     };
     assert_eq!(get_downloads(&url_plugin), vec!["https://example.com/plugin.wasm"]);
@@ -566,31 +566,6 @@ mod test {
     assert!(!text.contains("Latest version"));
     assert_eq!(environment.take_stderr_messages(), Vec::<String>::new());
     assert_eq!(environment.remote_file_request_count(cli_url), 0);
-  }
-
-  #[test]
-  fn should_only_allow_https_when_requested() {
-    let environment = TestEnvironment::new();
-    let options = DownloadOptions {
-      https_only: true,
-      ..Default::default()
-    };
-    let https_url = parse("https://github.com/file");
-    let http_url = parse("http://github.com/file");
-    let hosts = AllowedHosts::for_download(&environment, &options);
-    assert!(hosts.ensure_allows_url(&https_url).is_ok());
-    assert!(hosts.ensure_allows_proxy(&https_url, "http://proxy.example:8080").is_ok());
-    assert!(hosts.ensure_allows_url(&http_url).is_err());
-    // not otherwise
-    let hosts = AllowedHosts::for_download(&environment, &DownloadOptions::default());
-    assert!(hosts.ensure_allows_url(&http_url).is_ok());
-    // the allowed hosts still apply
-    for (value, expected) in [("github.com", true), ("*", true), ("registry.npmjs.org", false), (",", false)] {
-      environment.set_env_var(ENV_VAR, Some(value));
-      let hosts = AllowedHosts::for_download(&environment, &options);
-      assert_eq!(hosts.ensure_allows_url(&https_url).is_ok(), expected, "{}", value);
-      assert!(hosts.ensure_allows_url(&http_url).is_err(), "{}", value);
-    }
   }
 
   #[test]
@@ -664,7 +639,7 @@ mod test {
   fn get_allowed_hosts(value: &str) -> AllowedHosts {
     let environment = TestEnvironment::new();
     environment.set_env_var(ENV_VAR, Some(value));
-    environment.env_settings().allowed_hosts.value.clone()
+    AllowedHosts::parse_env_var(environment.env_var(ENV_VAR)).value
   }
 
   fn parse(url: &str) -> Url {

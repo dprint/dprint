@@ -48,14 +48,11 @@ use sys_traits::SystemRandom;
 use sys_traits::SystemTimeNow;
 use sys_traits::ThreadSleep;
 use sys_traits::impls::InMemorySys;
-use url::Url;
 
 use dprint_core::async_runtime::async_trait;
 
 use super::CanonicalizedPathBuf;
-use super::DownloadOptions;
 use super::DownloadedFile;
-use super::EnvSettings;
 use super::Environment;
 use super::FileLock;
 use super::FilePermissions;
@@ -63,7 +60,7 @@ use super::FilesWatcher;
 use super::PathKind;
 use super::UrlDownloader;
 use crate::plugins::CompilationResult;
-use crate::utils::AllowedHosts;
+use crate::utils::AllowedRequest;
 use crate::utils::DownloadPolicy;
 use crate::utils::LogLevel;
 use crate::utils::OutputSink;
@@ -171,6 +168,8 @@ pub struct TestEnvironment {
   /// Last `DownloadOptions` seen for each URL, rendered for assertions.
   remote_file_options: Arc<Mutex<HashMap<String, String>>>,
   remote_file_proxies: Arc<Mutex<HashMap<String, String>>>,
+  /// Proxy each URL was last sent through.
+  remote_file_resolved_proxies: Arc<Mutex<HashMap<String, Option<String>>>>,
   /// Number of times each URL was requested.
   remote_file_request_counts: Arc<Mutex<HashMap<String, usize>>>,
   /// Number of times each file was read (whether or not it existed).
@@ -251,6 +250,7 @@ impl TestEnvironment {
       remote_file_auth: Default::default(),
       remote_file_options: Default::default(),
       remote_file_proxies: Default::default(),
+      remote_file_resolved_proxies: Default::default(),
       remote_file_request_counts: Default::default(),
       file_read_counts: Default::default(),
       canonicalize_counts: Default::default(),
@@ -364,6 +364,11 @@ impl TestEnvironment {
   /// Takes the debug text of the `DownloadProxy` the url was last requested with.
   pub fn take_remote_file_proxy(&self, url: &str) -> Option<String> {
     self.remote_file_proxies.lock().remove(url)
+  }
+
+  /// Takes the proxy the url was last sent through.
+  pub fn take_remote_file_resolved_proxy(&self, url: &str) -> Option<String> {
+    self.remote_file_resolved_proxies.lock().remove(url).flatten()
   }
 
   /// Gets the number of times the URL was requested.
@@ -857,9 +862,13 @@ impl SystemTimeNow for TestEnvironment {
 
 #[async_trait(?Send)]
 impl UrlDownloader for TestEnvironment {
-  async fn download_file_no_redirects(&self, url: &Url, options: DownloadOptions<'_>) -> Result<Option<DownloadedFile>> {
-    AllowedHosts::for_download(self, &options).ensure_allows_download(url, options.proxy)?;
-    self.download_policy.lock().ensure_allows_download(url, options.proxy)?;
+  async fn send_request(&self, request: &AllowedRequest<'_>) -> Result<Option<DownloadedFile>> {
+    let url = request.url();
+    let options = request.options();
+    self
+      .remote_file_resolved_proxies
+      .lock()
+      .insert(url.to_string(), request.proxy().map(|proxy| proxy.to_string()));
     self.remote_file_auth.lock().insert(url.to_string(), options.auth.map(|s| s.to_string()));
     self.remote_file_proxies.lock().insert(url.to_string(), format!("{:?}", options.proxy));
     self.remote_file_options.lock().insert(url.to_string(), format!("{:?}", options));
@@ -906,11 +915,6 @@ impl Environment for TestEnvironment {
 
   fn env_var(&self, name: &str) -> Option<OsString> {
     self.sys.env_var_os(name)
-  }
-
-  fn env_settings(&self) -> Arc<EnvSettings> {
-    // not stored because tests change the environment variables
-    Arc::new(EnvSettings::new(|name| self.sys.env_var_os(name)))
   }
 
   fn get_staged_files(&self) -> Result<Vec<PathBuf>> {

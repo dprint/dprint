@@ -54,7 +54,7 @@ pub async fn stdin_fmt<TEnvironment: Environment>(
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
 ) -> Result<()> {
-  let mut config = resolve_config_from_args(args, environment).await?;
+  let mut config = resolve_config_from_args(args, plugin_resolver.downloader()).await?;
   let resolved_file_path = if environment.is_absolute_path(&cmd.file_name_or_path) {
     // canonicalize the file path, then check if it's in the list of file paths.
     let resolved_file_path = environment.canonicalize_maybe_not_exists(&cmd.file_name_or_path)?;
@@ -224,6 +224,7 @@ pub async fn check<TEnvironment: Environment>(
         get_incremental_file(
           GetIncrementalFileOptions {
             incremental_cli_arg: cmd.incremental,
+            incremental_env_var: args.env_incremental,
             is_partial_run: cmd.patterns.is_partial_run(),
           },
           config,
@@ -441,6 +442,7 @@ pub async fn format<TEnvironment: Environment>(
         get_incremental_file(
           GetIncrementalFileOptions {
             incremental_cli_arg: cmd.incremental,
+            incremental_env_var: args.env_incremental,
             is_partial_run: cmd.patterns.is_partial_run(),
           },
           config,

@@ -24,6 +24,7 @@ use crate::plugins::ReceivedPluginInfo;
 use crate::plugins::ThreadWasmPlugin;
 use crate::utils::AsyncCell;
 use crate::utils::DownloadPolicy;
+use crate::utils::Downloader;
 use crate::utils::PathSource;
 
 pub struct PluginWrapper {
@@ -106,6 +107,10 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
       reloaded: Default::default(),
       warned_untrusted_config_keys: Default::default(),
     }
+  }
+
+  pub fn downloader(&self) -> &Downloader<TEnvironment> {
+    self.plugin_cache.downloader()
   }
 
   pub async fn shutdown_unused(&self, used_plugins: &[Rc<PluginWrapper>]) {
@@ -231,7 +236,7 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
     match self.plugin_cache.get_download_url(plugin_reference) {
       // resolving it errors instead of downloading it, so there's nothing to ask about
       Ok(_) if !self.options.auto_install.allows(plugin_reference) => return downloads,
-      Ok(Some(url)) if self.environment.env_settings().allowed_hosts.value.ensure_allows_url(&url).is_err() => return downloads,
+      Ok(Some(url)) if self.downloader().allowed_hosts().ensure_allows_url(&url).is_err() => return downloads,
       // a registry allows each package from it, unlike a url
       Ok(Some(url)) if is_npm => {
         if let Err(err) = download_policy.ensure_allows_npm_registry(&url) {
@@ -274,10 +279,8 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
           && let PathSource::Remote(source) = &plugin_reference.path_source
         {
           self
-            .environment
-            .env_settings()
-            .allowed_hosts
-            .value
+            .downloader()
+            .allowed_hosts()
             .ensure_allows_url(&source.url)
             .with_context(|| format!("Cannot reload plugin {}", plugin_reference.display()))?;
         }
@@ -334,6 +337,7 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
 mod test {
   use super::*;
   use crate::environment::TestEnvironmentBuilder;
+  use crate::utils::Downloader;
 
   #[cfg(windows)]
   #[test]
@@ -347,7 +351,11 @@ mod test {
     // ex. a file that sets a company's registry for its scope, which isn't in the test file system
     environment.symlink(r"\\server\share\dir\npmrc", "/repo/.npmrc").unwrap();
     environment.set_download_policy(DownloadPolicy::for_editor(&environment));
-    let resolver = PluginResolver::new(environment.clone(), PluginCache::new(environment.clone()), PluginResolverOptions::default());
+    let resolver = PluginResolver::new(
+      environment.clone(),
+      PluginCache::new(Downloader::for_testing(&environment)),
+      PluginResolverOptions::default(),
+    );
     let reference = PluginSourceReference {
       path_source: PathSource::new_npm(
         NpmSpecifier {
@@ -385,7 +393,7 @@ mod test {
         // cached by a previous process
         let resolver = Rc::new(PluginResolver::new(
           environment.clone(),
-          PluginCache::new(environment.clone()),
+          PluginCache::new(Downloader::for_testing(&environment)),
           PluginResolverOptions::default(),
         ));
         resolver.resolve_plugins(vec![reference.clone()]).await.unwrap();
@@ -395,7 +403,7 @@ mod test {
         // reloading downloads it again, but only once in the process
         let resolver = Rc::new(PluginResolver::new(
           environment.clone(),
-          PluginCache::new(environment.clone()),
+          PluginCache::new(Downloader::for_testing(&environment)),
           PluginResolverOptions {
             reload_plugins: true,
             ..Default::default()
@@ -411,7 +419,7 @@ mod test {
         // not reloading uses the cache
         let resolver = Rc::new(PluginResolver::new(
           environment.clone(),
-          PluginCache::new(environment.clone()),
+          PluginCache::new(Downloader::for_testing(&environment)),
           PluginResolverOptions::default(),
         ));
         resolver.resolve_plugins(vec![reference]).await.unwrap();
@@ -442,7 +450,7 @@ mod test {
       async move {
         let resolver = Rc::new(PluginResolver::new(
           environment.clone(),
-          PluginCache::new(environment.clone()),
+          PluginCache::new(Downloader::for_testing(&environment)),
           PluginResolverOptions {
             auto_install: AutoInstallPlugins::Never,
             ..Default::default()
@@ -472,7 +480,7 @@ mod test {
       async move {
         let resolver = Rc::new(PluginResolver::new(
           environment.clone(),
-          PluginCache::new(environment.clone()),
+          PluginCache::new(Downloader::for_testing(&environment)),
           PluginResolverOptions::default(),
         ));
         resolver.resolve_plugins(vec![reference.clone()]).await.unwrap();
@@ -482,7 +490,7 @@ mod test {
         // a cached plugin is used without downloading it again
         let resolver = Rc::new(PluginResolver::new(
           environment.clone(),
-          PluginCache::new(environment.clone()),
+          PluginCache::new(Downloader::for_testing(&environment)),
           PluginResolverOptions {
             auto_install: AutoInstallPlugins::Never,
             ..Default::default()
@@ -495,7 +503,7 @@ mod test {
         // and `--reload` cannot be used to download it again
         let resolver = Rc::new(PluginResolver::new(
           environment.clone(),
-          PluginCache::new(environment.clone()),
+          PluginCache::new(Downloader::for_testing(&environment)),
           PluginResolverOptions {
             reload_plugins: true,
             auto_install: AutoInstallPlugins::Never,

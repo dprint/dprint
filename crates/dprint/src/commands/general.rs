@@ -57,7 +57,7 @@ pub async fn output_help<TEnvironment: Environment>(
     }
   }
 
-  if let Some(latest_version) = is_out_of_date(environment).await {
+  if let Some(latest_version) = is_out_of_date(plugin_resolver.downloader()).await {
     log_stdout_info!(
       environment,
       "\nLatest version: {} (Current is {})\nDownload the latest version by running: dprint upgrade",

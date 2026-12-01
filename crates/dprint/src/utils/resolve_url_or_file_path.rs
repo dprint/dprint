@@ -17,6 +17,8 @@ use crate::environment::Environment;
 use crate::plugins::config_file_not_installed_error;
 use crate::plugins::config_file_reload_error;
 use crate::utils::DownloadPolicy;
+use crate::utils::Downloader;
+use crate::utils::FileDownloader;
 use crate::utils::HostNotAllowedError;
 use crate::utils::RemotePathSource;
 use crate::utils::UntrustedDownloadError;
@@ -67,12 +69,13 @@ pub async fn resolve_url_or_file_path_to_file_with_cache<TEnvironment: Environme
   url_or_file_path: &str,
   base: &PathSource,
   cache_mode: RemoteCacheMode,
-  environment: &TEnvironment,
+  downloader: &Downloader<TEnvironment>,
 ) -> Result<ResolvedFilePathWithBytes> {
+  let environment = downloader.environment();
   let path_source = resolve_url_or_file_path_to_path_source(url_or_file_path, base, environment)?;
 
   match &path_source {
-    PathSource::Remote(remote_path_source) => resolve_url_to_file_with_cache(&remote_path_source.url, cache_mode, environment).await,
+    PathSource::Remote(remote_path_source) => resolve_url_to_file_with_cache(&remote_path_source.url, cache_mode, downloader).await,
     PathSource::Local(local_path_source) => {
       let content = environment.read_file_bytes(&local_path_source.path)?;
       Ok(ResolvedFilePathWithBytes {
@@ -99,8 +102,9 @@ pub fn is_url_cached(url: &Url, environment: &impl Environment) -> bool {
 async fn resolve_url_to_file_with_cache<TEnvironment: Environment>(
   url: &Url,
   cache_mode: RemoteCacheMode,
-  environment: &TEnvironment,
+  downloader: &Downloader<TEnvironment>,
 ) -> Result<ResolvedFilePathWithBytes> {
+  let environment = downloader.environment();
   let cache = HttpCache::new(environment.clone(), environment.get_cache_dir().join("remote"));
 
   if let Some(cached) = read_cached_chain(&cache, url, |metadata| cache.uses_cached(metadata, cache_mode))? {
@@ -115,7 +119,7 @@ async fn resolve_url_to_file_with_cache<TEnvironment: Environment>(
     });
   }
 
-  match download_through_cache(&cache, url, cache_mode, environment).await {
+  match download_through_cache(&cache, url, cache_mode, downloader).await {
     Ok(Some(result)) => Ok(result),
     Ok(None) => bail!("Error downloading {} - 404 Not Found", url),
     Err(err) => match read_cached_chain(&cache, url, |_| true) {
@@ -210,7 +214,7 @@ async fn download_through_cache<TEnvironment: Environment>(
   cache: &HttpCache<TEnvironment>,
   url: &Url,
   cache_mode: RemoteCacheMode,
-  environment: &TEnvironment,
+  downloader: &Downloader<TEnvironment>,
 ) -> Result<Option<ResolvedFilePathWithBytes>> {
   let mut current_url = url.clone();
   for i in 0..=MAX_REDIRECTS {
@@ -232,7 +236,7 @@ async fn download_through_cache<TEnvironment: Environment>(
       _ => CacheValidators::default(),
     };
 
-    let Some(result) = environment
+    let Some(result) = downloader
       .download_file_no_redirects(
         &current_url,
         DownloadOptions {
@@ -286,9 +290,10 @@ async fn download_through_cache<TEnvironment: Environment>(
   bail!("Too many redirects for {}", url)
 }
 
-pub async fn fetch_file_or_url_bytes(url_or_file_path: &PathSource, environment: &impl Environment) -> Result<Vec<u8>> {
+pub async fn fetch_file_or_url_bytes(url_or_file_path: &PathSource, downloader: &Downloader<impl Environment>) -> Result<Vec<u8>> {
+  let environment = downloader.environment();
   match url_or_file_path {
-    PathSource::Remote(path_source) => Ok(environment.download_file_err_404(&path_source.url, DownloadOptions::default()).await?.1.content),
+    PathSource::Remote(path_source) => Ok(downloader.download_file_err_404(&path_source.url, DownloadOptions::default()).await?.1.content),
     PathSource::Local(path_source) => Ok(environment.read_file_bytes(&path_source.path)?),
     PathSource::Npm(_) => bail!("Cannot fetch bytes directly for an npm specifier"),
   }
@@ -396,7 +401,7 @@ mod tests {
     environment.clone().run_in_runtime(async move {
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/"));
       let url = "https://dprint.dev/test.json";
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.source.is_remote(), true);
@@ -404,7 +409,7 @@ mod tests {
       assert_eq!(result.content, "t".as_bytes());
 
       // should get a second time from the cache
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.source.is_remote(), true);
@@ -419,7 +424,7 @@ mod tests {
     environment.add_remote_file("https://dprint.dev/asdf/test/test.json", "t".as_bytes());
     environment.clone().run_in_runtime(async move {
       let base = PathSource::new_remote(Url::parse("https://dprint.dev/asdf/").unwrap());
-      let result = resolve_url_or_file_path_to_file_with_cache("test/test.json", &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache("test/test.json", &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.source.is_remote(), true);
@@ -438,7 +443,7 @@ mod tests {
       use crate::environment::CanonicalizedPathBuf;
 
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("V:\\"));
-      let result = resolve_url_or_file_path_to_file_with_cache("file://C:/test/test.json", &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache("file://C:/test/test.json", &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.source.is_local(), true);
@@ -454,7 +459,7 @@ mod tests {
     environment.write_file("/test/test.json", "{}").unwrap();
     environment.clone().run_in_runtime(async move {
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/"));
-      let result = resolve_url_or_file_path_to_file_with_cache("file:///test/test.json", &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache("file:///test/test.json", &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.source.is_local(), true);
@@ -470,7 +475,7 @@ mod tests {
     environment.write_file("C:\\test\\test.json", "{}").unwrap();
     environment.clone().run_in_runtime(async move {
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("V:\\"));
-      let result = resolve_url_or_file_path_to_file_with_cache("C:\\test\\test.json", &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache("C:\\test\\test.json", &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.source.is_local(), true);
@@ -486,7 +491,7 @@ mod tests {
     environment.write_file("C:\\test\\test.json", "{}").unwrap();
     environment.clone().run_in_runtime(async move {
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("V:\\"));
-      let result = resolve_url_or_file_path_to_file_with_cache("C:/test/test.json", &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache("C:/test/test.json", &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.source.is_local(), true);
@@ -501,7 +506,7 @@ mod tests {
     environment.write_file("/test/test.json", "{}").unwrap();
     environment.clone().run_in_runtime(async move {
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/"));
-      let result = resolve_url_or_file_path_to_file_with_cache("test/test.json", &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache("test/test.json", &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.source.is_local(), true);
@@ -516,7 +521,7 @@ mod tests {
     environment.write_file("/other/test/test.json", "{}").unwrap();
     environment.clone().run_in_runtime(async move {
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/other"));
-      let result = resolve_url_or_file_path_to_file_with_cache("test/test.json", &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache("test/test.json", &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.source.is_local(), true);
@@ -532,10 +537,15 @@ mod tests {
     let environment = TestEnvironment::new();
     environment.clone().run_in_runtime(async move {
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/other"));
-      let err = resolve_url_or_file_path_to_file_with_cache("https://dprint.dev/test.json", &base, RemoteCacheMode::Use, &environment)
-        .await
-        .err()
-        .unwrap();
+      let err = resolve_url_or_file_path_to_file_with_cache(
+        "https://dprint.dev/test.json",
+        &base,
+        RemoteCacheMode::Use,
+        &Downloader::for_testing(&environment),
+      )
+      .await
+      .err()
+      .unwrap();
       assert_eq!(err.to_string(), "Error downloading https://dprint.dev/test.json - 404 Not Found");
     });
   }
@@ -547,9 +557,14 @@ mod tests {
     environment.add_remote_file_redirect("https://example.com/plugin.json", "https://cdn.example.com/v1/plugin.json");
     environment.clone().run_in_runtime(async move {
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/"));
-      let result = resolve_url_or_file_path_to_file_with_cache("https://example.com/plugin.json", &base, RemoteCacheMode::Use, &environment)
-        .await
-        .unwrap();
+      let result = resolve_url_or_file_path_to_file_with_cache(
+        "https://example.com/plugin.json",
+        &base,
+        RemoteCacheMode::Use,
+        &Downloader::for_testing(&environment),
+      )
+      .await
+      .unwrap();
       assert_eq!(result.source.is_remote(), true);
       assert_eq!(result.is_first_download, true);
       assert_eq!(result.content, "content".as_bytes());
@@ -566,9 +581,14 @@ mod tests {
       );
 
       // should get from cache on second request and still have correct redirect URL
-      let result2 = resolve_url_or_file_path_to_file_with_cache("https://example.com/plugin.json", &base, RemoteCacheMode::Use, &environment)
-        .await
-        .unwrap();
+      let result2 = resolve_url_or_file_path_to_file_with_cache(
+        "https://example.com/plugin.json",
+        &base,
+        RemoteCacheMode::Use,
+        &Downloader::for_testing(&environment),
+      )
+      .await
+      .unwrap();
       assert_eq!(result2.is_first_download, false);
       assert_eq!(
         result2.source,
@@ -585,7 +605,7 @@ mod tests {
     environment.add_remote_file_with_headers(url, b"v1", &[("etag", "\"abc\""), ("cache-control", "max-age=300")]);
     environment.clone().run_in_runtime(async move {
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/"));
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.is_first_download, true);
@@ -597,7 +617,7 @@ mod tests {
 
       // fresh, so the server isn't asked
       environment.set_fs_time(1_299);
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.is_first_download, false);
@@ -606,7 +626,7 @@ mod tests {
 
       // stale, so the server is asked with the validators and says it's unchanged
       environment.set_fs_time(1_300);
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.is_first_download, false);
@@ -619,7 +639,7 @@ mod tests {
 
       // the unchanged response is fresh again
       environment.set_fs_time(1_599);
-      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(environment.remote_file_request_count(url), 2);
@@ -627,7 +647,7 @@ mod tests {
       // then the file changes
       environment.set_fs_time(1_600);
       environment.add_remote_file_with_headers(url, b"v2", &[("etag", "\"def\""), ("cache-control", "max-age=300")]);
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.is_first_download, true);
@@ -659,7 +679,7 @@ mod tests {
         .unwrap();
 
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/"));
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.content, b"v2");
@@ -670,7 +690,7 @@ mod tests {
       );
 
       // now it has a time
-      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(environment.remote_file_request_count(url), 1);
@@ -685,26 +705,26 @@ mod tests {
     environment.add_remote_file_with_headers(url, b"v1", &[("etag", "\"abc\""), ("cache-control", "max-age=300"), ("age", "250")]);
     environment.clone().run_in_runtime(async move {
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/"));
-      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
 
       // stale after 50 seconds because of the age, then the server says it's unchanged without an age
       environment.set_fs_time(1_050);
       environment.add_remote_file_with_headers(url, b"v1", &[("etag", "\"abc\""), ("cache-control", "max-age=300")]);
-      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(environment.remote_file_request_count(url), 2);
 
       // so it's fresh for the full max age now
       environment.set_fs_time(1_349);
-      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(environment.remote_file_request_count(url), 2);
       environment.set_fs_time(1_350);
-      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(environment.remote_file_request_count(url), 3);
@@ -719,20 +739,20 @@ mod tests {
     environment.add_remote_file(url, b"v1");
     environment.clone().run_in_runtime(async move {
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/"));
-      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       environment.add_remote_file(url, b"v2");
 
       environment.set_fs_time(1_000 + crate::cache::DEFAULT_MAX_AGE.as_secs() - 1);
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.content, b"v1");
       assert_eq!(environment.remote_file_request_count(url), 1);
 
       environment.set_fs_time(1_000 + crate::cache::DEFAULT_MAX_AGE.as_secs());
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.content, b"v2");
@@ -749,12 +769,12 @@ mod tests {
     environment.add_remote_file_with_headers(url, b"v1", &[("cache-control", "no-cache")]);
     environment.clone().run_in_runtime(async move {
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/"));
-      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
 
       environment.add_remote_file_error(url, "connection refused");
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.content, b"v1");
@@ -768,7 +788,7 @@ mod tests {
       );
 
       // no-cache means it's checked on every run
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.content, b"v1");
@@ -777,7 +797,7 @@ mod tests {
 
       // a 404 is an answer rather than a failure though
       environment.remove_remote_file(url);
-      let err = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      let err = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .err()
         .unwrap();
@@ -793,14 +813,14 @@ mod tests {
     environment.add_remote_file_with_headers(url, b"v1", &[("cache-control", "max-age=300")]);
     environment.clone().run_in_runtime(async move {
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/"));
-      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
 
       // stale and offline
       environment.set_fs_time(1_300);
       environment.add_remote_file_error(url, "dns error");
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.content, b"v1");
@@ -809,7 +829,7 @@ mod tests {
 
       // not checked again until it's stale again
       environment.set_fs_time(1_599);
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.content, b"v1");
@@ -819,7 +839,7 @@ mod tests {
       // back online with a new version
       environment.set_fs_time(1_600);
       environment.add_remote_file_with_headers(url, b"v2", &[("cache-control", "max-age=300")]);
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.content, b"v2");
@@ -837,7 +857,7 @@ mod tests {
     environment.clone().run_in_runtime(async move {
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/"));
       // ex. the cli downloaded it
-      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
 
@@ -845,7 +865,7 @@ mod tests {
       environment.set_fs_time(1_300);
       environment.add_remote_file_with_headers(url, b"v2", &[("cache-control", "max-age=300")]);
       environment.set_download_policy(crate::utils::DownloadPolicy::for_editor(&environment));
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.content, b"v1");
@@ -854,7 +874,7 @@ mod tests {
 
       // and the cli still checks for a newer one
       environment.set_download_policy(crate::utils::DownloadPolicy::All);
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.content, b"v2");
@@ -871,7 +891,7 @@ mod tests {
     environment.add_remote_file_with_headers(url, b"v1", &[("cache-control", "max-age=300")]);
     environment.clone().run_in_runtime(async move {
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/"));
-      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       environment.set_fs_time(1_001);
@@ -881,7 +901,9 @@ mod tests {
       };
       // fresh, but received before the time
       for _ in 0..2 {
-        resolve_url_or_file_path_to_file_with_cache(url, &base, mode, &environment).await.unwrap();
+        resolve_url_or_file_path_to_file_with_cache(url, &base, mode, &Downloader::for_testing(&environment))
+          .await
+          .unwrap();
         assert_eq!(environment.remote_file_request_count(url), 2);
       }
     });
@@ -899,12 +921,12 @@ mod tests {
     );
     environment.clone().run_in_runtime(async move {
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/"));
-      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
 
       // fresh, but reloading asks the server anyway, which says it's unchanged
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Reload, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Reload, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.content, b"v1");
@@ -921,7 +943,7 @@ mod tests {
         b"v2",
         &[("last-modified", "Mon, 07 Nov 1994 08:49:37 GMT"), ("cache-control", "max-age=300")],
       );
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Reload, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Reload, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.content, b"v2");
@@ -929,7 +951,7 @@ mod tests {
       assert_eq!(environment.remote_file_request_count(url), 3);
 
       // not reloading uses it while fresh
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.content, b"v2");
@@ -949,7 +971,7 @@ mod tests {
     environment.add_remote_file_with_headers(first_target, b"v1", &[("cache-control", "max-age=100")]);
     environment.clone().run_in_runtime(async move {
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/"));
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.content, b"v1");
@@ -957,7 +979,7 @@ mod tests {
 
       // all fresh
       environment.set_fs_time(1_099);
-      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(environment.remote_file_request_count(url), 1);
@@ -968,7 +990,7 @@ mod tests {
       environment.set_fs_time(1_100);
       environment.add_remote_file_redirect(url, second_target);
       environment.add_remote_file_with_headers(second_target, b"v2", &[("cache-control", "max-age=100")]);
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.content, b"v2");
@@ -979,7 +1001,7 @@ mod tests {
       assert_eq!(environment.remote_file_request_count(second_target), 1);
 
       // the new chain is fresh
-      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(environment.remote_file_request_count(url), 2);
@@ -996,13 +1018,13 @@ mod tests {
     environment.add_remote_file_with_headers(target, b"v1", &[("cache-control", "max-age=31536000")]);
     environment.clone().run_in_runtime(async move {
       let base = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/"));
-      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
 
       // the redirect has the default max age
       environment.set_fs_time(1_000 + crate::cache::DEFAULT_MAX_AGE.as_secs());
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.content, b"v1");
@@ -1011,7 +1033,7 @@ mod tests {
       assert_eq!(environment.remote_file_request_count(target), 1);
 
       // reloading checks the target too
-      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Reload, &environment)
+      let result = resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Reload, &Downloader::for_testing(&environment))
         .await
         .unwrap();
       assert_eq!(result.content, b"v1");
@@ -1041,7 +1063,7 @@ mod tests {
       for (input, expected) in cases {
         environment.mk_dir_all(Path::new(expected).parent().unwrap()).unwrap();
         environment.write_file(expected, "").unwrap();
-        let result = resolve_url_or_file_path_to_file_with_cache(input, &base, RemoteCacheMode::Use, &environment)
+        let result = resolve_url_or_file_path_to_file_with_cache(input, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
           .await
           .unwrap();
         assert_eq!(result.source.is_local(), true);

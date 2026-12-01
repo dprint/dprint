@@ -31,6 +31,7 @@ use crate::patterns::relative_to_descendant_dir;
 use crate::plugins::PluginSourceReference;
 use crate::plugins::parse_plugin_source_reference;
 use crate::utils::DownloadPolicy;
+use crate::utils::Downloader;
 use crate::utils::GlobPatternKind;
 use crate::utils::PathSource;
 use crate::utils::PluginKind;
@@ -153,7 +154,8 @@ pub enum ResolveConfigError {
   Other(#[from] anyhow::Error),
 }
 
-pub async fn resolve_config_from_args(args: &CliArgs, environment: &impl Environment) -> Result<ResolvedConfig, ResolveConfigError> {
+pub async fn resolve_config_from_args(args: &CliArgs, downloader: &Downloader<impl Environment>) -> Result<ResolvedConfig, ResolveConfigError> {
+  let environment = downloader.environment();
   struct ConfirmFormatGlobalConfigStrategy<'a> {
     directory: &'a Path,
   }
@@ -181,7 +183,7 @@ pub async fn resolve_config_from_args(args: &CliArgs, environment: &impl Environ
     }
   }
 
-  let config_path_and_bytes = resolve_main_config_path_and_bytes(args, environment).await?;
+  let config_path_and_bytes = resolve_main_config_path_and_bytes(args, downloader).await?;
   let mut resolved_config = match config_path_and_bytes {
     Some(resolved_config_path) => {
       if resolved_config_path.is_global_config
@@ -201,7 +203,7 @@ pub async fn resolve_config_from_args(args: &CliArgs, environment: &impl Environ
           return Err(ResolveConfigError::Other(anyhow::anyhow!("Confirmation cancelled.")));
         }
       }
-      resolve_config_from_path_with_ancestors(&resolved_config_path, args.extends_remote_cache_mode(environment), environment).await?
+      resolve_config_from_path_with_ancestors(&resolved_config_path, args.extends_remote_cache_mode(), downloader).await?
     }
     None => {
       if !args.plugins.is_empty() {
@@ -258,21 +260,22 @@ pub async fn resolve_config_from_args(args: &CliArgs, environment: &impl Environ
 pub fn resolve_config_from_path_with_ancestors<'a, TEnvironment: Environment>(
   config_file: &'a ResolvedConfigPathWithText,
   remote_cache_mode: RemoteCacheMode,
-  environment: &'a TEnvironment,
+  downloader: &'a Downloader<TEnvironment>,
 ) -> LocalBoxFuture<'a, Result<ResolvedConfig, ResolveConfigError>> {
-  resolve_config_from_path_with_ancestors_inner(config_file, remote_cache_mode, environment, Vec::new())
+  resolve_config_from_path_with_ancestors_inner(config_file, remote_cache_mode, downloader, Vec::new())
 }
 
 fn resolve_config_from_path_with_ancestors_inner<'a, TEnvironment: Environment>(
   config_file: &'a ResolvedConfigPathWithText,
   remote_cache_mode: RemoteCacheMode,
-  environment: &'a TEnvironment,
+  downloader: &'a Downloader<TEnvironment>,
   mut inherit_chain: Vec<PathSource>,
 ) -> LocalBoxFuture<'a, Result<ResolvedConfig, ResolveConfigError>> {
+  let environment = downloader.environment();
   // boxed because of recursion
   async move {
     inherit_chain.push(config_file.source.clone());
-    let config = resolve_config_from_path_with_bytes_inner(config_file, remote_cache_mode, environment, inherit_chain.clone()).await?;
+    let config = resolve_config_from_path_with_bytes_inner(config_file, remote_cache_mode, downloader, inherit_chain.clone()).await?;
     if config.inherit != Some(true) {
       return Ok(config);
     }
@@ -287,7 +290,7 @@ fn resolve_config_from_path_with_ancestors_inner<'a, TEnvironment: Environment>(
       return Ok(config);
     };
     // the ancestor config file may also inherit
-    let ancestor_config = resolve_config_from_path_with_ancestors_inner(&ancestor_config_file, remote_cache_mode, environment, inherit_chain).await?;
+    let ancestor_config = resolve_config_from_path_with_ancestors_inner(&ancestor_config_file, remote_cache_mode, downloader, inherit_chain).await?;
     Ok(inherit_config(config, &ancestor_config)?)
   }
   .boxed_local()
@@ -299,18 +302,19 @@ fn resolve_config_from_path_with_ancestors_inner<'a, TEnvironment: Environment>(
 pub async fn resolve_config_from_path_with_bytes<TEnvironment: Environment>(
   config_path_and_text: &ResolvedConfigPathWithText,
   remote_cache_mode: RemoteCacheMode,
-  environment: &TEnvironment,
+  downloader: &Downloader<TEnvironment>,
 ) -> Result<ResolvedConfig, ResolveConfigError> {
   let inherit_chain = vec![config_path_and_text.source.clone()];
-  resolve_config_from_path_with_bytes_inner(config_path_and_text, remote_cache_mode, environment, inherit_chain).await
+  resolve_config_from_path_with_bytes_inner(config_path_and_text, remote_cache_mode, downloader, inherit_chain).await
 }
 
 async fn resolve_config_from_path_with_bytes_inner<TEnvironment: Environment>(
   config_path_and_text: &ResolvedConfigPathWithText,
   remote_cache_mode: RemoteCacheMode,
-  environment: &TEnvironment,
+  downloader: &Downloader<TEnvironment>,
   inherit_chain: Vec<PathSource>,
 ) -> Result<ResolvedConfig, ResolveConfigError> {
+  let environment = downloader.environment();
   let base_source = config_path_and_text.source.parent();
   // the errors of the file's contents say which configuration file they're in
   let with_source = |err: anyhow::Error| match UntrustedDownloadError::find(&err) {
@@ -413,7 +417,7 @@ async fn resolve_config_from_path_with_bytes_inner<TEnvironment: Environment>(
     requires_checksum: false,
     is_in_pinned_npm_package: false,
   };
-  Ok(resolve_extends(resolved_config, extends, extends_context, environment.clone()).await?)
+  Ok(resolve_extends(resolved_config, extends, extends_context, downloader.clone()).await?)
 }
 
 /// Merges the ancestor (`parent`) configuration into a nested configuration
@@ -562,7 +566,7 @@ fn resolve_extends<TEnvironment: Environment>(
   mut resolved_config: ResolvedConfig,
   extends: Vec<String>,
   context: ExtendsContext,
-  environment: TEnvironment,
+  downloader: Downloader<TEnvironment>,
 ) -> LocalBoxFuture<'static, Result<ResolvedConfig>> {
   // boxed because of recursion
   async move {
@@ -570,7 +574,7 @@ fn resolve_extends<TEnvironment: Environment>(
     let resolved_files = future::join_all(
       extends
         .iter()
-        .map(|specifier| resolve_extends_file_with_checksum(specifier, &context, &environment)),
+        .map(|specifier| resolve_extends_file_with_checksum(specifier, &context, &downloader)),
     )
     .await;
     for (specifier, extended_file) in extends.iter().zip(resolved_files) {
@@ -593,7 +597,7 @@ fn resolve_extends<TEnvironment: Environment>(
       } else {
         None
       };
-      resolved_config = match handle_config_file(&resolved_file, checksum_hint_specifier, resolved_config, pinning, &context, &environment).await {
+      resolved_config = match handle_config_file(&resolved_file, checksum_hint_specifier, resolved_config, pinning, &context, &downloader).await {
         Ok(resolved_config) => resolved_config,
         // keep this one's type so the editors can ask the user to allow it
         Err(err) if UntrustedDownloadError::find(&err).is_some() => return Err(err),
@@ -624,12 +628,16 @@ struct ExtendsPinning {
 
 /// Resolves an extended configuration file, verifying its checksum when the
 /// specifier has one (ex. `https://dprint.dev/config.json@<sha256>`).
-async fn resolve_extends_file_with_checksum(specifier: &str, context: &ExtendsContext, environment: &impl Environment) -> Result<ExtendedConfigFile> {
+async fn resolve_extends_file_with_checksum(
+  specifier: &str,
+  context: &ExtendsContext,
+  downloader: &Downloader<impl Environment>,
+) -> Result<ExtendedConfigFile> {
   let (specifier_without_checksum, checksum) = parse_extends_checksum(specifier)?;
   if specifier.starts_with("npm:") {
     // the npm resolver verifies the checksum of the package's tarball
     ensure_checksum_if_required(specifier, checksum, context)?;
-    let file = resolve_extends_file(specifier, context, context.remote_cache_mode, environment).await?;
+    let file = resolve_extends_file(specifier, context, context.remote_cache_mode, downloader).await?;
     let is_pinned = checksum.is_some();
     return Ok(ExtendedConfigFile {
       file,
@@ -644,12 +652,12 @@ async fn resolve_extends_file_with_checksum(specifier: &str, context: &ExtendsCo
   match checksum {
     Some(checksum) => {
       let checksum = checksum.to_ascii_lowercase();
-      let mut file = resolve_extends_file(specifier_without_checksum, context, context.remote_cache_mode, environment).await?;
+      let mut file = resolve_extends_file(specifier_without_checksum, context, context.remote_cache_mode, downloader).await?;
       if verify_sha256_checksum(&file.content, &checksum).is_err()
         && let Some(reloading) = context.remote_cache_mode.reloading()
       {
         // the cached file might be out of date, so check the server for a newer one
-        file = resolve_extends_file(specifier_without_checksum, context, reloading, environment).await?;
+        file = resolve_extends_file(specifier_without_checksum, context, reloading, downloader).await?;
       }
       if let Err(err) = verify_sha256_checksum(&file.content, &checksum) {
         let hint = match context.remote_cache_mode {
@@ -670,7 +678,7 @@ async fn resolve_extends_file_with_checksum(specifier: &str, context: &ExtendsCo
       if !is_in_pinned_npm_package {
         ensure_checksum_if_required(specifier, None, context)?;
       }
-      let file = resolve_extends_file(specifier, context, context.remote_cache_mode, environment).await?;
+      let file = resolve_extends_file(specifier, context, context.remote_cache_mode, downloader).await?;
       Ok(ExtendedConfigFile {
         file,
         pinning: ExtendsPinning {
@@ -725,21 +733,21 @@ async fn resolve_extends_file(
   specifier: &str,
   context: &ExtendsContext,
   remote_cache_mode: RemoteCacheMode,
-  environment: &impl Environment,
+  downloader: &Downloader<impl Environment>,
 ) -> Result<ResolvedFilePathWithBytes> {
   // what needs to be downloaded errors instead, so there's nothing to ask about
   if !matches!(remote_cache_mode, RemoteCacheMode::CacheOnly { .. }) {
-    ensure_download_allowed(specifier, context, environment)?;
+    ensure_download_allowed(specifier, context, downloader)?;
   }
   let base_path = &context.base_path;
   if specifier.starts_with("npm:") {
-    context.npm_resolver.resolve(specifier, base_path, remote_cache_mode, environment).await
+    context.npm_resolver.resolve(specifier, base_path, remote_cache_mode, downloader).await
   } else if let PathSource::Npm(npm_base) = base_path {
     if is_http_url(specifier) {
-      resolve_url_or_file_path_to_file_with_cache(specifier, base_path, remote_cache_mode, environment).await
+      resolve_url_or_file_path_to_file_with_cache(specifier, base_path, remote_cache_mode, downloader).await
     } else if is_relative_path(specifier) {
       // a config file in an npm package extending another file in the package
-      context.npm_resolver.resolve_relative(specifier, npm_base, remote_cache_mode, environment).await
+      context.npm_resolver.resolve_relative(specifier, npm_base, remote_cache_mode, downloader).await
     } else {
       // IMPORTANT: Never allow configuration from the npm registry to extend a
       // file on the local machine because that file would be considered local
@@ -753,23 +761,23 @@ async fn resolve_extends_file(
       );
     }
   } else {
-    resolve_url_or_file_path_to_file_with_cache(specifier, base_path, remote_cache_mode, environment).await
+    resolve_url_or_file_path_to_file_with_cache(specifier, base_path, remote_cache_mode, downloader).await
   }
 }
 
 /// Errors when the extended configuration file needs to be downloaded from
 /// where the download policy doesn't allow without asking the user (ex. a
 /// domain that isn't trusted). One that was downloaded before may be used.
-fn ensure_download_allowed(specifier: &str, context: &ExtendsContext, environment: &impl Environment) -> Result<()> {
+fn ensure_download_allowed(specifier: &str, context: &ExtendsContext, downloader: &Downloader<impl Environment>) -> Result<()> {
+  let environment = downloader.environment();
   let download_policy = environment.download_policy();
   if matches!(download_policy, DownloadPolicy::All) {
     return Ok(());
   }
   // downloading from any other host errors, so there's nothing to ask about
-  let env_settings = environment.env_settings();
-  let allowed_hosts = &env_settings.allowed_hosts.value;
+  let allowed_hosts = downloader.allowed_hosts();
   if specifier.starts_with("npm:") {
-    if let Some((registry_url, npmrc_proxy)) = context.npm_resolver.get_download(specifier, &context.base_path, environment)?
+    if let Some((registry_url, npmrc_proxy)) = context.npm_resolver.get_download(specifier, &context.base_path, downloader)?
       && allowed_hosts.ensure_allows_url(&registry_url).is_ok()
     {
       download_policy.ensure_allows_npm_registry(&registry_url)?;
@@ -802,8 +810,9 @@ async fn handle_config_file<TEnvironment: Environment>(
   mut resolved_config: ResolvedConfig,
   pinning: ExtendsPinning,
   extends_context: &ExtendsContext,
-  environment: &TEnvironment,
+  downloader: &Downloader<TEnvironment>,
 ) -> Result<ResolvedConfig> {
+  let environment = downloader.environment();
   let mut new_config_map = get_config_map_from_path(ConfigPathContext {
     current: config_path_and_text.as_ref(),
     origin: &resolved_config.source,
@@ -917,7 +926,7 @@ async fn handle_config_file<TEnvironment: Environment>(
   };
   let remote_cache_mode = extends_context.remote_cache_mode;
   let inherit_chain = extends_context.inherit_chain.clone();
-  let resolved_config = resolve_extends(resolved_config, extends, extends_context, environment.clone()).await?;
+  let resolved_config = resolve_extends(resolved_config, extends, extends_context, downloader.clone()).await?;
 
   // an extended config file inherits from the config file in an ancestor
   // directory of it, which has a lower precedence than what it extends
@@ -942,7 +951,7 @@ async fn handle_config_file<TEnvironment: Environment>(
       warn_no_config_to_inherit(&config_path_and_text.source, environment);
       return Ok(resolved_config);
     };
-    let ancestor_config = resolve_config_from_path_with_ancestors_inner(&ancestor_config_file, remote_cache_mode, environment, inherit_chain.to_vec()).await?;
+    let ancestor_config = resolve_config_from_path_with_ancestors_inner(&ancestor_config_file, remote_cache_mode, downloader, inherit_chain.to_vec()).await?;
     inherit_config(resolved_config, &ancestor_config)
   }
 }
@@ -1462,12 +1471,13 @@ mod tests {
   use super::*;
 
   async fn get_result(url: &str, environment: &impl Environment) -> Result<ResolvedConfig, ResolveConfigError> {
-    let args = parse_args(
+    let mut args = parse_args(
       vec![String::from(""), String::from("check"), String::from("-c"), String::from(url)],
       TestStdInReader::default(),
     )
     .unwrap();
-    resolve_config_from_args(&args, environment).await
+    args.set_env_settings(&crate::env_settings::EnvSettings::new(environment));
+    resolve_config_from_args(&args, &Downloader::for_testing(environment)).await
   }
 
   #[test]
@@ -1485,8 +1495,9 @@ mod tests {
         environment.canonicalize("/shared/base.json").unwrap().display().to_string()
       );
       assert_eq!(specified.file_path(), Some(Path::new("/").join("dprint.json").as_path()));
-      let args = parse_args(vec![String::from(""), String::from("check")], TestStdInReader::default()).unwrap();
-      let discovered = resolve_config_from_args(&args, &environment).await.unwrap();
+      let mut args = parse_args(vec![String::from(""), String::from("check")], TestStdInReader::default()).unwrap();
+      args.set_env_settings(&crate::env_settings::EnvSettings::new(&environment));
+      let discovered = resolve_config_from_args(&args, &Downloader::for_testing(&environment)).await.unwrap();
       assert_eq!(discovered.display(), specified.display());
     });
   }
@@ -1510,7 +1521,7 @@ mod tests {
       found_path: None,
       is_first_download: false,
     };
-    resolve_config_from_path_with_bytes(&config_path, remote_cache_mode, environment).await
+    resolve_config_from_path_with_bytes(&config_path, remote_cache_mode, &Downloader::for_testing(environment)).await
   }
 
   #[test]
@@ -3059,9 +3070,14 @@ mod tests {
           resolve_local_config_with("/test.json", mode, &environment).await
         }
       };
-      crate::utils::resolve_url_or_file_path_to_file_with_cache(url, &PathSource::new_local(environment.cwd()), RemoteCacheMode::Use, &environment)
-        .await
-        .unwrap();
+      crate::utils::resolve_url_or_file_path_to_file_with_cache(
+        url,
+        &PathSource::new_local(environment.cwd()),
+        RemoteCacheMode::Use,
+        &Downloader::for_testing(&environment),
+      )
+      .await
+      .unwrap();
       environment.set_fs_time(1001);
       // a cached one from before that doesn't match is downloaded again, which still doesn't match
       assert!(resolve(1001).await.is_err());

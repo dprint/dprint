@@ -6,6 +6,7 @@ use crate::arg_parser::ParseArgsError;
 use crate::commands::CheckError;
 use crate::commands::InitConfigFileOptions;
 use crate::configuration::ResolveConfigError;
+use crate::env_settings::EnvSettings;
 use crate::environment::Environment;
 use crate::paths::NoFilesFoundError;
 use crate::plugins::PluginResolver;
@@ -111,8 +112,12 @@ impl From<CheckError> for AppError {
   }
 }
 
-pub async fn run_cli<TEnvironment: Environment>(args: &CliArgs, environment: &TEnvironment, plugin_resolver: &Rc<PluginResolver<TEnvironment>>) -> Result<()> {
-  let env_settings = environment.env_settings();
+pub async fn run_cli<TEnvironment: Environment>(
+  args: &CliArgs,
+  env_settings: &EnvSettings,
+  environment: &TEnvironment,
+  plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
+) -> Result<()> {
   if args.uses_auto_install() {
     env_settings.auto_install.log_warnings(environment);
   }
@@ -202,7 +207,7 @@ pub async fn run_cli<TEnvironment: Environment>(args: &CliArgs, environment: &TE
         )
         .await
       }
-      ConfigSubCommand::Edit => commands::edit_config_file(args, environment).await,
+      ConfigSubCommand::Edit => commands::edit_config_file(args, plugin_resolver.downloader()).await,
     },
     SubCommand::Version => commands::output_version(environment),
     SubCommand::StdInFmt(cmd) => commands::stdin_fmt(cmd, args, environment, plugin_resolver).await,
@@ -213,7 +218,7 @@ pub async fn run_cli<TEnvironment: Environment>(args: &CliArgs, environment: &TE
     SubCommand::Check(cmd) => commands::check(cmd, args, environment, plugin_resolver).await,
     SubCommand::Fmt(cmd) => commands::format(cmd, args, environment, plugin_resolver).await,
     SubCommand::Completions(shell) => commands::completions(shell.to_owned(), environment),
-    SubCommand::Upgrade(cmd) => commands::upgrade(cmd, environment).await,
+    SubCommand::Upgrade(cmd) => commands::upgrade(cmd, plugin_resolver.downloader()).await,
     #[cfg(target_os = "windows")]
     SubCommand::Hidden(hidden_command) => match hidden_command {
       crate::arg_parser::HiddenSubCommand::WindowsInstall(install_path) => commands::handle_windows_install(environment, install_path),

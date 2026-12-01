@@ -33,14 +33,11 @@ use sys_traits::impls::RealSys;
 use sysinfo::ProcessRefreshKind;
 use sysinfo::System;
 use sysinfo::UpdateKind;
-use url::Url;
 
 use dprint_core::async_runtime::async_trait;
 
 use super::CanonicalizedPathBuf;
-use super::DownloadOptions;
 use super::DownloadedFile;
-use super::EnvSettings;
 use super::Environment;
 use super::FileLock;
 use super::FilePermissions;
@@ -48,7 +45,7 @@ use super::FilesWatcher;
 use super::PathKind;
 use super::UrlDownloader;
 use crate::plugins::CompilationResult;
-use crate::utils::AllowedHosts;
+use crate::utils::AllowedRequest;
 use crate::utils::DownloadPolicy;
 use crate::utils::FastInsecureHasher;
 use crate::utils::FileStat;
@@ -56,7 +53,6 @@ use crate::utils::LogLevel;
 use crate::utils::Logger;
 use crate::utils::LoggerOptions;
 use crate::utils::LoggerPromptTerminal;
-use crate::utils::NoProxy;
 use crate::utils::OutputSink;
 use crate::utils::ProgressBars;
 use crate::utils::ProgressBarsCell;
@@ -86,7 +82,6 @@ pub struct RealEnvironmentOptions {
 
 #[derive(Clone)]
 pub struct RealEnvironment {
-  env_settings: Arc<EnvSettings>,
   progress_bars: ProgressBarsCell,
   url_downloader: Arc<RealUrlDownloader>,
   logger: Arc<Logger>,
@@ -104,15 +99,12 @@ impl RealEnvironment {
       log_level: options.log_level,
     }));
     let progress_bars = ProgressBarsCell::new(ProgressBars::new(&logger).map(Arc::new));
-    let no_proxy = NoProxy::from_env();
     let url_downloader = Arc::new(RealUrlDownloader::new(
       progress_bars.clone(),
       logger.clone(),
-      no_proxy,
       UnsafelyIgnoreCertificates::from_env(),
     )?);
     let environment = RealEnvironment {
-      env_settings: Arc::new(EnvSettings::new(|name| std::env::var_os(name))),
       url_downloader,
       logger,
       progress_bars,
@@ -283,14 +275,9 @@ impl SystemTimeNow for RealEnvironment {
 
 #[async_trait(?Send)]
 impl UrlDownloader for RealEnvironment {
-  async fn download_file_no_redirects(&self, url: &Url, options: DownloadOptions<'_>) -> Result<Option<DownloadedFile>> {
-    // before the download policy so there's nothing to ask about when it's not allowed
-    let allowed_hosts = AllowedHosts::for_download(self, &options);
-    allowed_hosts.ensure_allows_download(url, options.proxy)?;
-    self.download_policy.lock().ensure_allows_download(url, options.proxy)?;
-    log_debug!(self, "Downloading url: {}", url);
-
-    self.url_downloader.download(url, options, &allowed_hosts).await
+  async fn send_request(&self, request: &AllowedRequest<'_>) -> Result<Option<DownloadedFile>> {
+    log_debug!(self, "Downloading url: {}", request.url());
+    self.url_downloader.download(request).await
   }
 }
 
@@ -302,10 +289,6 @@ impl Environment for RealEnvironment {
 
   fn env_var(&self, name: &str) -> Option<OsString> {
     std::env::var_os(name)
-  }
-
-  fn env_settings(&self) -> Arc<EnvSettings> {
-    self.env_settings.clone()
   }
 
   fn read_file(&self, file_path: impl AsRef<Path>) -> io::Result<String> {

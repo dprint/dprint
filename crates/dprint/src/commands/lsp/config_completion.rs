@@ -20,6 +20,8 @@ use crate::commands::scope_container::PluginsScopeContainer;
 use crate::configuration::POSSIBLE_CONFIG_FILE_NAMES;
 use crate::environment::DownloadOptions;
 use crate::environment::Environment;
+use crate::utils::Downloader;
+use crate::utils::FileDownloader;
 
 use super::text::LineIndex;
 
@@ -152,12 +154,12 @@ pub fn get_config_file_capabilities(capabilities: &lsp::ClientCapabilities) -> C
 }
 
 impl<TEnvironment: Environment> ConfigCompletions<TEnvironment> {
-  pub fn new(environment: TEnvironment, scope_container: Rc<PluginsScopeContainer<TEnvironment>>) -> Self {
+  pub fn new(downloader: Downloader<TEnvironment>, scope_container: Rc<PluginsScopeContainer<TEnvironment>>) -> Self {
     let base_schema = serde_json::from_str(DPRINT_CONFIG_SCHEMA).expect("dprint config schema should be valid json");
     Self {
       scope_container,
       base_schema: Rc::new(base_schema),
-      plugin_schemas: PluginSchemas::new(environment, SCHEMA_DOWNLOAD_WAIT),
+      plugin_schemas: PluginSchemas::new(downloader, SCHEMA_DOWNLOAD_WAIT),
     }
   }
 
@@ -217,10 +219,10 @@ pub struct ConfigJsonSchemaBuilder<TEnvironment: Environment> {
 }
 
 impl<TEnvironment: Environment> ConfigJsonSchemaBuilder<TEnvironment> {
-  pub fn new(environment: TEnvironment) -> Self {
+  pub fn new(downloader: Downloader<TEnvironment>) -> Self {
     Self {
       base_schema: serde_json::from_str(DPRINT_CONFIG_SCHEMA).expect("dprint config schema should be valid json"),
-      plugin_schemas: PluginSchemas::new(environment, CONFIG_JSON_SCHEMA_DOWNLOAD_WAIT),
+      plugin_schemas: PluginSchemas::new(downloader, CONFIG_JSON_SCHEMA_DOWNLOAD_WAIT),
     }
   }
 
@@ -389,6 +391,7 @@ fn escape_json_pointer_token(token: &str) -> String {
 /// the requests until then don't wait on that download again.
 struct PluginSchemas<TEnvironment: Environment> {
   environment: TEnvironment,
+  downloader: Downloader<TEnvironment>,
   entries: Rc<RefCell<HashMap<String, SchemaEntry>>>,
   /// How long a request waits on the downloads.
   wait: Duration,
@@ -411,9 +414,10 @@ struct SchemaDownload {
 }
 
 impl<TEnvironment: Environment> PluginSchemas<TEnvironment> {
-  fn new(environment: TEnvironment, wait: Duration) -> Self {
+  fn new(downloader: Downloader<TEnvironment>, wait: Duration) -> Self {
     Self {
-      environment,
+      environment: downloader.environment().clone(),
+      downloader,
       entries: Default::default(),
       wait,
     }
@@ -480,10 +484,11 @@ impl<TEnvironment: Environment> PluginSchemas<TEnvironment> {
     }
 
     let environment = self.environment.clone();
+    let downloader = self.downloader.clone();
     let entries = self.entries.clone();
     let url = url.to_string();
     dprint_core::async_runtime::spawn(async move {
-      let entry = match download_schema(&environment, &url).await {
+      let entry = match download_schema(&downloader, &url).await {
         Some(schema) => SchemaEntry::Ready(schema),
         None => SchemaEntry::Failed(environment.sys_time_now()),
       };
@@ -519,7 +524,8 @@ impl<TEnvironment: Environment> PluginSchemas<TEnvironment> {
   }
 }
 
-async fn download_schema<TEnvironment: Environment>(environment: &TEnvironment, url: &str) -> Option<Rc<Value>> {
+async fn download_schema<TEnvironment: Environment>(downloader: &Downloader<TEnvironment>, url: &str) -> Option<Rc<Value>> {
+  let environment = downloader.environment();
   let parsed_url = match Url::parse(url) {
     Ok(url) => url,
     Err(err) => {
@@ -527,7 +533,7 @@ async fn download_schema<TEnvironment: Environment>(environment: &TEnvironment, 
       return None;
     }
   };
-  match environment.download_file_err_404(&parsed_url, DownloadOptions::default()).await {
+  match downloader.download_file_err_404(&parsed_url, DownloadOptions::default()).await {
     Ok((_, file)) => match serde_json::from_slice::<Value>(&file.content) {
       Ok(value) => Some(Rc::new(value)),
       Err(err) => {
@@ -1624,7 +1630,7 @@ mod test {
     let environment = TestEnvironment::new();
     environment.add_remote_file(SCHEMA_URL, br#"{ "title": "first" }"#);
     environment.clone().run_in_runtime(async move {
-      let schemas = PluginSchemas::new(environment.clone(), SCHEMA_DOWNLOAD_WAIT);
+      let schemas = PluginSchemas::new(Downloader::for_testing(&environment), SCHEMA_DOWNLOAD_WAIT);
       // requests at the same time, one with two plugins that have the same
       // url and one with whitespace around the url
       let padded_url = format!(" {} ", SCHEMA_URL);
@@ -1657,7 +1663,7 @@ mod test {
         "https://plugins.dprint.dev/missing.json",
         "not a url",
       ];
-      let schemas = PluginSchemas::new(environment.clone(), SCHEMA_DOWNLOAD_WAIT);
+      let schemas = PluginSchemas::new(Downloader::for_testing(&environment), SCHEMA_DOWNLOAD_WAIT);
       assert!(schemas.get_all(&urls).await.iter().all(|s| s.is_none()));
       assert_eq!(environment.remote_file_request_count(urls[0]), 1);
       assert_eq!(environment.remote_file_request_count(urls[1]), 1);
@@ -1688,7 +1694,7 @@ mod test {
     environment.add_remote_file(SCHEMA_URL, br#"{ "type": "object" }"#);
     environment.add_unresponsive_remote_file(SLOW_URL);
     environment.clone().run_in_runtime(async move {
-      let mut schemas = PluginSchemas::new(environment.clone(), Duration::from_millis(50));
+      let mut schemas = PluginSchemas::new(Downloader::for_testing(&environment), Duration::from_millis(50));
       // the test fails instead of hanging when the wait isn't limited
       let urls = [SLOW_URL, SCHEMA_URL];
       let result = tokio::time::timeout(Duration::from_secs(30), schemas.get_all(&urls)).await.unwrap();
@@ -1713,7 +1719,7 @@ mod test {
     environment.add_remote_file(SCHEMA_URL, br#"{ "type": "object" }"#);
     environment.add_unresponsive_remote_file(SCHEMA_URL);
     environment.clone().run_in_runtime(async move {
-      let schemas = PluginSchemas::new(environment.clone(), Duration::from_millis(50));
+      let schemas = PluginSchemas::new(Downloader::for_testing(&environment), Duration::from_millis(50));
       assert!(schemas.get_all(&[SCHEMA_URL]).await[0].is_none());
 
       // the download wasn't stopped, so a request after it's done gets the

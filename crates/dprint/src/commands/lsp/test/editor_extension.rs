@@ -152,7 +152,7 @@ fn should_send_and_receive_the_dprint_methods_as_json() {
     .initialize()
     .build();
   environment.clone().run_in_runtime(async move {
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let plugin_resolver = Rc::new(PluginResolver::new(environment.clone(), plugin_cache, Default::default()));
     let (tx, rx) = mpsc::unbounded_channel();
     let recv_task = start_message_handler(&environment, &plugin_resolver, None, RemoteCacheMode::Use, Default::default(), rx);
@@ -934,7 +934,7 @@ fn should_download_a_remote_config_file_once_with_reload() {
   environment.clone().run_in_runtime(async move {
     // it's cached and fresh, which `dprint lsp --reload` downloads anyway
     let base = crate::utils::PathSource::new_local(environment.cwd());
-    crate::utils::resolve_url_or_file_path_to_file_with_cache(URL, &base, RemoteCacheMode::Use, &environment)
+    crate::utils::resolve_url_or_file_path_to_file_with_cache(URL, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
       .await
       .unwrap();
     environment.set_fs_time(1001);
@@ -1004,7 +1004,7 @@ fn should_only_use_a_cached_remote_config_file_when_not_downloading_automaticall
           // ex. the user ran `dprint install`
           let base = crate::utils::PathSource::new_local(environment.cwd());
           environment.set_download_policy(crate::utils::DownloadPolicy::All);
-          crate::utils::resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &environment)
+          crate::utils::resolve_url_or_file_path_to_file_with_cache(url, &base, RemoteCacheMode::Use, &Downloader::for_testing(&environment))
             .await
             .unwrap();
           environment.set_download_policy(crate::utils::DownloadPolicy::for_editor(&environment));
@@ -1022,7 +1022,12 @@ fn should_only_use_a_cached_remote_config_file_when_not_downloading_automaticall
 
 #[test]
 fn should_not_ask_to_download_a_remote_config_file_from_a_host_that_is_not_allowed() {
-  for (extends, host) in [("https://example.com/dprint.json", "example.com"), ("npm:config@1.0.0", "npm.example.com")] {
+  for (extends, host, is_allowed) in [
+    ("https://example.com/dprint.json", "example.com", false),
+    ("https://example.com/dprint.json", "example.com", true),
+    ("npm:config@1.0.0", "npm.example.com", false),
+    ("npm:config@1.0.0", "npm.example.com", true),
+  ] {
     let environment = TestEnvironmentBuilder::new()
       .add_remote_wasm_plugin()
       .with_local_config("/a/dprint.json", |c| {
@@ -1031,11 +1036,11 @@ fn should_not_ask_to_download_a_remote_config_file_from_a_host_that_is_not_allow
       .write_file("/a/.npmrc", "registry=https://npm.example.com/")
       .initialize()
       .build();
+    environment.set_env_var("DPRINT_ALLOWED_HOSTS", Some(if is_allowed { host } else { "registry.npmjs.org" }));
     environment.clone().run_in_runtime(async move {
       let (backend, recv_task, test_client) = setup_backend_with_options(environment.clone(), None, RemoteCacheMode::Use);
       let backend = Rc::new(backend);
       let run_test_task = dprint_core::async_runtime::spawn({
-        let environment = environment.clone();
         let test_client = test_client.clone();
         async move {
           initialize_backend(&backend, editor_extension_params()).await;
@@ -1044,11 +1049,13 @@ fn should_not_ask_to_download_a_remote_config_file_from_a_host_that_is_not_allow
             test_client,
           };
           // neither is an auto download domain, so it's only asked about when it's allowed
-          environment.set_env_var("DPRINT_ALLOWED_HOSTS", Some("registry.npmjs.org"));
-          let status = format!("{:?}", client.config_info("/a/dprint.json").await.status);
-          assert!(status.contains(&format!("{} is not in DPRINT_ALLOWED_HOSTS.", host)), "{}", status);
-          environment.set_env_var("DPRINT_ALLOWED_HOSTS", Some(host));
-          assert_eq!(client.config_info("/a/dprint.json").await.status.approvals().len(), 1);
+          let status = client.config_info("/a/dprint.json").await.status;
+          if is_allowed {
+            assert_eq!(status.approvals().len(), 1);
+          } else {
+            let status = format!("{:?}", status);
+            assert!(status.contains(&format!("{} is not in DPRINT_ALLOWED_HOSTS.", host)), "{}", status);
+          }
           backend.shutdown().await.unwrap();
         }
       });
@@ -6356,7 +6363,7 @@ fn run_session_until_the_server_exits(
 ) {
   let environment = environment.clone();
   environment.clone().run_in_runtime(async move {
-    let plugin_cache = PluginCache::new(environment.clone());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let plugin_resolver = Rc::new(PluginResolver::new(environment.clone(), plugin_cache, Default::default()));
     let (tx, rx) = mpsc::unbounded_channel();
     let recv_task = start_message_handler(&environment, &plugin_resolver, None, RemoteCacheMode::Use, Default::default(), rx);
