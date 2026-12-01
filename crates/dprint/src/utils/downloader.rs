@@ -282,6 +282,70 @@ mod test {
   }
 
   #[test]
+  fn checks_each_redirect() {
+    const OTHER_URL: &str = "https://other.com/file";
+    const HTTP_URL: &str = "http://example.com/file";
+    const NOT_IN_HOSTS: &str = "other.com is not in DPRINT_ALLOWED_HOSTS.";
+    let default = DownloadOptions::default();
+    let https_only = DownloadOptions { https_only: true, ..default };
+    let through_proxy = DownloadOptions {
+      proxy: DownloadProxy::Url(PROXY),
+      ..default
+    };
+    let check = |location: &str, allowed_hosts: &str, no_proxy: Option<&str>, options: DownloadOptions<'_>, expected: Option<&str>| {
+      let start = "https://example.com/redirect";
+      let target = Url::parse(start).unwrap().join(location).unwrap();
+      let environment = TestEnvironment::new();
+      environment.add_remote_file_redirect(start, location);
+      environment.add_remote_file_bytes(target.as_str(), Vec::new());
+      environment.set_env_var("DPRINT_ALLOWED_HOSTS", Some(allowed_hosts));
+      environment.set_env_var("NO_PROXY", no_proxy);
+      environment.set_env_var("HTTPS_PROXY", no_proxy.map(|_| PROXY));
+      let context = format!("{} {}", location, allowed_hosts);
+      match (download(&environment, start, options), expected) {
+        (Ok(()), None) => {}
+        (Err(err), Some(message)) => {
+          assert!(HostNotAllowedError::is_in(&err), "{}", context);
+          assert!(err.to_string().ends_with(message), "{}: {}", context, err);
+        }
+        (result, _) => panic!("{}: {:?}", context, result),
+      }
+      assert_eq!(environment.remote_file_request_count(start), 1, "{}", context);
+      assert_eq!(
+        environment.remote_file_request_count(target.as_str()),
+        expected.is_none() as usize,
+        "{}",
+        context
+      );
+    };
+
+    for location in ["/file", "//example.com/file", "https://example.com:8443/file"] {
+      check(location, "example.com", None, default, None);
+    }
+    // including a location that's relative to the scheme and ones that look like they have the host
+    for location in [
+      OTHER_URL,
+      "//other.com/file",
+      "https://example.com@other.com/file",
+      "https://other.com/file#@example.com",
+    ] {
+      check(location, "example.com", None, default, Some(NOT_IN_HOSTS));
+      check(location, "example.com,other.com", None, default, None);
+    }
+    // not https
+    check(HTTP_URL, "example.com", None, default, Some("DPRINT_ALLOWED_HOSTS only allows https urls."));
+    check(HTTP_URL, "", None, https_only, Some("it is not an https url."));
+    check(HTTP_URL, "", None, default, None);
+    // only what's redirected to goes through the environment's proxy
+    check(OTHER_URL, "example.com,other.com", Some("example.com"), default, Some(PROXY_ERROR));
+    check(OTHER_URL, "example.com,other.com,proxy.example", Some("example.com"), default, None);
+    check(OTHER_URL, "example.com,other.com", Some("example.com,other.com"), default, None);
+    // the request's proxy
+    check(OTHER_URL, "example.com,proxy.example", None, through_proxy, Some(NOT_IN_HOSTS));
+    check(OTHER_URL, "example.com,other.com,proxy.example", None, through_proxy, None);
+  }
+
+  #[test]
   fn checks_download_policy() {
     let environment = new_environment();
     environment.set_download_policy(DownloadPolicy::for_editor(&environment));
