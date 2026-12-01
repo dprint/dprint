@@ -592,7 +592,7 @@ mod tests {
       assert_eq!(result.content, b"v1");
       assert_eq!(
         environment.take_remote_file_options(url).unwrap(),
-        "DownloadOptions { auth: None, proxy: Environment, cache_validators: CacheValidators { etag: None, last_modified: None }, fail_fast: false }"
+        "DownloadOptions { auth: None, proxy: Environment, cache_validators: CacheValidators { etag: None, last_modified: None }, fail_fast: false, host_restriction: AllowedHosts }"
       );
 
       // fresh, so the server isn't asked
@@ -614,7 +614,7 @@ mod tests {
       assert_eq!(environment.remote_file_request_count(url), 2);
       assert_eq!(
         environment.take_remote_file_options(url).unwrap(),
-        "DownloadOptions { auth: None, proxy: Environment, cache_validators: CacheValidators { etag: Some(\"\\\"abc\\\"\"), last_modified: None }, fail_fast: true }"
+        "DownloadOptions { auth: None, proxy: Environment, cache_validators: CacheValidators { etag: Some(\"\\\"abc\\\"\"), last_modified: None }, fail_fast: true, host_restriction: AllowedHosts }"
       );
 
       // the unchanged response is fresh again
@@ -666,7 +666,7 @@ mod tests {
       assert_eq!(result.is_first_download, true);
       assert_eq!(
         environment.take_remote_file_options(url).unwrap(),
-        "DownloadOptions { auth: None, proxy: Environment, cache_validators: CacheValidators { etag: Some(\"\\\"v1\\\"\"), last_modified: None }, fail_fast: true }"
+        "DownloadOptions { auth: None, proxy: Environment, cache_validators: CacheValidators { etag: Some(\"\\\"v1\\\"\"), last_modified: None }, fail_fast: true, host_restriction: AllowedHosts }"
       );
 
       // now it has a time
@@ -912,7 +912,7 @@ mod tests {
       assert_eq!(environment.remote_file_request_count(url), 2);
       assert_eq!(
         environment.take_remote_file_options(url).unwrap(),
-        "DownloadOptions { auth: None, proxy: Environment, cache_validators: CacheValidators { etag: None, last_modified: Some(\"Sun, 06 Nov 1994 08:49:37 GMT\") }, fail_fast: true }"
+        "DownloadOptions { auth: None, proxy: Environment, cache_validators: CacheValidators { etag: None, last_modified: Some(\"Sun, 06 Nov 1994 08:49:37 GMT\") }, fail_fast: true, host_restriction: AllowedHosts }"
       );
 
       // changed
