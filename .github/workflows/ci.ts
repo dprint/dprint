@@ -779,6 +779,7 @@ Run \`dprint upgrade\` or see https://dprint.dev/install/
 ## Verification
 
 These artifacts have [build provenance attestations](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations/using-artifact-attestations-to-establish-provenance-for-builds).
+
 Verify a download with the [GitHub CLI](https://cli.github.com/):
 
 \`\`\`shell
