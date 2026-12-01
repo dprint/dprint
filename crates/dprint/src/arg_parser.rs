@@ -180,7 +180,7 @@ impl CliArgs {
   pub fn uses_auto_install(&self) -> bool {
     !matches!(
       self.sub_command,
-      SubCommand::Config(_) | SubCommand::Version | SubCommand::Completions(_) | SubCommand::ClearCache | SubCommand::Upgrade
+      SubCommand::Config(_) | SubCommand::Version | SubCommand::Completions(_) | SubCommand::ClearCache | SubCommand::Upgrade(_)
     )
   }
 
@@ -219,7 +219,7 @@ pub enum SubCommand {
   Lsp,
   StdInFmt(StdInFmtSubCommand),
   Completions(clap_complete::Shell),
-  Upgrade,
+  Upgrade(UpgradeSubCommand),
   #[cfg(target_os = "windows")]
   Hidden(HiddenSubCommand),
 }
@@ -262,7 +262,7 @@ impl SubCommand {
       | SubCommand::EditorInfo
       | SubCommand::EditorService(_)
       | SubCommand::Completions(_)
-      | SubCommand::Upgrade => None,
+      | SubCommand::Upgrade(_) => None,
       #[cfg(target_os = "windows")]
       SubCommand::Hidden(_) => None,
     }
@@ -414,6 +414,11 @@ pub enum ConfigSubCommand {
   /// Download and set up the plugins in the configuration file.
   Install(InstallSubCommand),
   Edit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpgradeSubCommand {
+  pub minimum_dependency_age: Option<MinimumDependencyAgeArg>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -706,7 +711,9 @@ fn inner_parse_args<TStdInReader: StdInReader>(args: Vec<String>, std_in_reader:
     }),
     ("lsp", _) => SubCommand::Lsp,
     ("completions", matches) => SubCommand::Completions(matches.get_one::<clap_complete::Shell>("shell").unwrap().to_owned()),
-    ("upgrade", _) => SubCommand::Upgrade,
+    ("upgrade", matches) => SubCommand::Upgrade(UpgradeSubCommand {
+      minimum_dependency_age: parse_minimum_dependency_age(matches)?,
+    }),
     #[cfg(target_os = "windows")]
     ("hidden", matches) => SubCommand::Hidden(match matches.subcommand().unwrap() {
       ("windows-install", matches) => HiddenSubCommand::WindowsInstall(matches.get_one::<String>("install-path").map(String::from).unwrap()),
@@ -1291,6 +1298,7 @@ EXAMPLES:
     .subcommand(
       Command::new("upgrade")
         .about("Upgrades the dprint executable.")
+        .arg(minimum_dependency_age_arg())
     )
     .subcommand(
       Command::new("completions").about("Generate shell completions script for dprint").arg(

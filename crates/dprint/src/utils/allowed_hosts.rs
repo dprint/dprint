@@ -3,6 +3,7 @@ use url::Url;
 
 use super::HostPattern;
 use super::get_proxy_url;
+use crate::environment::DownloadOptions;
 use crate::environment::DownloadProxy;
 use crate::environment::Environment;
 
@@ -16,22 +17,38 @@ pub const ALLOWED_HOSTS_ENV_VAR_NAME: &str = "DPRINT_ALLOWED_HOSTS";
 /// something else doesn't (ex. `DownloadPolicy`), because the environment may be
 /// from the project (see `AutoDownloadDomains::from_settings`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AllowedHosts(Option<Vec<HostPattern>>);
+pub enum AllowedHosts {
+  /// Any url.
+  Any,
+  /// Any https url, which isn't because of `DPRINT_ALLOWED_HOSTS`.
+  AnyHttps,
+  /// Only https urls with a host that matches.
+  Listed(Vec<HostPattern>),
+}
 
 impl AllowedHosts {
   #[cfg(test)]
   pub fn any() -> Self {
-    AllowedHosts(None)
+    AllowedHosts::Any
   }
 
   pub fn from_env(environment: &impl Environment) -> Self {
     Self::parse_env(environment).0
   }
 
+  /// Gets the hosts that a request with the options may connect to.
+  pub fn for_download(environment: &impl Environment, options: &DownloadOptions<'_>) -> Self {
+    match Self::from_env(environment) {
+      AllowedHosts::Any if options.https_only => AllowedHosts::AnyHttps,
+      // these already only allow https
+      allowed_hosts => allowed_hosts,
+    }
+  }
+
   /// Gets the hosts along with the values that aren't valid, which match nothing.
   fn parse_env(environment: &impl Environment) -> (Self, Vec<String>) {
     let Some(text) = environment.env_var(ALLOWED_HOSTS_ENV_VAR_NAME).filter(|value| !value.is_empty()) else {
-      return (AllowedHosts(None), Vec::new());
+      return (AllowedHosts::Any, Vec::new());
     };
     let mut hosts = Vec::new();
     let mut invalid_values = Vec::new();
@@ -43,7 +60,7 @@ impl AllowedHosts {
         None => invalid_values.push(value.to_string()),
       }
     }
-    (AllowedHosts(Some(hosts)), invalid_values)
+    (AllowedHosts::Listed(hosts), invalid_values)
   }
 
   /// Errors when a request of the url may not be sent. The proxy from the
@@ -60,8 +77,16 @@ impl AllowedHosts {
   /// Errors when the host of the url isn't allowed or it's not https, because
   /// another host could answer for an allowed one over http.
   pub fn ensure_allows_url(&self, url: &Url) -> Result<(), HostNotAllowedError> {
-    if self.0.is_none() {
+    if matches!(self, AllowedHosts::Any) {
       Ok(())
+    } else if matches!(self, AllowedHosts::AnyHttps) {
+      if url.scheme() == "https" {
+        return Ok(());
+      }
+      Err(HostNotAllowedError(format!(
+        "Downloading {} is not allowed because it is not an https url.",
+        display_url(url),
+      )))
     } else if !self.allows_host(url) {
       Err(HostNotAllowedError(format!(
         "Downloading {} is not allowed because {} is not in {}.",
@@ -83,7 +108,7 @@ impl AllowedHosts {
   /// Errors when the host of the proxy that the url would be requested through
   /// isn't allowed, because the proxy is what's connected to.
   pub fn ensure_allows_proxy(&self, url: &Url, proxy: &str) -> Result<(), HostNotAllowedError> {
-    if self.0.is_none() {
+    if matches!(self, AllowedHosts::Any | AllowedHosts::AnyHttps) {
       return Ok(());
     }
     // IMPORTANT: Don't show the text of the proxy because it may have credentials.
@@ -103,9 +128,9 @@ impl AllowedHosts {
   }
 
   fn allows_host(&self, url: &Url) -> bool {
-    match &self.0 {
-      Some(hosts) => hosts.iter().any(|pattern| pattern.matches(url)),
-      None => true,
+    match self {
+      AllowedHosts::Any | AllowedHosts::AnyHttps => true,
+      AllowedHosts::Listed(hosts) => hosts.iter().any(|pattern| pattern.matches(url)),
     }
   }
 }
@@ -150,7 +175,6 @@ mod test {
   use pretty_assertions::assert_eq;
 
   use super::*;
-  use crate::environment::DownloadOptions;
   use crate::environment::TestEnvironment;
   use crate::environment::TestEnvironmentBuilder;
   use crate::environment::UrlDownloader;
@@ -216,7 +240,12 @@ mod test {
       (Some("a.com/path"), Some(vec![]), vec!["a.com/path"]),
     ] {
       environment.set_env_var(ENV_VAR, value);
-      assert_eq!(AllowedHosts::from_env(&environment), AllowedHosts(expected), "{:?}", value);
+      assert_eq!(
+        AllowedHosts::from_env(&environment),
+        expected.map_or(AllowedHosts::Any, AllowedHosts::Listed),
+        "{:?}",
+        value
+      );
       warn_invalid_allowed_hosts(&environment);
       assert_eq!(
         environment.take_stderr_messages(),
@@ -551,6 +580,47 @@ mod test {
     assert!(!text.contains("Latest version"));
     assert_eq!(environment.take_stderr_messages(), Vec::<String>::new());
     assert_eq!(environment.remote_file_request_count(cli_url), 0);
+  }
+
+  #[test]
+  fn should_only_allow_https_when_requested() {
+    let environment = TestEnvironment::new();
+    let options = DownloadOptions {
+      https_only: true,
+      ..Default::default()
+    };
+    let https_url = parse("https://github.com/file");
+    let http_url = parse("http://github.com/file");
+    let hosts = AllowedHosts::for_download(&environment, &options);
+    assert!(hosts.ensure_allows_url(&https_url).is_ok());
+    assert!(hosts.ensure_allows_proxy(&https_url, "http://proxy.example:8080").is_ok());
+    assert!(hosts.ensure_allows_url(&http_url).is_err());
+    // not otherwise
+    let hosts = AllowedHosts::for_download(&environment, &DownloadOptions::default());
+    assert!(hosts.ensure_allows_url(&http_url).is_ok());
+    // the allowed hosts still apply
+    for (value, expected) in [("github.com", true), ("*", true), ("registry.npmjs.org", false), (",", false)] {
+      environment.set_env_var(ENV_VAR, Some(value));
+      let hosts = AllowedHosts::for_download(&environment, &options);
+      assert_eq!(hosts.ensure_allows_url(&https_url).is_ok(), expected, "{}", value);
+      assert!(hosts.ensure_allows_url(&http_url).is_err(), "{}", value);
+    }
+  }
+
+  #[test]
+  fn should_restrict_upgrade() {
+    // the requests of any host that isn't allowed fail before being sent
+    let environment = TestEnvironment::new();
+    environment.set_env_var(ENV_VAR, Some("example.com"));
+    let err = run_test_cli(vec!["upgrade"], &environment).err().unwrap();
+    assert!(
+      err.to_string().contains("registry.npmjs.org is not in DPRINT_ALLOWED_HOSTS."),
+      "{}",
+      err.to_string()
+    );
+    environment.set_env_var(ENV_VAR, Some("registry.npmjs.org"));
+    let err = run_test_cli(vec!["upgrade"], &environment).err().unwrap();
+    assert!(err.to_string().contains("404 Not Found"), "{}", err.to_string());
   }
 
   #[test]

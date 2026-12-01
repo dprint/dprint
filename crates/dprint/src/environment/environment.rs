@@ -108,6 +108,12 @@ pub struct DownloadOptions<'a> {
   /// there's a fallback (ex. a cached copy) and the user shouldn't wait on a
   /// server that can't be reached.
   pub fail_fast: bool,
+  /// Fails when the url or what it's redirected to isn't https. `DPRINT_ALLOWED_HOSTS`
+  /// requires this of every request, so this is for when it's not set.
+  pub https_only: bool,
+  /// Fails when the content is larger than this many bytes, both as
+  /// it's sent and once it's decompressed.
+  pub max_size: Option<usize>,
 }
 
 /// The validators of a cached response that let a server say it's unchanged.

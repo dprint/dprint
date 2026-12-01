@@ -857,7 +857,7 @@ impl SystemTimeNow for TestEnvironment {
 #[async_trait(?Send)]
 impl UrlDownloader for TestEnvironment {
   async fn download_file_no_redirects(&self, url: &Url, options: DownloadOptions<'_>) -> Result<Option<DownloadedFile>> {
-    AllowedHosts::from_env(self).ensure_allows_download(url, options.proxy)?;
+    AllowedHosts::for_download(self, &options).ensure_allows_download(url, options.proxy)?;
     self.download_policy.lock().ensure_allows_download(url, options.proxy)?;
     self.remote_file_auth.lock().insert(url.to_string(), options.auth.map(|s| s.to_string()));
     self.remote_file_proxies.lock().insert(url.to_string(), format!("{:?}", options.proxy));
@@ -882,6 +882,9 @@ impl UrlDownloader for TestEnvironment {
     let Some(content) = self.get_remote_file(url.as_str())? else {
       return Ok(None);
     };
+    if let Some(max_size) = options.max_size.filter(|max_size| content.len() > *max_size) {
+      return Err(crate::utils::DownloadTooLargeError { url: url.clone(), max_size }.into());
+    }
     let headers = self.remote_file_headers.lock().get(url.as_str()).cloned().unwrap_or_default();
     let validators = options.cache_validators;
     let not_modified = (validators.etag.is_some() && validators.etag == headers.get("etag").map(|s| s.as_str()))
