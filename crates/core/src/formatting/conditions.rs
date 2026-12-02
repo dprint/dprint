@@ -47,7 +47,7 @@ pub fn new_line_if_hanging_space_otherwise<'a>(arena: &'a Arena, opts: NewLineIf
 
   if_true_or(
     "newLineIfHangingSpaceOtherwise",
-    arena.alloc_resolver(move |context| condition_helpers::is_hanging(context, start_lsil, end_lsil)),
+    condition_resolvers::is_hanging(start_lsil, end_lsil),
     Signal::NewLine.into_print_items(arena),
     space_char,
   )
@@ -56,7 +56,7 @@ pub fn new_line_if_hanging_space_otherwise<'a>(arena: &'a Arena, opts: NewLineIf
 pub fn new_line_if_hanging(arena: &Arena, start_lsil: LineStartIndentLevel, end_lsil: Option<LineStartIndentLevel>) -> Condition<'_> {
   if_true(
     "newlineIfHanging",
-    arena.alloc_resolver(move |context| condition_helpers::is_hanging(context, start_lsil, end_lsil)),
+    condition_resolvers::is_hanging(start_lsil, end_lsil),
     Signal::NewLine.into_print_items(arena),
   )
 }
@@ -105,15 +105,10 @@ pub fn if_above_width(width: u8, items: PrintItems<'_>) -> Condition<'_> {
 ///
 /// This doesn't check the line width. See `if_above_width`.
 pub fn if_above_width_or<'a>(width: u8, true_items: PrintItems<'a>, false_items: PrintItems<'a>) -> Condition<'a> {
-  let arena = true_items.arena();
   Condition::new(
     "ifAboveWidth",
     ConditionProperties {
-      condition: arena.alloc_resolver(move |context| {
-        let writer_info = &context.writer_info;
-        let first_indent_col = writer_info.line_start_column_number() + (width as u32);
-        Some(writer_info.column_number > first_indent_col)
-      }),
+      condition: ConditionResolver::from_kind(ConditionResolverKind::IsAboveWidth(width)),
       true_path: Some(true_items),
       false_path: if false_items.is_empty() { None } else { Some(false_items) },
     },

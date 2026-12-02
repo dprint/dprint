@@ -111,7 +111,8 @@ impl Arena {
   /// arena.alloc_resolver(move |_| Some(text.is_empty()));
   /// ```
   pub fn alloc_resolver<'a>(&'a self, resolver: impl Fn(&mut ConditionResolverContext) -> Option<bool> + Copy + 'a) -> ConditionResolver<'a> {
-    self.bump.alloc(resolver)
+    let resolver: &'a dyn Fn(&mut ConditionResolverContext) -> Option<bool> = self.bump.alloc(resolver);
+    resolver.into()
   }
 
   pub(super) fn alloc_condition<'a>(&'a self, condition: Condition<'a>) -> &'a Condition<'a> {
