@@ -7,7 +7,9 @@ use super::ConditionResolverContext;
 use super::PrintNodeCell;
 use super::SavePoint;
 use super::StringContainer;
+#[cfg(feature = "tracing")]
 use super::WriteItem;
+#[cfg(feature = "tracing")]
 use super::collections::GraphNode;
 use super::collections::LookAheadSavePointsNode;
 use super::collections::NodeStackNode;
@@ -133,6 +135,7 @@ impl Arena {
     self.bump.alloc(cell)
   }
 
+  #[cfg(feature = "tracing")]
   pub(super) fn alloc_write_item_graph_node<'a>(&'a self, node: GraphNode<'a, WriteItem<'a>>) -> &'a GraphNode<'a, WriteItem<'a>> {
     self.bump.alloc(node)
   }

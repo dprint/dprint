@@ -17,6 +17,8 @@ impl PrintOptions {
     PrinterOptions {
       indent_width: self.indent_width,
       max_width: self.max_width,
+      use_tabs: self.use_tabs,
+      new_line_text: self.new_line_text,
       #[cfg(feature = "tracing")]
       enable_tracing: false,
     }
@@ -36,10 +38,7 @@ pub fn format(get_print_items: impl for<'a> FnOnce(&'a Arena) -> PrintItems<'a>,
 
 /// Prints out the print items using the provided options.
 pub fn print(print_items: PrintItems, options: PrintOptions) -> String {
-  match Printer::new(print_items.arena(), print_items.first_node, options.to_printer_options()).print() {
-    Some(write_items) => WriteItemsPrinter::from(&options).print(write_items),
-    None => String::new(),
-  }
+  Printer::new(print_items.arena(), print_items.first_node, options.to_printer_options()).print()
 }
 
 #[cfg(feature = "tracing")]
@@ -61,7 +60,6 @@ pub fn trace_printing(print_items: PrintItems, options: PrintOptions) -> Tracing
       printer_options
     })
     .print_for_tracing();
-    let writer_items_printer = WriteItemsPrinter::from(&options);
 
     TracingResult {
       traces: tracing_result.traces,
@@ -69,7 +67,8 @@ pub fn trace_printing(print_items: PrintItems, options: PrintOptions) -> Tracing
         .writer_nodes
         .into_iter()
         .map(|node| {
-          let text = writer_items_printer.print(std::slice::from_ref(&node.item));
+          let mut text = String::new();
+          node.item.push_text(&mut text, options.indent_width, options.use_tabs, options.new_line_text);
           TraceWriterNode {
             writer_node_id: node.graph_node_id,
             previous_node_id: node.previous.map(|n| n.graph_node_id),
