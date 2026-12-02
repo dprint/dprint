@@ -489,6 +489,22 @@ impl<'a> Printer<'a> {
       Signal::StartForceNoNewLines => self.force_no_newlines_depth += 1,
       Signal::FinishForceNoNewLines => self.force_no_newlines_depth -= 1,
       Signal::SpaceIfNotTrailing => self.writer.space_if_not_trailing(),
+      Signal::PossibleNewLineIfAboveWidth(width) => {
+        if self.writer.column_number() > self.writer.line_start_column_number() + (*width as u32) && self.allow_new_lines() {
+          self.mark_possible_new_line_if_able()
+        }
+      }
+      Signal::PossibleNewLineIfNotStartOfLine => {
+        if !self.writer.is_start_of_line() && self.allow_new_lines() {
+          self.mark_possible_new_line_if_able()
+        }
+      }
+      Signal::StartIndentIfStartOfLine => self.writer.start_conditional_indent(self.writer.is_start_of_line()),
+      Signal::StartIndentIfStartOfLineIndented => self.writer.start_conditional_indent(self.writer.is_start_of_line_indented()),
+      Signal::StartIndentIfStartOfLineOrStartOfLineIndented => self
+        .writer
+        .start_conditional_indent(self.writer.is_start_of_line_indented() || self.writer.is_start_of_line()),
+      Signal::FinishConditionalIndent => self.writer.finish_conditional_indent(),
     }
   }
 
@@ -805,6 +821,9 @@ impl<'a> Printer<'a> {
     }
     if self.writer.is_aligning() {
       panic!("Debug panic! The writer was still aligning after printing.");
+    }
+    if self.writer.is_conditionally_indenting() {
+      panic!("Debug panic! The writer was still conditionally indenting after printing.");
     }
   }
 }

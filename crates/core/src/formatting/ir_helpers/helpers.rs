@@ -1,7 +1,5 @@
-use crate::formatting::condition_helpers;
-
 use super::super::Arena;
-use super::super::conditions;
+use super::super::condition_resolvers;
 use super::super::print_items::*;
 use super::InfoRegion;
 
@@ -47,6 +45,31 @@ pub fn with_indent_times(item: PrintItems<'_>, times: u32) -> PrintItems<'_> {
     items.push_signal(Signal::FinishIndent);
   }
   items
+}
+
+/// Indents the items when they start at the start of the line.
+///
+/// This prints the same as `conditions::indent_if_start_of_line`, but with signals
+/// instead of a condition, which is faster to print.
+pub fn indented_if_start_of_line(items: PrintItems<'_>) -> PrintItems<'_> {
+  with_conditional_indent(Signal::StartIndentIfStartOfLine, items)
+}
+
+/// Indents the items when the start of the line they start on is indented.
+///
+/// This prints the same as `conditions::with_indent_if_start_of_line_indented`, but
+/// with signals instead of a condition, which is faster to print.
+pub fn indented_if_start_of_line_indented(items: PrintItems<'_>) -> PrintItems<'_> {
+  with_conditional_indent(Signal::StartIndentIfStartOfLineIndented, items)
+}
+
+/// Indents the items when they start at the start of the line or the start of the
+/// line they start on is indented.
+///
+/// This prints the same as `conditions::indent_if_start_of_line_or_start_of_line_indented`,
+/// but with signals instead of a condition, which is faster to print.
+pub fn indented_if_start_of_line_or_start_of_line_indented(items: PrintItems<'_>) -> PrintItems<'_> {
+  with_conditional_indent(Signal::StartIndentIfStartOfLineOrStartOfLineIndented, items)
 }
 
 /// Generates the items with the indentation starting from no indentation
@@ -200,11 +223,11 @@ pub fn surround_with_newlines_indented_if_multi_line(inner_items: PrintItems<'_>
       true_path: Some(surround_with_new_lines(with_indent(inner_items.into_print_items(arena)))),
       false_path: Some({
         let mut items = PrintItems::new(arena);
-        items.push_condition(conditions::if_above_width(indent_width, Signal::PossibleNewLine.into_print_items(arena)));
+        items.push_signal(Signal::PossibleNewLineIfAboveWidth(indent_width));
         items.extend(inner_items.into_print_items(arena));
         items
       }),
-      condition: arena.alloc_resolver(move |context| condition_helpers::is_multiple_lines(context, start_ln, end_ln)),
+      condition: condition_resolvers::is_multiple_lines(start_ln, end_ln),
     },
   );
   let condition_reevaluation = condition.create_reevaluation();
@@ -309,4 +332,16 @@ pub fn text_has_dprint_ignore(text: &str, searching_text: &str) -> bool {
     }
     false
   }
+}
+
+fn with_conditional_indent(start_signal: Signal, item: PrintItems<'_>) -> PrintItems<'_> {
+  if item.is_empty() {
+    return item;
+  }
+
+  let mut items = PrintItems::new(item.arena());
+  items.push_signal(start_signal);
+  items.extend(item);
+  items.push_signal(Signal::FinishConditionalIndent);
+  items
 }

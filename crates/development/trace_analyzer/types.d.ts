@@ -141,7 +141,13 @@ export type Signal =
   | "FinishAlign"
   | "StartForceNoNewLines"
   | "FinishForceNoNewLines"
-  | "SpaceIfNotTrailing";
+  | "SpaceIfNotTrailing"
+  | { PossibleNewLineIfAboveWidth: number }
+  | "PossibleNewLineIfNotStartOfLine"
+  | "StartIndentIfStartOfLine"
+  | "StartIndentIfStartOfLineIndented"
+  | "StartIndentIfStartOfLineOrStartOfLineIndented"
+  | "FinishConditionalIndent";
 
 export interface StringItem {
   kind: "string";
