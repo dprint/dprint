@@ -315,6 +315,7 @@ mod test {
         indent_width: 2,
         use_tabs: false,
         new_line_text: "\n",
+        output_capacity: 0,
       },
     )
   }

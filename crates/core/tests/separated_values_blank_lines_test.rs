@@ -71,6 +71,7 @@ fn print_values_with_force_new_lines(start_lines: &[usize], max_blank_lines: u32
       max_width: 80,
       use_tabs: false,
       new_line_text: "\n",
+      output_capacity: 0,
     },
   )
 }

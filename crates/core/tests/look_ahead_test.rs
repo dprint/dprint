@@ -91,5 +91,6 @@ fn print_options() -> PrintOptions {
     max_width: 40,
     use_tabs: false,
     new_line_text: "\n",
+    output_capacity: 0,
   }
 }

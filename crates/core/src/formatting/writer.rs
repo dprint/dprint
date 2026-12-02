@@ -100,6 +100,7 @@ pub struct WriterOptions {
   pub indent_width: u8,
   pub use_tabs: bool,
   pub new_line_text: &'static str,
+  pub output_capacity: usize,
   #[cfg(feature = "tracing")]
   pub enable_tracing: bool,
 }
@@ -122,7 +123,7 @@ impl<'a> Writer<'a> {
   pub fn new(arena: &'a Arena, options: WriterOptions) -> Writer<'a> {
     Writer {
       arena,
-      output: String::new(),
+      output: String::with_capacity(options.output_capacity),
       indent_width: options.indent_width,
       use_tabs: options.use_tabs,
       new_line_text: options.new_line_text,
@@ -892,6 +893,7 @@ mod test {
         indent_width: 2,
         use_tabs,
         new_line_text,
+        output_capacity: 0,
         #[cfg(feature = "tracing")]
         enable_tracing: false,
       },

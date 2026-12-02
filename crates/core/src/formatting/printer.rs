@@ -40,6 +40,8 @@ pub struct PrinterOptions {
   pub use_tabs: bool,
   /// The newline character to use when doing a new line.
   pub new_line_text: &'static str,
+  /// The number of bytes to reserve for the output text up front.
+  pub output_capacity: usize,
   #[cfg(feature = "tracing")]
   pub enable_tracing: bool,
 }
@@ -104,6 +106,7 @@ impl<'a> Printer<'a> {
           indent_width: options.indent_width,
           use_tabs: options.use_tabs,
           new_line_text: options.new_line_text,
+          output_capacity: options.output_capacity,
           #[cfg(feature = "tracing")]
           enable_tracing: options.enable_tracing,
         },
