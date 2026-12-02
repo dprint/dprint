@@ -38,13 +38,12 @@ impl<'a> PrintItems<'a> {
 
   #[inline]
   fn push_item_internal(&mut self, item: PrintItem<'a>) {
+    // the node is new, so it has no next node and is the last node
     let node = self.arena.alloc_print_node_cell(PrintNodeCell::new(item));
     if let Some(first_node) = &self.first_node {
-      let new_last_node = node.get_last_next().unwrap_or(node);
       self.last_node.as_ref().unwrap_or(first_node).set_next(Some(node));
-      self.last_node = Some(new_last_node);
+      self.last_node = Some(node);
     } else {
-      self.last_node = node.get_last_next();
       self.first_node = Some(node);
     }
   }

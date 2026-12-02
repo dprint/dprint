@@ -671,7 +671,9 @@ impl<'a> Printer<'a> {
       self.resolved_conditions.insert(condition_id, condition_value);
     }
 
-    if condition_value.is_some()
+    // only stored conditions can be looked ahead at, since that's done through a reference
+    if condition.is_stored
+      && condition_value.is_some()
       && let Some(save_point) = self.look_ahead_save_points.remove(LookAheadKey::Condition(condition_id), self.arena)
     {
       #[cfg(feature = "tracing")]
