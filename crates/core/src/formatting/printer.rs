@@ -3,6 +3,7 @@ use std::hash::BuildHasherDefault;
 type BumpHashMap<'a, K, V> = hashbrown::HashMap<K, V, BuildHasherDefault<rustc_hash::FxHasher>, &'a bumpalo::Bump>;
 
 use super::Arena;
+#[cfg(feature = "tracing")]
 use super::WriteItem;
 use super::collections::*;
 use super::infinite_reevaluation_protection::InfiniteReevaluationProtector;
@@ -35,6 +36,10 @@ pub struct PrinterOptions {
   pub max_width: u32,
   /// The number of columns to count when indenting or using a tab.
   pub indent_width: u8,
+  /// Whether to use tabs for indenting.
+  pub use_tabs: bool,
+  /// The newline character to use when doing a new line.
+  pub new_line_text: &'static str,
   #[cfg(feature = "tracing")]
   pub enable_tracing: bool,
 }
@@ -97,6 +102,8 @@ impl<'a> Printer<'a> {
         arena,
         WriterOptions {
           indent_width: options.indent_width,
+          use_tabs: options.use_tabs,
+          new_line_text: options.new_line_text,
           #[cfg(feature = "tracing")]
           enable_tracing: options.enable_tracing,
         },
@@ -132,13 +139,13 @@ impl<'a> Printer<'a> {
     }
   }
 
-  /// Turns the print items into a collection of writer items according to the options.
-  pub fn print(mut self) -> Option<&'a [WriteItem<'a>]> {
+  /// Prints the print items to text according to the options.
+  pub fn print(mut self) -> String {
     self.inner_print();
-    self.writer.items()
+    self.writer.into_output()
   }
 
-  /// Turns the print items into a collection of writer items according to the options along with traces.
+  /// Prints the print items according to the options, returning the traces and the writer nodes.
   #[cfg(feature = "tracing")]
   pub fn print_for_tracing(mut self) -> PrintTracingResult<'a> {
     self.inner_print();

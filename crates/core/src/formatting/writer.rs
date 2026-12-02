@@ -1,9 +1,7 @@
-#[cfg(debug_assertions)]
-use std::collections::VecDeque;
-
 use super::Arena;
 use super::StringContainer;
 use super::WriteItem;
+#[cfg(feature = "tracing")]
 use super::collections::GraphNode;
 use super::print_items::WriterInfo;
 
@@ -21,13 +19,24 @@ pub struct WriterState<'a> {
   previous_aligns: Option<&'a PreviousAlign<'a>>,
   expect_newline_next: bool,
   indent_queue_count: u8,
-  last_was_not_trailing_space: bool,
+  /// Whether there's a space from `space_if_not_trailing` that isn't in the output yet.
+  ///
+  /// It's added to the output once something else is written on the line and dropped when
+  /// a new line is written, so the output is only ever appended to, or truncated when going
+  /// back to a state.
+  pending_space: bool,
   ignore_indent_count: u8,
   /// The indentation to restore when the sections that reset the indentation finish.
   previous_reset_indents: Option<&'a PreviousResetIndent<'a>>,
+  /// The length of the output when the state was taken. Going back to the state
+  /// truncates the output to this length.
+  output_len: usize,
+  /// The hash of the output when the state was taken, for checking that the output
+  /// before it didn't change when going back to the state.
+  #[cfg(debug_assertions)]
+  output_hash: u64,
+  #[cfg(feature = "tracing")]
   items: Option<&'a GraphNode<'a, WriteItem<'a>>>,
-  /// The number of nodes in `items`.
-  item_count: u32,
   /// Whether the sections that are conditionally indented were indented.
   conditional_indents: ConditionalIndents<'a>,
 }
@@ -89,6 +98,8 @@ impl WriterState<'_> {
 
 pub struct WriterOptions {
   pub indent_width: u8,
+  pub use_tabs: bool,
+  pub new_line_text: &'static str,
   #[cfg(feature = "tracing")]
   pub enable_tracing: bool,
 }
@@ -96,7 +107,13 @@ pub struct WriterOptions {
 pub struct Writer<'a> {
   arena: &'a Arena,
   state: WriterState<'a>,
+  /// The text written so far, which is truncated when going back to an earlier state.
+  output: String,
   indent_width: u8,
+  use_tabs: bool,
+  new_line_text: &'static str,
+  #[cfg(debug_assertions)]
+  output_hashes: OutputHashes,
   #[cfg(feature = "tracing")]
   nodes: Option<Vec<&'a GraphNode<'a, WriteItem<'a>>>>,
 }
@@ -105,7 +122,12 @@ impl<'a> Writer<'a> {
   pub fn new(arena: &'a Arena, options: WriterOptions) -> Writer<'a> {
     Writer {
       arena,
+      output: String::new(),
       indent_width: options.indent_width,
+      use_tabs: options.use_tabs,
+      new_line_text: options.new_line_text,
+      #[cfg(debug_assertions)]
+      output_hashes: OutputHashes::new(),
       state: WriterState {
         current_line_column: 0,
         current_line_number: 0,
@@ -116,11 +138,14 @@ impl<'a> Writer<'a> {
         previous_aligns: None,
         expect_newline_next: false,
         indent_queue_count: 0,
-        last_was_not_trailing_space: false,
+        pending_space: false,
         ignore_indent_count: 0,
         previous_reset_indents: None,
+        output_len: 0,
+        #[cfg(debug_assertions)]
+        output_hash: 0,
+        #[cfg(feature = "tracing")]
         items: None,
-        item_count: 0,
         conditional_indents: ConditionalIndents::default(),
       },
       #[cfg(feature = "tracing")]
@@ -133,10 +158,23 @@ impl<'a> Writer<'a> {
   }
 
   pub fn state(&self) -> WriterState<'a> {
-    self.state.clone()
+    let mut state = self.state.clone();
+    state.output_len = self.output.len();
+    #[cfg(debug_assertions)]
+    {
+      state.output_hash = self.output_hashes.current_hash();
+    }
+    state
   }
 
+  /// Goes back to a state taken earlier, removing the text written after it.
+  ///
+  /// The text before the state must not have changed since the state was taken,
+  /// which is checked in debug builds.
   pub fn set_state(&mut self, state: WriterState<'a>) {
+    #[cfg(debug_assertions)]
+    self.output_hashes.truncate(state.output_len, state.output_hash);
+    self.output.truncate(state.output_len);
     self.state = state;
   }
 
@@ -277,8 +315,11 @@ impl<'a> Writer<'a> {
 
   pub fn space_if_not_trailing(&mut self) {
     if !self.state.expect_newline_next {
-      self.space();
-      self.state.last_was_not_trailing_space = true;
+      self.handle_first_column();
+      self.state.current_line_column += 1;
+      // the space is written once something else is written after it on the line
+      self.state.pending_space = true;
+      self.apply_indent_queue();
     }
   }
 
@@ -353,10 +394,8 @@ impl<'a> Writer<'a> {
   }
 
   pub fn new_line(&mut self) {
-    if self.state.last_was_not_trailing_space {
-      self.pop_item();
-      self.state.last_was_not_trailing_space = false;
-    }
+    // the pending space would be trailing, so it's never written
+    self.state.pending_space = false;
 
     self.state.current_line_column = 0;
     self.state.current_line_number += 1;
@@ -378,12 +417,6 @@ impl<'a> Writer<'a> {
     self.push_item(WriteItem::Tab);
   }
 
-  fn space(&mut self) {
-    self.handle_first_column();
-    self.state.current_line_column += 1;
-    self.push_item(WriteItem::Space);
-  }
-
   pub fn write(&mut self, text: &'a StringContainer<'a>) {
     self.handle_first_column();
     self.state.current_line_column += text.char_count;
@@ -395,7 +428,10 @@ impl<'a> Writer<'a> {
       self.new_line();
     }
 
-    self.state.last_was_not_trailing_space = false;
+    if self.state.pending_space {
+      self.state.pending_space = false;
+      self.write_item(WriteItem::Space);
+    }
 
     // add the indentation if necessary
     if self.state.current_line_column == 0 && (self.state.indent_level > 0 || self.state.align_columns > 0) && self.state.ignore_indent_count == 0 {
@@ -419,16 +455,31 @@ impl<'a> Writer<'a> {
   }
 
   fn push_item(&mut self, item: WriteItem<'a>) {
-    let previous = self.state.items.take();
-    let graph_node = self.arena.alloc_write_item_graph_node(GraphNode::new(item, previous));
-    self.state.items = Some(graph_node);
-    self.state.item_count += 1;
+    self.write_item(item);
+    self.apply_indent_queue();
+  }
+
+  /// Writes the text of the item to the output.
+  #[inline]
+  fn write_item(&mut self, item: WriteItem<'a>) {
+    #[cfg(debug_assertions)]
+    let start_len = self.output.len();
+    item.push_text(&mut self.output, self.indent_width, self.use_tabs, self.new_line_text);
+    #[cfg(debug_assertions)]
+    self.output_hashes.push(&self.output.as_bytes()[start_len..]);
 
     #[cfg(feature = "tracing")]
-    if let Some(nodes) = self.nodes.as_mut() {
-      nodes.push(graph_node);
+    {
+      let previous = self.state.items.take();
+      let graph_node = self.arena.alloc_write_item_graph_node(GraphNode::new(item, previous));
+      self.state.items = Some(graph_node);
+      if let Some(nodes) = self.nodes.as_mut() {
+        nodes.push(graph_node);
+      }
     }
+  }
 
+  fn apply_indent_queue(&mut self) {
     if self.state.indent_queue_count > 0 {
       let indent_count = self.state.indent_queue_count;
       self.state.indent_queue_count = 0;
@@ -436,17 +487,12 @@ impl<'a> Writer<'a> {
     }
   }
 
-  fn pop_item(&mut self) {
-    if let Some(previous) = &self.state.items {
-      self.state.items = previous.previous;
-      self.state.item_count -= 1;
+  /// Gets the text that was written.
+  pub fn into_output(mut self) -> String {
+    if self.state.pending_space {
+      self.output.push(' ');
     }
-  }
-
-  pub fn items(self) -> Option<&'a [WriteItem<'a>]> {
-    let arena = self.arena;
-    let item_count = self.state.item_count as usize;
-    self.state.items.map(|items| items.to_slice_in(item_count, arena.bump()))
+    self.output
   }
 
   #[cfg(feature = "tracing")]
@@ -462,21 +508,55 @@ impl<'a> Writer<'a> {
   #[cfg(debug_assertions)]
   #[allow(dead_code)]
   pub fn to_string_for_debugging(&self) -> String {
-    use super::WriteItemsPrinter;
-    let write_items = self.items_cloned();
-    WriteItemsPrinter::new(self.indent_width, false, "\n").print(Vec::from(write_items).as_slice())
+    let mut text = self.output.clone();
+    if self.state.pending_space {
+      text.push(' ');
+    }
+    text
+  }
+}
+
+/// The hashes of the output after each write, for checking that going back to a writer
+/// state only removes the text written after the state was taken.
+#[cfg(debug_assertions)]
+struct OutputHashes {
+  /// The length of the output after each write that changed it along with the hash of
+  /// the output up to that length, starting with the empty output.
+  entries: Vec<(usize, u64)>,
+}
+
+#[cfg(debug_assertions)]
+impl OutputHashes {
+  fn new() -> Self {
+    Self { entries: vec![(0, 0)] }
   }
 
-  #[cfg(debug_assertions)]
-  fn items_cloned(&self) -> VecDeque<WriteItem<'_>> {
-    let mut items = VecDeque::new();
-    let mut current_item = self.state.items;
-    while let Some(item) = current_item {
-      // insert at the start since items are stored last to first
-      items.push_front(item.item);
-      current_item = item.previous;
+  fn current_hash(&self) -> u64 {
+    self.entries.last().unwrap().1
+  }
+
+  fn push(&mut self, bytes: &[u8]) {
+    if bytes.is_empty() {
+      return;
     }
-    items
+    let (len, mut hash) = *self.entries.last().unwrap();
+    for byte in bytes {
+      hash = (hash.rotate_left(5) ^ *byte as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    self.entries.push((len + bytes.len(), hash));
+  }
+
+  /// Removes the hashes after the length, panicking when the output up to the length isn't what it was.
+  fn truncate(&mut self, len: usize, hash: u64) {
+    let current_len = self.entries.last().unwrap().0;
+    if len > current_len {
+      panic!("Debug panic! Went back to a writer state with a longer output ({len} bytes) than the current output ({current_len} bytes).");
+    }
+    // the length is at the end of a write unless a write after the state changed the text before it
+    match self.entries.binary_search_by_key(&len, |(len, _)| *len) {
+      Ok(index) if self.entries[index].1 == hash => self.entries.truncate(index + 1),
+      _ => panic!("Debug panic! Went back to a writer state where the output before the state changed after the state was taken."),
+    }
   }
 }
 
@@ -484,8 +564,6 @@ impl<'a> Writer<'a> {
 mod test {
   use crate::formatting::Arena;
 
-  use super::super::Indentation;
-  use super::super::WriteItemsPrinter;
   use super::*;
 
   // todo: some basic unit tests just to make sure I'm not way off
@@ -603,17 +681,23 @@ mod test {
   #[test]
   fn write_align_with_tabs_writes() {
     let arena = Arena::new();
-    let mut writer = create_writer(&arena);
+    let mut writer = create_writer_with_options(&arena, true, "\n");
     writer.start_indent();
     writer.start_align(3);
     write_text(&mut writer, "1", &arena);
     writer.finish_align();
     writer.finish_indent();
-    let p = WriteItemsPrinter {
-      indent: Indentation::Tabs,
-      newline: "\n",
-    };
-    assert_eq!(p.print(writer.items().unwrap()), "\t   1");
+    assert_writer_equal(writer, "\t   1");
+  }
+
+  #[test]
+  fn write_new_line_text_writes() {
+    let arena = Arena::new();
+    let mut writer = create_writer_with_options(&arena, false, "\r\n");
+    write_text(&mut writer, "1", &arena);
+    writer.new_line();
+    write_text(&mut writer, "2", &arena);
+    assert_writer_equal(writer, "1\r\n2");
   }
 
   #[test]
@@ -689,12 +773,107 @@ mod test {
     assert_writer_equal(writer, "1\n2");
   }
 
+  #[test]
+  fn space_if_not_trailing_not_written_before_new_line() {
+    let arena = Arena::new();
+    let mut writer = create_writer(&arena);
+    writer.start_indent();
+    write_text(&mut writer, "1", &arena);
+    writer.space_if_not_trailing();
+    writer.new_line();
+    write_text(&mut writer, "2", &arena);
+    writer.space_if_not_trailing();
+    writer.space_if_not_trailing();
+    writer.new_line();
+    write_text(&mut writer, "3", &arena);
+    writer.finish_indent();
+    assert_writer_equal(writer, "  1\n  2 \n  3");
+  }
+
+  #[test]
+  fn space_if_not_trailing_at_end_is_written() {
+    let arena = Arena::new();
+    let mut writer = create_writer(&arena);
+    write_text(&mut writer, "1", &arena);
+    writer.space_if_not_trailing();
+    assert_writer_equal(writer, "1 ");
+  }
+
+  #[test]
+  fn set_state_removes_text_written_after() {
+    let arena = Arena::new();
+    let mut writer = create_writer(&arena);
+    write_text(&mut writer, "1", &arena);
+    let state = writer.state();
+    writer.new_line();
+    write_text(&mut writer, "2", &arena);
+    writer.set_state(state);
+    writer.space_if_not_trailing();
+    write_text(&mut writer, "3", &arena);
+    assert_writer_equal(writer, "1 3");
+  }
+
+  #[test]
+  fn set_state_after_space_not_written_before_new_line() {
+    let arena = Arena::new();
+    let mut writer = create_writer(&arena);
+    write_text(&mut writer, "1", &arena);
+    writer.space_if_not_trailing();
+    let state = writer.state();
+    writer.new_line();
+    write_text(&mut writer, "2", &arena);
+    // going back keeps the space that the new line didn't write
+    writer.set_state(state);
+    write_text(&mut writer, "3", &arena);
+    assert_writer_equal(writer, "1 3");
+  }
+
+  #[test]
+  fn set_state_multiple_times() {
+    let arena = Arena::new();
+    let mut writer = create_writer(&arena);
+    write_text(&mut writer, "1", &arena);
+    let first_state = writer.state();
+    write_text(&mut writer, "2", &arena);
+    let second_state = writer.state();
+    write_text(&mut writer, "3", &arena);
+    writer.set_state(second_state.clone());
+    write_text(&mut writer, "4", &arena);
+    writer.set_state(second_state);
+    writer.set_state(first_state);
+    write_text(&mut writer, "5", &arena);
+    assert_writer_equal(writer, "15");
+  }
+
+  #[cfg(debug_assertions)]
+  #[test]
+  #[should_panic(expected = "longer output")]
+  fn set_state_panics_when_output_is_shorter() {
+    let arena = Arena::new();
+    let mut writer = create_writer(&arena);
+    let first_state = writer.state();
+    write_text(&mut writer, "1", &arena);
+    let second_state = writer.state();
+    writer.set_state(first_state);
+    writer.set_state(second_state);
+  }
+
+  #[cfg(debug_assertions)]
+  #[test]
+  #[should_panic(expected = "output before the state changed")]
+  fn set_state_panics_when_output_before_changed() {
+    let arena = Arena::new();
+    let mut writer = create_writer(&arena);
+    let first_state = writer.state();
+    write_text(&mut writer, "1", &arena);
+    let second_state = writer.state();
+    writer.set_state(first_state);
+    write_text(&mut writer, "23", &arena);
+    writer.set_state(second_state);
+  }
+
   fn assert_writer_equal(writer: Writer, text: &str) {
-    let p = WriteItemsPrinter {
-      indent: Indentation::Spaces(2),
-      newline: "\n",
-    };
-    assert_eq!(p.print(writer.items().unwrap()), String::from(text));
+    assert_eq!(writer.into_output(), text);
   }
 
   fn write_text<'a>(writer: &mut Writer<'a>, text: &'static str, arena: &'a Arena) {
@@ -703,10 +882,16 @@ mod test {
   }
 
   fn create_writer(arena: &Arena) -> Writer<'_> {
+    create_writer_with_options(arena, false, "\n")
+  }
+
+  fn create_writer_with_options<'a>(arena: &'a Arena, use_tabs: bool, new_line_text: &'static str) -> Writer<'a> {
     Writer::new(
       arena,
       WriterOptions {
         indent_width: 2,
+        use_tabs,
+        new_line_text,
         #[cfg(feature = "tracing")]
         enable_tracing: false,
       },
