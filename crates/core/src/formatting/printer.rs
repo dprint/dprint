@@ -46,8 +46,8 @@ pub struct Printer<'a> {
   force_no_newlines_depth: u8,
   current_node: Option<PrintItemPath<'a>>,
   writer: Writer<'a>,
-  // Use a hash map here because only some conditions are stored (not all).
-  resolved_conditions: BumpHashMap<'a, u32, Option<bool>>,
+  /// What the stored conditions resolved to, by their index among the stored conditions.
+  resolved_conditions: VecU32U8Map<'a>,
   // Use these "VecU32Map" for resolved infos because it has much faster
   // lookups than a hash map and generally infos seem to be resolved
   // about 90% of the time, so the extra memory usage is probably not
@@ -62,7 +62,8 @@ pub struct Printer<'a> {
   look_ahead_save_points: LookAheadSavePoints<'a>,
   infinite_reevaluation_protector: InfiniteReevaluationProtector<'a>,
   next_node_stack: NodeStack<'a>,
-  stored_condition_save_points: BumpHashMap<'a, u32, (&'a Condition<'a>, &'a SavePoint<'a>)>,
+  /// The save points of the stored conditions that can be re-evaluated, by their index among the stored conditions.
+  stored_condition_save_points: bumpalo::collections::Vec<'a, Option<(&'a Condition<'a>, &'a SavePoint<'a>)>>,
   max_width: u32,
   skip_moving_next: bool,
   resolving_save_point: Option<&'a SavePoint<'a>>,
@@ -100,7 +101,7 @@ impl<'a> Printer<'a> {
           enable_tracing: options.enable_tracing,
         },
       ),
-      resolved_conditions: BumpHashMap::with_hasher_in(Default::default(), arena.bump()),
+      resolved_conditions: VecU32U8Map::with_capacity_in(thread_state::next_stored_condition_id(), arena.bump()),
       resolved_line_number_anchors: VecU32U32Map::with_capacity_in(thread_state::next_line_number_anchor_id(), arena.bump()),
       resolved_line_numbers: VecU32U32Map::with_capacity_in(thread_state::next_line_number_id(), arena.bump()),
       resolved_column_numbers: VecU32U32Map::with_capacity_in(thread_state::next_column_number_id(), arena.bump()),
@@ -110,7 +111,10 @@ impl<'a> Printer<'a> {
       resolved_line_start_indent_levels: VecU32U8Map::with_capacity_in(thread_state::next_line_start_indent_level_id(), arena.bump()),
       look_ahead_save_points: LookAheadSavePoints::default(),
       infinite_reevaluation_protector: InfiniteReevaluationProtector::with_capacity_in(thread_state::next_condition_reevaluation_id(), arena.bump()),
-      stored_condition_save_points: BumpHashMap::with_hasher_in(Default::default(), arena.bump()),
+      stored_condition_save_points: bumpalo::collections::Vec::from_iter_in(
+        std::iter::repeat_n(None, thread_state::next_stored_condition_id() as usize),
+        arena.bump(),
+      ),
       next_node_stack: NodeStack::default(),
       max_width: options.max_width,
       skip_moving_next: false,
@@ -310,12 +314,11 @@ impl<'a> Printer<'a> {
   }
 
   pub fn resolved_condition(&mut self, condition_reference: &ConditionReference) -> Option<bool> {
-    if !self.resolved_conditions.contains_key(&condition_reference.id) {
+    let Some(value) = self.resolved_conditions.get(stored_condition_index(condition_reference.id)) else {
       self.add_look_ahead_save_point(LookAheadKey::Condition(condition_reference.id), condition_reference.name());
-    }
-
-    let result = self.resolved_conditions.get(&condition_reference.id)?;
-    result.map(|x| x.to_owned())
+      return None;
+    };
+    decode_resolved_condition(value)
   }
 
   /// Sets whether to go back to the condition being resolved once what it gets that isn't
@@ -623,7 +626,9 @@ impl<'a> Printer<'a> {
     };
     if is_same {
       if condition.is_stored {
-        self.resolved_conditions.insert(condition_id, value);
+        self
+          .resolved_conditions
+          .insert(stored_condition_index(condition_id), encode_resolved_condition(value));
       }
       self.looked_ahead_values.insert(condition_id, value);
     }
@@ -633,8 +638,9 @@ impl<'a> Printer<'a> {
   #[inline]
   fn handle_condition_reevaluation(&mut self, condition_reevaluation: &ConditionReevaluation) {
     let condition_id = condition_reevaluation.condition_id;
-    if let Some((condition, save_point)) = self.stored_condition_save_points.get(&condition_id).cloned()
-      && let Some(past_condition_value) = self.resolved_conditions.get(&condition_id).and_then(|x| x.to_owned())
+    let stored_index = stored_condition_index(condition_id);
+    if let Some((condition, save_point)) = self.stored_condition_save_points[stored_index as usize]
+      && let Some(past_condition_value) = self.resolved_conditions.get(stored_index).and_then(decode_resolved_condition)
     {
       self.resolving_save_point.replace(save_point);
       let mut context = ConditionResolverContext::new(self, save_point.writer_state.writer_info(self.writer.indent_width()));
@@ -663,7 +669,7 @@ impl<'a> Printer<'a> {
             self.update_state_to_save_point(save_point, false);
           }
         } else {
-          self.resolved_conditions.remove(&condition_id);
+          self.resolved_conditions.remove(stored_index);
         }
       }
     }
@@ -675,7 +681,7 @@ impl<'a> Printer<'a> {
 
     if condition.store_save_point {
       let save_point = self.get_save_point_for_restoring_condition(condition.name());
-      self.stored_condition_save_points.insert(condition.unique_id(), (condition, save_point));
+      self.stored_condition_save_points[stored_condition_index(condition_id) as usize] = Some((condition, save_point));
     }
 
     self.did_look_ahead = false;
@@ -684,7 +690,9 @@ impl<'a> Printer<'a> {
       self.looked_ahead_values.insert(condition_id, condition_value);
     }
     if condition.is_stored {
-      self.resolved_conditions.insert(condition_id, condition_value);
+      self
+        .resolved_conditions
+        .insert(stored_condition_index(condition_id), encode_resolved_condition(condition_value));
     }
 
     // only stored conditions can be looked ahead at, since that's done through a reference
@@ -875,5 +883,22 @@ fn look_ahead_key(info: &Info) -> LookAheadKey {
     Info::IndentLevel(info) => LookAheadKey::IndentLevel(info.unique_id()),
     Info::LineStartColumnNumber(info) => LookAheadKey::LineStartColumnNumber(info.unique_id()),
     Info::LineStartIndentLevel(info) => LookAheadKey::LineStartIndentLevel(info.unique_id()),
+  }
+}
+
+/// Encodes what a stored condition resolved to (`None` when it couldn't be resolved yet).
+fn encode_resolved_condition(value: Option<bool>) -> u8 {
+  match value {
+    Some(false) => 0,
+    Some(true) => 1,
+    None => 2,
+  }
+}
+
+fn decode_resolved_condition(value: u8) -> Option<bool> {
+  match value {
+    0 => Some(false),
+    1 => Some(true),
+    _ => None,
   }
 }

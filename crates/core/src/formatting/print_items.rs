@@ -987,6 +987,10 @@ impl ConditionReevaluation {
 #[derive(Clone)]
 pub struct Condition<'a> {
   /// Unique identifier.
+  ///
+  /// Once the condition is stored, this has `STORED_CONDITION_ID_BIT` set and the
+  /// other bits are its index among the stored conditions, so the printer can keep
+  /// what the stored conditions resolved to in vectors instead of hash maps.
   id: u32,
   /// Name for debugging purposes.
   #[cfg(debug_assertions)]
@@ -1075,14 +1079,12 @@ impl<'a> Condition<'a> {
   }
 
   pub fn create_reference(&mut self) -> ConditionReference {
-    self.is_stored = true;
-    ConditionReference::new(self.name(), self.id)
+    ConditionReference::new(self.name(), self.store())
   }
 
   pub fn create_reevaluation(&mut self) -> ConditionReevaluation {
     self.store_save_point = true;
-    self.is_stored = true;
-    ConditionReevaluation::new(self.name(), self.id)
+    ConditionReevaluation::new(self.name(), self.store())
   }
 
   /// Says that what's printed when the condition isn't resolved yet is the same as when it's
@@ -1093,6 +1095,15 @@ impl<'a> Condition<'a> {
   /// go back to a condition without one when it takes the same path as before.
   pub fn set_unknown_same_as_false(&mut self) {
     self.is_unknown_same_as_false = true;
+  }
+
+  /// Marks the condition as stored, giving it a stored condition id the first time, and returns its id.
+  fn store(&mut self) -> u32 {
+    if !self.is_stored {
+      self.is_stored = true;
+      self.id = STORED_CONDITION_ID_BIT | thread_state::next_stored_condition_id();
+    }
+    self.id
   }
 }
 
@@ -1126,6 +1137,16 @@ impl ConditionReference {
   pub fn create_resolver<'a>(&self, _arena: &'a Arena) -> ConditionResolver<'a> {
     ConditionResolver::from_kind(ConditionResolverKind::ResolvedCondition(*self))
   }
+}
+
+/// Set in the id of a stored condition. The other bits are its index among the stored conditions.
+const STORED_CONDITION_ID_BIT: u32 = 1 << 31;
+
+/// Gets the index among the stored conditions from the id of a stored condition.
+#[inline]
+pub(super) fn stored_condition_index(condition_id: u32) -> u32 {
+  debug_assert!(condition_id & STORED_CONDITION_ID_BIT != 0, "the condition isn't stored");
+  condition_id & !STORED_CONDITION_ID_BIT
 }
 
 /// Properties for the condition.
