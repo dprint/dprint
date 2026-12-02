@@ -1207,6 +1207,7 @@ pub(super) enum ConditionResolverKind<'a> {
   IsNotStartOfLine,
   IsStartOfLineIndented,
   IsStartOfLineOrIsStartOfLineIndented,
+  IsColumnNumberAtLineStart,
   IsForcingNoNewLines,
   /// See `conditions::if_above_width`.
   IsAboveWidth(u8),
@@ -1234,6 +1235,7 @@ impl<'a> ConditionResolver<'a> {
       IsNotStartOfLine => Some(!context.writer_info.is_start_of_line()),
       IsStartOfLineIndented => Some(context.writer_info.is_start_of_line_indented()),
       IsStartOfLineOrIsStartOfLineIndented => Some(context.writer_info.is_start_of_line_indented() || context.writer_info.is_start_of_line()),
+      IsColumnNumberAtLineStart => Some(context.writer_info.is_column_number_at_line_start()),
       IsForcingNoNewLines => Some(context.is_forcing_no_newlines()),
       IsAboveWidth(width) => {
         let writer_info = &context.writer_info;

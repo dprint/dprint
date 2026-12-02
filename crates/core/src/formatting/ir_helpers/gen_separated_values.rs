@@ -219,8 +219,6 @@ where
   } else {
     None
   };
-  let start_cn = ColumnNumber::new("startSeparatedValues");
-  let start_lscn = LineStartColumnNumber::new("startSeparatedValues");
   let start_ln = LineNumber::new("startSeparatedValues");
   let end_ln = LineNumber::new("endSeparatedValues");
   // the newline and indent of the multi-line path aren't used when the values start on their own line
@@ -228,7 +226,7 @@ where
     Some(is_multi_line) => is_multi_line && (multi_line_options.newline_at_start || multi_line_options.with_indent || multi_line_options.newline_at_end),
     None => true,
   };
-  let mut is_start_standalone_line = uses_is_start_standalone_line.then(|| get_is_start_standalone_line(arena, start_cn, start_lscn));
+  let mut is_start_standalone_line = uses_is_start_standalone_line.then(get_is_start_standalone_line);
   let is_start_standalone_line_ref = is_start_standalone_line.as_mut().map(|condition| condition.create_reference());
   let value_datas: Option<ValueDatas<'a>> = known_is_multi_line
     .is_none()
@@ -264,12 +262,8 @@ where
   // the items before the values are allocated before generating the values, so that the printer
   // goes through memory in about the order it was allocated, which is noticeably faster to print
   let mut start_info_items = PrintItems::new(arena);
-  if is_start_standalone_line.is_some() {
-    start_info_items.push_info(start_cn);
-    start_info_items.push_info(start_lscn);
-    if known_is_multi_line.is_none() {
-      start_info_items.push_info(start_ln);
-    }
+  if is_start_standalone_line.is_some() && known_is_multi_line.is_none() {
+    start_info_items.push_info(start_ln);
   }
   let region_start_items = region.as_ref().map(|region| region.gen_start(arena));
   let mut start_condition_items = PrintItems::new(arena);
@@ -629,16 +623,11 @@ fn with_indent_if<'a>(condition: ConditionResolver<'a>, items: PrintItems<'a>) -
   )
 }
 
-fn get_is_start_standalone_line(arena: &Arena, start_cn: ColumnNumber, start_lscn: LineStartColumnNumber) -> Condition<'_> {
+fn get_is_start_standalone_line<'a>() -> Condition<'a> {
   Condition::new(
     "isStartStandaloneLine",
     ConditionProperties {
-      condition: arena.alloc_resolver(move |condition_context| {
-        let start_cn = condition_context.resolved_column_number(start_cn);
-        let start_lscn = condition_context.resolved_line_start_column_number(start_lscn);
-        let is_column_number_at_line_start = start_cn? == start_lscn?;
-        Some(is_column_number_at_line_start)
-      }),
+      condition: condition_resolvers::is_column_number_at_line_start(),
       false_path: None,
       true_path: None,
     },
