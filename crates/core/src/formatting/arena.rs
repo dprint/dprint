@@ -5,6 +5,7 @@ use super::Condition;
 use super::ConditionResolver;
 use super::ConditionResolverContext;
 use super::PrintNodeCell;
+use super::PrintedTextItem;
 use super::SavePoint;
 use super::StringContainer;
 #[cfg(feature = "tracing")]
@@ -151,6 +152,10 @@ impl Arena {
 
   pub(super) fn alloc_string_container<'a>(&'a self, text: &'a str) -> &'a StringContainer<'a> {
     self.bump.alloc(StringContainer::new(text))
+  }
+
+  pub(super) fn alloc_printed_text_item<'a>(&'a self, item: PrintedTextItem<'a>) -> &'a PrintedTextItem<'a> {
+    self.bump.alloc(item)
   }
 
   pub(super) fn alloc_print_node_cell<'a>(&'a self, cell: PrintNodeCell<'a>) -> &'a PrintNodeCell<'a> {

@@ -29,6 +29,8 @@ pub use arena::ArenaPool;
 /// (ex. `bumpalo::collections::Vec::new_in(arena.bump())`).
 pub use bumpalo;
 pub use print::PrintOptions;
+pub use print::PrintPartError;
+pub use print::PrintedText;
 #[cfg(feature = "tracing")]
 pub use print::TracingResult;
 pub use print::format;

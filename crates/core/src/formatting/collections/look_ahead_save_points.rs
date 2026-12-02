@@ -30,6 +30,10 @@ pub struct LookAheadSavePointsNode<'a> {
 }
 
 impl<'a> LookAheadSavePoints<'a> {
+  pub fn is_empty(&self) -> bool {
+    self.0.is_none()
+  }
+
   pub fn contains(&self, key: LookAheadKey) -> bool {
     self.0.is_some_and(|node| node.key_bits & key.bit() != 0) && self.iter().any(|node| node.key == key)
   }
