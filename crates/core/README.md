@@ -24,6 +24,7 @@ let result = dprint_core::formatting::print(print_items, PrintOptions {
     max_width: 10,
     use_tabs: false,
     new_line_text: "\n",
+    output_capacity: 0, // or about the length of the text being formatted
 });
 ```
 

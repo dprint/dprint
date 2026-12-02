@@ -32,6 +32,7 @@ fn should_stabilize_after_reevaluation_flipping() {
       max_width: 40,
       use_tabs: false,
       new_line_text: "\n",
+      output_capacity: 0,
     },
   );
   assert_eq!(result, "1");

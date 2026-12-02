@@ -29,6 +29,7 @@ fn test_tracing() {
       use_tabs: false,
       max_width: 80,
       new_line_text: "\n",
+      output_capacity: 0,
     },
   );
 
@@ -85,6 +86,7 @@ fn test_tracing_jumps() {
       use_tabs: false,
       max_width: 8,
       new_line_text: "\n",
+      output_capacity: 0,
     },
   );
 

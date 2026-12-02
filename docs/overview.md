@@ -229,6 +229,7 @@ pub fn format(expr: &ArrayLiteralExpression) -> String {
       max_width: 10,
       use_tabs: false,
       new_line_text: "\n",
+      output_capacity: 0,
     },
   )
 }

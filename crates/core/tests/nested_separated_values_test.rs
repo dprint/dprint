@@ -70,6 +70,7 @@ fn print_nested(depth: usize, declare_known_multi_line: bool) -> String {
       max_width: 80,
       use_tabs: false,
       new_line_text: "\n",
+      output_capacity: 0,
     },
   )
 }
@@ -177,6 +178,7 @@ fn nested_calls_print_options() -> PrintOptions {
     use_tabs: false,
     new_line_text: "
 ",
+    output_capacity: 0,
   }
 }
 

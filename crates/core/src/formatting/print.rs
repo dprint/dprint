@@ -10,6 +10,12 @@ pub struct PrintOptions {
   pub use_tabs: bool,
   /// The newline character to use when doing a new line.
   pub new_line_text: &'static str,
+  /// The number of bytes to reserve for the output text up front, which avoids
+  /// growing it while printing.
+  ///
+  /// The formatted text is usually about as long as the text being formatted, so pass
+  /// its length plus a little (ex. `text.len() + text.len() / 16`), or `0` when unknown.
+  pub output_capacity: usize,
 }
 
 impl PrintOptions {
@@ -19,6 +25,7 @@ impl PrintOptions {
       max_width: self.max_width,
       use_tabs: self.use_tabs,
       new_line_text: self.new_line_text,
+      output_capacity: self.output_capacity,
       #[cfg(feature = "tracing")]
       enable_tracing: false,
     }
@@ -158,12 +165,30 @@ mod test {
     );
   }
 
+  #[test]
+  fn should_reserve_the_output_capacity() {
+    let text = format(
+      |arena| {
+        let mut items = PrintItems::new(arena);
+        items.push_str_runtime_width_computed("test");
+        items
+      },
+      PrintOptions {
+        output_capacity: 100,
+        ..get_print_options()
+      },
+    );
+    assert_eq!(text, "test");
+    assert!(text.capacity() >= 100);
+  }
+
   fn get_print_options() -> PrintOptions {
     PrintOptions {
       max_width: 40,
       indent_width: 2,
       use_tabs: false,
       new_line_text: "\n",
+      output_capacity: 0,
     }
   }
 }

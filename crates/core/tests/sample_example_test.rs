@@ -134,6 +134,7 @@ fn do_test(expr: &ArrayLiteralExpression, expected_text: &str) {
       max_width: 40,
       use_tabs: false,
       new_line_text: "\n",
+      output_capacity: 0,
     },
   );
   assert_eq!(result, expected_text);

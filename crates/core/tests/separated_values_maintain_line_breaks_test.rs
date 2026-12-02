@@ -183,6 +183,7 @@ fn print(opts: PrintValuesOptions) -> String {
       max_width: 16,
       use_tabs: false,
       new_line_text: "\n",
+      output_capacity: 0,
     },
   )
 }
