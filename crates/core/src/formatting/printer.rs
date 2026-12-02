@@ -41,7 +41,7 @@ pub struct PrinterOptions {
 
 pub struct Printer<'a> {
   arena: &'a Arena,
-  possible_new_line_save_point: Option<&'a SavePoint<'a>>,
+  possible_new_line_save_point: PossibleNewLineSavePoint<'a>,
   new_line_group_depth: u16,
   force_no_newlines_depth: u8,
   current_node: Option<PrintItemPath<'a>>,
@@ -52,15 +52,15 @@ pub struct Printer<'a> {
   // lookups than a hash map and generally infos seem to be resolved
   // about 90% of the time, so the extra memory usage is probably not
   // a big deal.
-  resolved_line_number_anchors: VecU32U32Map,
-  resolved_line_numbers: VecU32U32Map,
-  resolved_column_numbers: VecU32U32Map,
-  resolved_is_start_of_lines: VecU32BoolMap,
-  resolved_indent_levels: VecU32U8Map,
-  resolved_line_start_column_numbers: VecU32U32Map,
-  resolved_line_start_indent_levels: VecU32U8Map,
+  resolved_line_number_anchors: VecU32U32Map<'a>,
+  resolved_line_numbers: VecU32U32Map<'a>,
+  resolved_column_numbers: VecU32U32Map<'a>,
+  resolved_is_start_of_lines: VecU32BoolMap<'a>,
+  resolved_indent_levels: VecU32U8Map<'a>,
+  resolved_line_start_column_numbers: VecU32U32Map<'a>,
+  resolved_line_start_indent_levels: VecU32U8Map<'a>,
   look_ahead_save_points: LookAheadSavePoints<'a>,
-  infinite_reevaluation_protector: InfiniteReevaluationProtector,
+  infinite_reevaluation_protector: InfiniteReevaluationProtector<'a>,
   next_node_stack: NodeStack<'a>,
   stored_condition_save_points: BumpHashMap<'a, u32, (&'a Condition<'a>, &'a SavePoint<'a>)>,
   max_width: u32,
@@ -88,7 +88,7 @@ impl<'a> Printer<'a> {
   pub fn new(arena: &'a Arena, start_node: Option<PrintItemPath<'a>>, options: PrinterOptions) -> Printer<'a> {
     Printer {
       arena,
-      possible_new_line_save_point: None,
+      possible_new_line_save_point: PossibleNewLineSavePoint::None,
       new_line_group_depth: 0,
       force_no_newlines_depth: 0,
       current_node: start_node,
@@ -101,15 +101,15 @@ impl<'a> Printer<'a> {
         },
       ),
       resolved_conditions: BumpHashMap::with_hasher_in(Default::default(), arena.bump()),
-      resolved_line_number_anchors: VecU32U32Map::with_capacity(thread_state::next_line_number_anchor_id()),
-      resolved_line_numbers: VecU32U32Map::with_capacity(thread_state::next_line_number_id()),
-      resolved_column_numbers: VecU32U32Map::with_capacity(thread_state::next_column_number_id()),
-      resolved_is_start_of_lines: VecU32BoolMap::with_capacity(thread_state::next_is_start_of_line_id()),
-      resolved_indent_levels: VecU32U8Map::with_capacity(thread_state::next_indent_level_id()),
-      resolved_line_start_column_numbers: VecU32U32Map::with_capacity(thread_state::next_line_start_column_number_id()),
-      resolved_line_start_indent_levels: VecU32U8Map::with_capacity(thread_state::next_line_start_indent_level_id()),
+      resolved_line_number_anchors: VecU32U32Map::with_capacity_in(thread_state::next_line_number_anchor_id(), arena.bump()),
+      resolved_line_numbers: VecU32U32Map::with_capacity_in(thread_state::next_line_number_id(), arena.bump()),
+      resolved_column_numbers: VecU32U32Map::with_capacity_in(thread_state::next_column_number_id(), arena.bump()),
+      resolved_is_start_of_lines: VecU32BoolMap::with_capacity_in(thread_state::next_is_start_of_line_id(), arena.bump()),
+      resolved_indent_levels: VecU32U8Map::with_capacity_in(thread_state::next_indent_level_id(), arena.bump()),
+      resolved_line_start_column_numbers: VecU32U32Map::with_capacity_in(thread_state::next_line_start_column_number_id(), arena.bump()),
+      resolved_line_start_indent_levels: VecU32U8Map::with_capacity_in(thread_state::next_line_start_indent_level_id(), arena.bump()),
       look_ahead_save_points: LookAheadSavePoints::default(),
-      infinite_reevaluation_protector: InfiniteReevaluationProtector::with_capacity(thread_state::next_condition_reevaluation_id()),
+      infinite_reevaluation_protector: InfiniteReevaluationProtector::with_capacity_in(thread_state::next_condition_reevaluation_id(), arena.bump()),
       stored_condition_save_points: BumpHashMap::with_hasher_in(Default::default(), arena.bump()),
       next_node_stack: NodeStack::default(),
       max_width: options.max_width,
@@ -357,25 +357,37 @@ impl<'a> Printer<'a> {
 
   fn write_new_line(&mut self) {
     self.writer.new_line();
-    self.possible_new_line_save_point = None;
+    self.possible_new_line_save_point = PossibleNewLineSavePoint::None;
   }
 
-  fn create_save_point(&self, _name: &'static str, next_node: Option<PrintItemPath<'a>>) -> &'a SavePoint<'a> {
-    self.arena.alloc_save_point(SavePoint {
+  fn create_save_point(&mut self, name: &'static str, next_node: Option<PrintItemPath<'a>>) -> &'a SavePoint<'a> {
+    // the save point needs a reference to the possible new line save point that stays the same
+    let possible_new_line_save_point = self.possible_new_line_save_point.alloc(self.arena);
+    let save_point = self.new_save_point(name, next_node, possible_new_line_save_point);
+    self.arena.alloc_save_point(save_point)
+  }
+
+  fn new_save_point(
+    &self,
+    _name: &'static str,
+    next_node: Option<PrintItemPath<'a>>,
+    possible_new_line_save_point: Option<&'a SavePoint<'a>>,
+  ) -> SavePoint<'a> {
+    SavePoint {
       #[cfg(debug_assertions)]
       name: _name,
-      possible_new_line_save_point: self.possible_new_line_save_point,
+      possible_new_line_save_point,
       new_line_group_depth: self.new_line_group_depth,
       force_no_newlines_depth: self.force_no_newlines_depth,
       node: next_node,
       writer_state: self.writer.state(),
       look_ahead_save_points: self.look_ahead_save_points,
       next_node_stack: self.next_node_stack.clone(),
-    })
+    }
   }
 
   #[inline]
-  fn get_save_point_for_restoring_condition(&self, name: &'static str) -> &'a SavePoint<'a> {
+  fn get_save_point_for_restoring_condition(&mut self, name: &'static str) -> &'a SavePoint<'a> {
     if let Some(save_point) = &self.resolving_save_point {
       save_point
     } else {
@@ -384,14 +396,18 @@ impl<'a> Printer<'a> {
   }
 
   fn mark_possible_new_line_if_able(&mut self) {
-    if let Some(new_line_save_point) = &self.possible_new_line_save_point
+    if let Some(new_line_save_point) = self.possible_new_line_save_point.get()
       && self.new_line_group_depth > new_line_save_point.new_line_group_depth
     {
       return;
     }
 
     let next_node = self.current_node.as_ref().unwrap().get_next();
-    self.possible_new_line_save_point = Some(self.create_save_point("newline", next_node));
+    // Going back to a possible new line save point always clears the possible new line save
+    // point, so it doesn't need to reference the one it replaces. That allows keeping it in
+    // the printer until another save point references it, since it's often replaced first.
+    let save_point = self.new_save_point("newline", next_node, None);
+    self.possible_new_line_save_point = PossibleNewLineSavePoint::Inline(save_point);
   }
 
   #[inline]
@@ -399,9 +415,12 @@ impl<'a> Printer<'a> {
     self.writer.column_number() + offset > self.max_width
   }
 
-  fn update_state_to_save_point(&mut self, save_point: &'a SavePoint<'a>, is_for_new_line: bool) {
+  fn update_state_to_save_point(&mut self, save_point: &SavePoint<'a>, is_for_new_line: bool) {
     self.writer.set_state(save_point.writer_state.clone());
-    self.possible_new_line_save_point = if is_for_new_line { None } else { save_point.possible_new_line_save_point };
+    self.possible_new_line_save_point = match save_point.possible_new_line_save_point {
+      Some(save_point) if !is_for_new_line => PossibleNewLineSavePoint::Allocated(save_point),
+      _ => PossibleNewLineSavePoint::None,
+    };
     self.current_node = save_point.node;
     self.new_line_group_depth = save_point.new_line_group_depth;
     self.force_no_newlines_depth = save_point.force_no_newlines_depth;
@@ -427,7 +446,7 @@ impl<'a> Printer<'a> {
       Signal::ExpectNewLine => {
         // just always allow this for now since it's most likely a comment...
         self.writer.mark_expect_new_line();
-        self.possible_new_line_save_point = None;
+        self.possible_new_line_save_point = PossibleNewLineSavePoint::None;
       }
       Signal::PossibleNewLine => {
         if self.allow_new_lines() {
@@ -438,16 +457,13 @@ impl<'a> Printer<'a> {
         if self.allow_new_lines() {
           if self.is_above_max_width(1) {
             let optional_save_state = self.possible_new_line_save_point.take();
-            if optional_save_state.is_none() {
-              self.write_new_line();
-            } else if let Some(save_state) = optional_save_state {
-              if save_state.new_line_group_depth >= self.new_line_group_depth {
-                self.write_new_line();
-              } else {
+            match optional_save_state.get() {
+              Some(save_state) if save_state.new_line_group_depth < self.new_line_group_depth => {
                 #[cfg(feature = "tracing")]
                 self.trace_jump(|_| TraceJump::NewLine);
                 self.update_state_to_save_point(save_state, true);
               }
+              _ => self.write_new_line(),
             }
           } else {
             self.mark_possible_new_line_if_able();
@@ -693,7 +709,7 @@ impl<'a> Printer<'a> {
       let save_point = self.possible_new_line_save_point.take();
       #[cfg(feature = "tracing")]
       self.trace_jump(|_| TraceJump::NewLine);
-      self.update_state_to_save_point(save_point.unwrap(), true);
+      self.update_state_to_save_point(save_point.get().unwrap(), true);
     } else {
       self.writer.write(text);
     }
@@ -776,6 +792,45 @@ impl<'a> Printer<'a> {
     if self.writer.is_aligning() {
       panic!("Debug panic! The writer was still aligning after printing.");
     }
+  }
+}
+
+/// The save point to go back to for a new line when the text goes over the max width.
+enum PossibleNewLineSavePoint<'a> {
+  None,
+  /// Kept in the printer instead of the arena because it's often replaced by the
+  /// next possible new line before any save point references it.
+  Inline(SavePoint<'a>),
+  Allocated(&'a SavePoint<'a>),
+}
+
+impl<'a> PossibleNewLineSavePoint<'a> {
+  fn is_some(&self) -> bool {
+    !matches!(self, PossibleNewLineSavePoint::None)
+  }
+
+  fn get(&self) -> Option<&SavePoint<'a>> {
+    match self {
+      PossibleNewLineSavePoint::None => None,
+      PossibleNewLineSavePoint::Inline(save_point) => Some(save_point),
+      PossibleNewLineSavePoint::Allocated(save_point) => Some(save_point),
+    }
+  }
+
+  fn take(&mut self) -> PossibleNewLineSavePoint<'a> {
+    std::mem::replace(self, PossibleNewLineSavePoint::None)
+  }
+
+  /// Moves the save point into the arena when it's inline, so other save points can
+  /// reference it without seeing it get replaced afterwards.
+  fn alloc(&mut self, arena: &'a Arena) -> Option<&'a SavePoint<'a>> {
+    let save_point = match self.take() {
+      PossibleNewLineSavePoint::None => return None,
+      PossibleNewLineSavePoint::Inline(save_point) => arena.alloc_save_point(save_point),
+      PossibleNewLineSavePoint::Allocated(save_point) => save_point,
+    };
+    *self = PossibleNewLineSavePoint::Allocated(save_point);
+    Some(save_point)
   }
 }
 
