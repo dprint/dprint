@@ -1,4 +1,5 @@
 use super::collections::VecU32MapWithDefault;
+use bumpalo::Bump;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
@@ -12,17 +13,17 @@ const FLIPPING_COUNT: u16 = 10;
 
 /// This provides some protection if a condition re-evaluation keeps
 /// flipping back and forth over and over.
-pub struct InfiniteReevaluationProtector {
-  reevaluation_count: VecU32MapWithDefault<u16>,
+pub struct InfiniteReevaluationProtector<'a> {
+  reevaluation_count: VecU32MapWithDefault<'a, u16>,
   /// Names of the conditions that flipped at least `FLIPPING_COUNT` times, which
   /// are the conditions in a cycle of conditions that depend on each other.
   flipping_condition_names: Vec<&'static str>,
 }
 
-impl InfiniteReevaluationProtector {
-  pub fn with_capacity(capacity: u32) -> Self {
+impl<'a> InfiniteReevaluationProtector<'a> {
+  pub fn with_capacity_in(capacity: u32, bump: &'a Bump) -> Self {
     Self {
-      reevaluation_count: VecU32MapWithDefault::with_capacity(capacity),
+      reevaluation_count: VecU32MapWithDefault::with_capacity_in(capacity, bump),
       flipping_condition_names: Vec::new(),
     }
   }
@@ -94,7 +95,8 @@ mod test {
 
   #[test]
   fn should_keep_track_flipping_reevaluation() {
-    let mut protector = InfiniteReevaluationProtector::with_capacity(1);
+    let bump = Bump::new();
+    let mut protector = InfiniteReevaluationProtector::with_capacity_in(1, &bump);
     for _ in 0..999 {
       assert!(protector.should_reevaluate(0, "a", Some(true), false));
     }
@@ -110,7 +112,8 @@ mod test {
     // condition alternates between flipping and resolving to the same value.
     // The flip count must accumulate across the interspersed non-flips,
     // otherwise such a cycle would never be stopped (see denoland/deno#26713).
-    let mut protector = InfiniteReevaluationProtector::with_capacity(1);
+    let bump = Bump::new();
+    let mut protector = InfiniteReevaluationProtector::with_capacity_in(1, &bump);
     for _ in 0..999 {
       // a flip...
       assert!(protector.should_reevaluate(0, "a", Some(true), false));
@@ -125,7 +128,8 @@ mod test {
 
   #[test]
   fn should_name_the_flipping_conditions() {
-    let mut protector = InfiniteReevaluationProtector::with_capacity(3);
+    let bump = Bump::new();
+    let mut protector = InfiniteReevaluationProtector::with_capacity_in(3, &bump);
     // a condition that stabilizes after a few flips isn't named
     for _ in 0..FLIPPING_COUNT - 1 {
       protector.should_reevaluate(2, "stabilizes", Some(true), false);
