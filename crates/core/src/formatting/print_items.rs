@@ -1274,7 +1274,12 @@ pub struct StringContainer<'a> {
 impl<'a> StringContainer<'a> {
   /// Creates a new string container.
   pub fn new(text: &'a str) -> Self {
-    let char_count = unicode_width::UnicodeWidthStr::width(text) as u32;
+    // fast path: every printable ascii character (0x20..=0x7e) has a width of one
+    let char_count = if text.bytes().all(|b| b.wrapping_sub(0x20) < 0x5f) {
+      text.len() as u32
+    } else {
+      unicode_width::UnicodeWidthStr::width(text) as u32
+    };
     Self { text, char_count }
   }
 
@@ -1322,5 +1327,26 @@ impl WriterInfo {
   /// Gets the line and column number.
   pub fn line_and_column(&self) -> (u32, u32) {
     (self.line_number, self.column_number)
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::StringContainer;
+
+  #[test]
+  fn string_container_ascii_width_matches_unicode_width() {
+    let width = |text: &str| unicode_width::UnicodeWidthStr::width(text) as u32;
+    let ascii = (0u8..=0x7f).map(|b| (b as char).to_string()).collect::<Vec<_>>();
+    for a in &ascii {
+      assert_eq!(StringContainer::new(a).char_count, width(a), "{:?}", a);
+      for b in &ascii {
+        let text = format!("{}{}", a, b);
+        assert_eq!(StringContainer::new(&text).char_count, width(&text), "{:?}", text);
+      }
+    }
+    for text in ["", "const a = 5;", "a\u{1F600}b", "\u{4E2D}\u{6587}", "e\u{301}", "tab\tafter"] {
+      assert_eq!(StringContainer::new(text).char_count, width(text), "{:?}", text);
+    }
   }
 }
