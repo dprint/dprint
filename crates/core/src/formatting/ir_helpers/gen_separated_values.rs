@@ -526,7 +526,7 @@ where
               // what makes it multi-line.
               items.push_condition(if_true_or(
                 "forcedNewLineIfNoNewLine",
-                arena.alloc_resolver(move |context| condition_helpers::is_on_different_line(context, first_line_number)),
+                condition_resolvers::is_on_different_line(first_line_number),
                 space_or_newline,
                 Signal::NewLine.into_print_items(arena),
               ))
@@ -605,7 +605,7 @@ where
                   items.push_condition(with_indent_if(
                     arena.alloc_resolver(move |context| {
                       if context.resolved_condition(&is_multi_line_ref).unwrap_or(false) {
-                        condition(context)
+                        condition.resolve(context)
                       } else {
                         Some(context.writer_info.is_start_of_line())
                       }

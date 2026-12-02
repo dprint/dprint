@@ -2,6 +2,7 @@ use std::cell::UnsafeCell;
 use std::mem;
 
 use super::Arena;
+use super::condition_helpers;
 use super::condition_resolvers;
 use super::printer::Printer;
 use super::thread_state;
@@ -1051,7 +1052,7 @@ impl<'a> Condition<'a> {
 
   #[inline]
   pub(super) fn resolve(&self, context: &mut ConditionResolverContext) -> Option<bool> {
-    (self.condition)(context)
+    self.condition.resolve(context)
   }
 
   pub fn create_reference(&mut self) -> ConditionReference {
@@ -1101,9 +1102,10 @@ impl ConditionReference {
   }
 
   /// Creates a condition resolver that checks the value of the condition this references.
-  pub fn create_resolver<'a>(&self, arena: &'a Arena) -> ConditionResolver<'a> {
-    let captured_self = *self;
-    arena.alloc_resolver(move |condition_context| condition_context.resolved_condition(&captured_self))
+  ///
+  /// This doesn't allocate in the arena.
+  pub fn create_resolver<'a>(&self, _arena: &'a Arena) -> ConditionResolver<'a> {
+    ConditionResolver::from_kind(ConditionResolverKind::ResolvedCondition(*self))
   }
 }
 
@@ -1148,9 +1150,70 @@ impl<'a> Action<'a> {
   }
 }
 
-/// Function used to resolve a condition, which is allocated in an arena with
-/// [`Arena::alloc_resolver`] (or is static, like the ones in `condition_resolvers`).
-pub type ConditionResolver<'a> = &'a dyn Fn(&mut ConditionResolverContext) -> Option<bool>;
+/// Resolves a condition.
+///
+/// Create one with a function allocated in an arena with [`Arena::alloc_resolver`],
+/// or use one of the built-in ones in `condition_resolvers` (or
+/// [`ConditionReference::create_resolver`]), which the printer resolves without
+/// calling a function.
+#[derive(Clone, Copy)]
+pub struct ConditionResolver<'a>(ConditionResolverKind<'a>);
+
+#[derive(Clone, Copy)]
+pub(super) enum ConditionResolverKind<'a> {
+  True,
+  False,
+  IsStartOfLine,
+  IsNotStartOfLine,
+  IsStartOfLineIndented,
+  IsStartOfLineOrIsStartOfLineIndented,
+  IsForcingNoNewLines,
+  /// See `conditions::if_above_width`.
+  IsAboveWidth(u8),
+  ResolvedCondition(ConditionReference),
+  IsOnDifferentLine(LineNumber),
+  IsMultipleLines(LineNumber, LineNumber),
+  IsHanging(LineStartIndentLevel, Option<LineStartIndentLevel>),
+  Custom(&'a dyn Fn(&mut ConditionResolverContext) -> Option<bool>),
+}
+
+impl<'a> ConditionResolver<'a> {
+  #[inline]
+  pub(super) const fn from_kind(kind: ConditionResolverKind<'a>) -> Self {
+    Self(kind)
+  }
+
+  /// Resolves the condition, returning `None` when it's not yet known.
+  #[inline]
+  pub fn resolve(&self, context: &mut ConditionResolverContext) -> Option<bool> {
+    use ConditionResolverKind::*;
+    match self.0 {
+      True => Some(true),
+      False => Some(false),
+      IsStartOfLine => Some(context.writer_info.is_start_of_line()),
+      IsNotStartOfLine => Some(!context.writer_info.is_start_of_line()),
+      IsStartOfLineIndented => Some(context.writer_info.is_start_of_line_indented()),
+      IsStartOfLineOrIsStartOfLineIndented => Some(context.writer_info.is_start_of_line_indented() || context.writer_info.is_start_of_line()),
+      IsForcingNoNewLines => Some(context.is_forcing_no_newlines()),
+      IsAboveWidth(width) => {
+        let writer_info = &context.writer_info;
+        let first_indent_col = writer_info.line_start_column_number() + (width as u32);
+        Some(writer_info.column_number > first_indent_col)
+      }
+      ResolvedCondition(condition_reference) => context.resolved_condition(&condition_reference),
+      IsOnDifferentLine(line_number) => condition_helpers::is_on_different_line(context, line_number),
+      IsMultipleLines(start_ln, end_ln) => condition_helpers::is_multiple_lines(context, start_ln, end_ln),
+      IsHanging(start_lsil, end_lsil) => condition_helpers::is_hanging(context, start_lsil, end_lsil),
+      Custom(resolver) => resolver(context),
+    }
+  }
+}
+
+impl<'a> From<&'a dyn Fn(&mut ConditionResolverContext) -> Option<bool>> for ConditionResolver<'a> {
+  fn from(resolver: &'a dyn Fn(&mut ConditionResolverContext) -> Option<bool>) -> Self {
+    Self(ConditionResolverKind::Custom(resolver))
+  }
+}
 
 /// Context used when resolving a condition.
 pub struct ConditionResolverContext<'a, 'b> {
