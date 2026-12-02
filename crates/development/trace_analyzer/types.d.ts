@@ -72,7 +72,7 @@ export interface PrintNode {
   printItem: PrintItem;
 }
 
-export type PrintItem = InfoItem | SignalItem | StringItem | ConditionItem | RcPathItem | AnchorItem | ConditionReevaluationItem;
+export type PrintItem = InfoItem | SignalItem | StringItem | ConditionItem | RcPathItem | AnchorItem | ConditionReevaluationItem | ActionItem;
 
 export interface InfoItem {
   kind: "info";
@@ -179,6 +179,15 @@ export interface ConditionReevaluationItem {
 
 export interface ConditionReevaluation {
   conditionId: number;
+  name: string;
+}
+
+export interface ActionItem {
+  kind: "action";
+  content: Action;
+}
+
+export interface Action {
   name: string;
 }
 

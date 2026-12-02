@@ -115,6 +115,10 @@ impl<'a> PrintItems<'a> {
     self.push_item_internal(PrintItem::Condition(condition));
   }
 
+  pub(super) fn push_action(&mut self, action: &'a Action<'a>) {
+    self.push_item_internal(PrintItem::Action(action));
+  }
+
   pub fn push_info(&mut self, info: impl Into<Info>) {
     self.push_item_internal(PrintItem::Info(info.into()));
   }
@@ -192,6 +196,7 @@ impl<'a> PrintItems<'a> {
             text.push_str(&get_line(format!("{}: {}", desc, name), &indent_text))
           }
           PrintItem::ConditionReevaluation(reevaluation) => text.push_str(&get_line(format!("Condition reevaluation: {}", reevaluation.name()), &indent_text)),
+          PrintItem::Action(action) => text.push_str(&get_line(format!("Action: {}", action.name()), &indent_text)),
         }
       }
 
@@ -396,6 +401,7 @@ pub enum TracePrintItem {
   RcPath(u32),
   Anchor(TraceLineNumberAnchor),
   ConditionReevaluation(TraceConditionReevaluation),
+  Action(TraceAction),
 }
 
 #[cfg(feature = "tracing")]
@@ -441,6 +447,13 @@ pub struct TraceLineNumberAnchor {
 #[serde(rename_all = "camelCase")]
 pub struct TraceConditionReevaluation {
   pub condition_id: u32,
+  pub name: String,
+}
+
+#[cfg(feature = "tracing")]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceAction {
   pub name: String,
 }
 
@@ -565,6 +578,7 @@ pub enum PrintItem<'a> {
   Anchor(Anchor),
   Info(Info),
   ConditionReevaluation(ConditionReevaluation),
+  Action(&'a Action<'a>),
 }
 
 #[derive(Clone, PartialEq, Eq, Copy, Debug, serde::Serialize)]
@@ -1102,6 +1116,37 @@ pub struct ConditionProperties<'a> {
   pub true_path: Option<PrintItems<'a>>,
   /// The items to print when the condition is false or undefined (not yet resolved).
   pub false_path: Option<PrintItems<'a>>,
+}
+
+/// Runs when the printer reaches it (see `actions::action`).
+pub struct Action<'a> {
+  /// Name for debugging purposes.
+  #[cfg(debug_assertions)]
+  name: &'static str,
+  action: &'a dyn Fn(&mut ConditionResolverContext),
+}
+
+impl<'a> Action<'a> {
+  pub(super) fn new(_name: &'static str, action: &'a dyn Fn(&mut ConditionResolverContext)) -> Self {
+    Self {
+      #[cfg(debug_assertions)]
+      name: _name,
+      action,
+    }
+  }
+
+  #[inline]
+  pub fn name(&self) -> &'static str {
+    #[cfg(debug_assertions)]
+    return self.name;
+    #[cfg(not(debug_assertions))]
+    return "action";
+  }
+
+  #[inline]
+  pub(super) fn run(&self, context: &mut ConditionResolverContext) {
+    (self.action)(context)
+  }
 }
 
 /// Function used to resolve a condition, which is allocated in an arena with

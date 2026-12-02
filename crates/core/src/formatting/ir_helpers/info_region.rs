@@ -39,14 +39,19 @@ const MAX_CLEARS_BEFORE_ASSUMING: u32 = 8;
 /// but clearing in that case changes how existing code is formatted, so it isn't done.
 #[derive(Clone, Copy)]
 pub struct InfoRegion<'a> {
-  infos: &'a RefCell<bumpalo::collections::Vec<'a, Info>>,
-  last_start: &'a Cell<Option<RegionStart>>,
+  state: &'a InfoRegionState<'a>,
+}
+
+/// The state of a region, which is allocated once so that the actions only capture a reference to it.
+struct InfoRegionState<'a> {
+  infos: RefCell<bumpalo::collections::Vec<'a, Info>>,
+  last_start: Cell<Option<RegionStart>>,
   /// The line numbers resolved when the region started at each column it left.
-  previous_starts: &'a RefCell<bumpalo::collections::Vec<'a, PreviousStart<'a>>>,
+  previous_starts: RefCell<bumpalo::collections::Vec<'a, PreviousStart<'a>>>,
   /// The number of times the infos were cleared.
-  clear_count: &'a Cell<u32>,
+  clear_count: Cell<u32>,
   /// The width of the region when it was on one line, which is the same wherever it starts.
-  single_line_width: &'a Cell<Option<u32>>,
+  single_line_width: Cell<Option<u32>>,
 }
 
 struct PreviousStart<'a> {
@@ -71,11 +76,13 @@ struct RegionStart {
 impl<'a> InfoRegion<'a> {
   pub fn new(arena: &'a Arena) -> Self {
     Self {
-      infos: arena.bump().alloc(RefCell::new(bumpalo::collections::Vec::new_in(arena.bump()))),
-      last_start: arena.bump().alloc(Cell::new(None)),
-      previous_starts: arena.bump().alloc(RefCell::new(bumpalo::collections::Vec::new_in(arena.bump()))),
-      clear_count: arena.bump().alloc(Cell::new(0)),
-      single_line_width: arena.bump().alloc(Cell::new(None)),
+      state: arena.bump().alloc(InfoRegionState {
+        infos: RefCell::new(bumpalo::collections::Vec::new_in(arena.bump())),
+        last_start: Cell::new(None),
+        previous_starts: RefCell::new(bumpalo::collections::Vec::new_in(arena.bump())),
+        clear_count: Cell::new(0),
+        single_line_width: Cell::new(None),
+      }),
     }
   }
 
@@ -83,18 +90,21 @@ impl<'a> InfoRegion<'a> {
   ///
   /// This can be done after generating the region's start, but must be done before printing.
   pub fn add(&self, info: impl Into<Info>) {
-    self.infos.borrow_mut().push(info.into());
+    self.state.infos.borrow_mut().push(info.into());
   }
 
   /// Generates the items for the start of the region, which keep the infos correct
   /// when the region starts at a different position than before.
   pub fn gen_start(&self, arena: &'a Arena) -> PrintItems<'a> {
-    let infos = self.infos;
-    let last_start = self.last_start;
-    let previous_starts = self.previous_starts;
-    let clear_count = self.clear_count;
-    let single_line_width = self.single_line_width;
+    let state = self.state;
     actions::action(arena, "infoRegionStart", move |context| {
+      let InfoRegionState {
+        infos,
+        last_start,
+        previous_starts,
+        clear_count,
+        single_line_width,
+      } = state;
       let start = RegionStart {
         line_number: context.writer_info.line_number,
         column_number: context.writer_info.column_number,
@@ -158,13 +168,12 @@ impl<'a> InfoRegion<'a> {
 
   /// Generates the items for the end of the region, which remember its width when it's on one line.
   pub fn gen_end(&self, arena: &'a Arena) -> PrintItems<'a> {
-    let last_start = self.last_start;
-    let single_line_width = self.single_line_width;
+    let state = self.state;
     actions::action(arena, "infoRegionEnd", move |context| {
-      if let Some(start) = last_start.get()
+      if let Some(start) = state.last_start.get()
         && context.writer_info.line_number == start.line_number
       {
-        single_line_width.set(Some(context.writer_info.column_number - start.column_number));
+        state.single_line_width.set(Some(context.writer_info.column_number - start.column_number));
       }
     })
   }

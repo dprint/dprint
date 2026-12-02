@@ -352,6 +352,7 @@ impl<'a> Printer<'a> {
       PrintItem::Anchor(anchor) => self.handle_anchor(anchor),
       PrintItem::Info(info) => self.handle_targeted_info(info),
       PrintItem::ConditionReevaluation(reevaluation) => self.handle_condition_reevaluation(reevaluation),
+      PrintItem::Action(action) => action.run(&mut ConditionResolverContext::new(self, self.get_writer_info())),
     }
   }
 
@@ -574,8 +575,19 @@ impl<'a> Printer<'a> {
       return false;
     };
     // ok because values won't be mutated while printing
-    let PrintItem::Condition(condition) = (unsafe { &*path.get_node() }).item else {
-      return false;
+    let condition = match (unsafe { &*path.get_node() }).item {
+      PrintItem::Condition(condition) => condition,
+      PrintItem::Action(action) => {
+        // an action doesn't print anything, so it only needs to run again with what was resolved
+        self.resolving_save_point.replace(save_point);
+        action.run(&mut ConditionResolverContext::new(
+          self,
+          save_point.writer_state.writer_info(self.writer.indent_width()),
+        ));
+        self.resolving_save_point.take();
+        return true;
+      }
+      _ => return false,
     };
     let condition_id = condition.unique_id();
     let Some(printed_value) = self.looked_ahead_values.get(&condition_id).copied() else {
