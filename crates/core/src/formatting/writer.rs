@@ -28,6 +28,8 @@ pub struct WriterState<'a> {
   items: Option<&'a GraphNode<'a, WriteItem<'a>>>,
   /// The number of nodes in `items`.
   item_count: u32,
+  /// Whether the sections that are conditionally indented were indented.
+  conditional_indents: ConditionalIndents<'a>,
 }
 
 // these are linked lists so that cloning the writer state for a save point is cheap
@@ -45,6 +47,21 @@ struct PreviousResetIndent<'a> {
   align_columns: u32,
   previous_aligns: Option<&'a PreviousAlign<'a>>,
   previous: Option<&'a PreviousResetIndent<'a>>,
+}
+
+/// A stack of whether each section that's conditionally indented was indented, kept
+/// in bits that are moved into the arena when there are more than 64.
+#[derive(Clone, Copy, Default)]
+struct ConditionalIndents<'a> {
+  bits: u64,
+  len: u8,
+  spilled: Option<&'a SpilledConditionalIndents<'a>>,
+}
+
+/// The bits of the conditional indents from before the latest 64.
+struct SpilledConditionalIndents<'a> {
+  bits: u64,
+  previous: Option<&'a SpilledConditionalIndents<'a>>,
 }
 
 impl WriterState<'_> {
@@ -104,6 +121,7 @@ impl<'a> Writer<'a> {
         previous_reset_indents: None,
         items: None,
         item_count: 0,
+        conditional_indents: ConditionalIndents::default(),
       },
       #[cfg(feature = "tracing")]
       nodes: if options.enable_tracing { Some(Vec::new()) } else { None },
@@ -145,6 +163,46 @@ impl<'a> Writer<'a> {
     // that the line started on.
     if self.state.current_line_column == 0 {
       self.state.last_line_indent_level = new_level;
+    }
+  }
+
+  /// Starts a section that's indented when `is_indented` is true.
+  pub fn start_conditional_indent(&mut self, is_indented: bool) {
+    let indents = &mut self.state.conditional_indents;
+    if indents.len == 64 {
+      indents.spilled = Some(self.arena.bump().alloc(SpilledConditionalIndents {
+        bits: indents.bits,
+        previous: indents.spilled,
+      }));
+      indents.bits = 0;
+      indents.len = 0;
+    }
+    indents.bits |= (is_indented as u64) << indents.len;
+    indents.len += 1;
+
+    if is_indented {
+      self.start_indent();
+    }
+  }
+
+  /// Finishes the most recent section that's conditionally indented.
+  pub fn finish_conditional_indent(&mut self) {
+    let indents = &mut self.state.conditional_indents;
+    if indents.len == 0 {
+      let Some(spilled) = indents.spilled else {
+        panic!("For some reason finish_conditional_indent was called without a corresponding start_conditional_indent.");
+      };
+      indents.bits = spilled.bits;
+      indents.len = 64;
+      indents.spilled = spilled.previous;
+    }
+    indents.len -= 1;
+    let bit = 1u64 << indents.len;
+    let is_indented = indents.bits & bit != 0;
+    indents.bits &= !bit;
+
+    if is_indented {
+      self.finish_indent();
     }
   }
 
@@ -252,6 +310,16 @@ impl<'a> Writer<'a> {
   #[cfg(debug_assertions)]
   pub fn is_aligning(&self) -> bool {
     self.state.previous_aligns.is_some()
+  }
+
+  #[cfg(debug_assertions)]
+  pub fn is_conditionally_indenting(&self) -> bool {
+    self.state.conditional_indents.len > 0 || self.state.conditional_indents.spilled.is_some()
+  }
+
+  #[inline]
+  pub fn is_start_of_line_indented(&self) -> bool {
+    self.state.last_line_indent_level > self.state.indent_level
   }
 
   #[inline]
@@ -566,6 +634,40 @@ mod test {
     writer.start_resetting_indent();
     writer.start_indent();
     writer.finish_resetting_indent();
+  }
+
+  #[test]
+  fn write_conditional_indent_writes() {
+    let arena = Arena::new();
+    let mut writer = create_writer(&arena);
+    // more than 64 nested so the bits are moved into the arena
+    let pattern = |i: usize| i.is_multiple_of(3);
+    for i in 0..150 {
+      writer.start_conditional_indent(pattern(i));
+    }
+    write_text(&mut writer, "1", &arena);
+    let state = writer.state();
+    for i in (70..150).rev() {
+      writer.finish_conditional_indent();
+      assert_eq!(writer.indent_level() as usize, (0..i).filter(|i| pattern(*i)).count());
+    }
+    // going back to the state restores the conditional indents
+    writer.set_state(state);
+    for _ in 0..150 {
+      writer.finish_conditional_indent();
+    }
+    assert_eq!(writer.indent_level(), 0);
+    assert!(!writer.is_conditionally_indenting());
+  }
+
+  #[test]
+  #[should_panic(expected = "without a corresponding start_conditional_indent")]
+  fn finish_conditional_indent_panics_without_start() {
+    let arena = Arena::new();
+    let mut writer = create_writer(&arena);
+    writer.start_conditional_indent(true);
+    writer.finish_conditional_indent();
+    writer.finish_conditional_indent();
   }
 
   #[test]

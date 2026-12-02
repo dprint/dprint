@@ -640,6 +640,25 @@ pub enum Signal {
   FinishForceNoNewLines,
   /// Signal that a space should occur if not trailing.
   SpaceIfNotTrailing,
+  /// Signal that the current location could be a newline when exceeding the line
+  /// width, but only when the current column number is more than the specified width
+  /// past the column the line started at (see `conditions::if_above_width`).
+  PossibleNewLineIfAboveWidth(u8),
+  /// Signal that the current location could be a newline when exceeding the line
+  /// width, but only when it's not at the start of the line.
+  PossibleNewLineIfNotStartOfLine,
+  /// Signal the start of a section that's indented when it starts at the start of
+  /// the line. Finish it with `FinishConditionalIndent`.
+  StartIndentIfStartOfLine,
+  /// Signal the start of a section that's indented when the start of the line is
+  /// indented. Finish it with `FinishConditionalIndent`.
+  StartIndentIfStartOfLineIndented,
+  /// Signal the start of a section that's indented when it starts at the start of
+  /// the line or the start of the line is indented. Finish it with `FinishConditionalIndent`.
+  StartIndentIfStartOfLineOrStartOfLineIndented,
+  /// Signal the end of the most recent section that's conditionally indented, which
+  /// finishes its indent when it was indented.
+  FinishConditionalIndent,
 }
 
 #[derive(Clone)]

@@ -98,6 +98,10 @@ This is an enum that signals information to the printer.
 - `StartForceNoNewLines` - Signal to the printer that it shouldn't print any new lines.
 - `FinishForceNoNewLines` - Signal to the printer that it should finish not printing any new lines.
 - `SpaceIfNotTrailing` - Signal that a space should occur if not trailing.
+- `PossibleNewLineIfAboveWidth(width)` - Signal that the current location could be a newline when exceeding the line width, but only when the current column is more than the width past the column the line started at.
+- `PossibleNewLineIfNotStartOfLine` - Signal that the current location could be a newline when exceeding the line width, but only when not at the start of the line.
+- `StartIndentIfStartOfLine` / `StartIndentIfStartOfLineIndented` / `StartIndentIfStartOfLineOrStartOfLineIndented` - Signal the start of a section that's indented when it starts at the start of the line, when the start of the line is indented, or either.
+- `FinishConditionalIndent` - Signal the end of the most recent section that's conditionally indented.
 
 The `ir_helpers` module has helpers for common uses of these (ex. `ir_helpers::with_indent(items)`).
 

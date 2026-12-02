@@ -337,14 +337,11 @@ where
     }
     if has_values && multi_line_options.newline_at_start {
       // place this after the space so the first item will start on a newline when there is a newline here
-      items.push_condition(if_above_width(
-        if opts.force_possible_newline_at_start {
-          0
-        } else {
-          indent_width + if has_start_space { 1 } else { 0 }
-        },
-        Signal::PossibleNewLine.into_print_items(arena),
-      ));
+      items.push_signal(Signal::PossibleNewLineIfAboveWidth(if opts.force_possible_newline_at_start {
+        0
+      } else {
+        indent_width + if has_start_space { 1 } else { 0 }
+      }));
     }
     items.extend(generated_values_items);
     if opts.single_line_options.space_at_end {
@@ -464,11 +461,7 @@ where
 
       if i == 0 {
         if multi_line_options.newline_at_start && values_count > 1 {
-          items.push_condition(if_false(
-            "isNotStartOfLine",
-            condition_resolvers::is_start_of_line(),
-            Signal::PossibleNewLine.into_print_items(arena),
-          ));
+          items.push_signal(Signal::PossibleNewLineIfNotStartOfLine);
         }
 
         items.extend(value_items);
@@ -551,14 +544,14 @@ where
           (Some(true), _) => {
             items.extend(gen_multi_line_separator());
             match &multi_line_options.with_hanging_indent {
-              BoolOrCondition::Bool(true) => items.push_condition(indent_if_start_of_line(value_items)),
+              BoolOrCondition::Bool(true) => items.extend(ir_helpers::indented_if_start_of_line(value_items)),
               BoolOrCondition::Bool(false) => items.extend(value_items),
               BoolOrCondition::Condition(condition) => items.push_condition(with_indent_if(*condition, value_items)),
             }
           }
           (Some(false), _) => {
             items.extend(gen_single_line_separator());
-            items.push_condition(indent_if_start_of_line(value_items));
+            items.extend(ir_helpers::indented_if_start_of_line(value_items));
           }
           (None, Some(is_multi_line)) => match &multi_line_options.with_hanging_indent {
             BoolOrCondition::Bool(false) => {
@@ -576,12 +569,7 @@ where
                   }),
                   false_path: Some({
                     let mut items = gen_single_line_separator();
-                    items.push_condition(if_true_or(
-                      "indentIfStartOfLine",
-                      condition_resolvers::is_start_of_line(),
-                      ir_helpers::with_indent(value_items.into_print_items(arena)),
-                      value_items.into_print_items(arena),
-                    ));
+                    items.extend(ir_helpers::indented_if_start_of_line(value_items.into_print_items(arena)));
                     items
                   }),
                 },
@@ -599,7 +587,7 @@ where
                 },
               ));
               match hanging_indent {
-                BoolOrCondition::Bool(_) => items.push_condition(indent_if_start_of_line(value_items)),
+                BoolOrCondition::Bool(_) => items.extend(ir_helpers::indented_if_start_of_line(value_items)),
                 BoolOrCondition::Condition(condition) => {
                   let condition = *condition;
                   items.push_condition(with_indent_if(
