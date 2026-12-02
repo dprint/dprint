@@ -154,8 +154,8 @@ pub enum ConfigCommandError {
     #[source]
     err: jsonc_parser::errors::ParseError,
   },
-  #[error("Failed downloading info file. {}", error_to_string(.0))]
-  DownloadInfoFile(ReadInfoFileError),
+  #[error("Failed downloading info file")]
+  DownloadInfoFile(#[source] ReadInfoFileError),
   #[error("Cannot specify plugins for this sub command. Sorry, too much work for me.")]
   CannotSpecifyPluginsForUpdate,
   #[error("Failed running plugin config updates")]
@@ -662,21 +662,20 @@ async fn resolve_plugin_url_to_add<TEnvironment: Environment>(
       })? {
         Some(result) => result,
         None => {
-          let trailing_message = if let Ok(possible_plugins) = get_possible_plugins_to_add(environment, plugin_resolver, config_plugins.to_vec()).await {
-            if possible_plugins.is_empty() {
+          let trailing_message = match get_possible_plugins_to_add(environment, plugin_resolver, config_plugins.to_vec()).await {
+            Ok(possible_plugins) if possible_plugins.is_empty() => String::new(),
+            Ok(possible_plugins) => format!(
+              "\n\nPlugins:\n{}",
+              possible_plugins
+                .iter()
+                .map(|p| format!(" * {}", p.display_name()))
+                .collect::<Vec<_>>()
+                .join("\n")
+            ),
+            Err(err) => {
+              log_warn!(environment, "Failed getting the plugins that could be added. {}", error_to_string(&err));
               String::new()
-            } else {
-              format!(
-                "\n\nPlugins:\n{}",
-                possible_plugins
-                  .iter()
-                  .map(|p| format!(" * {}", p.display_name()))
-                  .collect::<Vec<_>>()
-                  .join("\n")
-              )
             }
-          } else {
-            String::new()
           };
           return Err(ConfigCommandError::PluginNameNotFound {
             name: plugin_name_or_url.to_string(),
@@ -3131,6 +3130,27 @@ Created {}",
       expected_urls: vec!["https://plugins.dprint.dev/my-plugin.wasm".to_string()],
       selection_result: None,
     });
+  }
+
+  #[test]
+  fn config_add_says_why_it_cant_list_the_plugins() {
+    let environment = get_setup_env(SetupEnvOptions {
+      config_has_wasm: false,
+      config_has_wasm_checksum: false,
+      config_has_process: false,
+      remote_has_wasm_checksum: false,
+      remote_has_process_checksum: false,
+    });
+    environment.add_remote_file_error(crate::plugins::REMOTE_INFO_URL, "Connection refused");
+    let err = run_test_cli(vec!["config", "add", "my-plugin"], &environment).err().unwrap();
+    assert_eq!(
+      err.to_string(),
+      "Could not find plugin with name 'my-plugin'. Please fix the name or try a url instead."
+    );
+    assert_eq!(
+      environment.take_stderr_messages(),
+      vec!["Failed getting the plugins that could be added. Failed downloading info file: Connection refused"]
+    );
   }
 
   #[derive(Debug)]

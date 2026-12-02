@@ -202,8 +202,8 @@ pub enum WorkspaceError {
   Format(#[from] FormatError),
   #[error(transparent)]
   Join(#[from] tokio::task::JoinError),
-  #[error("The formatted text isn't valid UTF-8.")]
-  FormattedTextNotUtf8,
+  #[error("The formatted text isn't valid UTF-8")]
+  FormattedTextNotUtf8(#[source] std::string::FromUtf8Error),
   #[error("The language server stopped.")]
   ServerStopped,
 }
@@ -1202,7 +1202,10 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
     let resolved = match self.resolve_config_target(target, use_global_config).await {
       Ok((_, config)) => Some(config),
       Err(err @ WorkspaceError::InvalidParams(_)) => return Err(err),
-      Err(_) => None,
+      Err(err) => {
+        log_debug!(self.environment, "Failed resolving the config file for its schema. {}", error_to_string(&err));
+        None
+      }
     };
     if let Some(DocumentConfig::Resolved(scope)) = resolved {
       config_changed = scope
@@ -1285,7 +1288,14 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
         self.forget_missing_config_approvals(target);
         Vec::new()
       }
-      Err(_) => Vec::new(),
+      Err(err) => {
+        log_debug!(
+          self.environment,
+          "Failed resolving the config file for its approvals. {}",
+          error_to_string(&err)
+        );
+        Vec::new()
+      }
     }
   }
 
@@ -1559,7 +1569,7 @@ impl<TEnvironment: Environment> Workspace<TEnvironment> {
       let range_edits = dprint_core::async_runtime::spawn_blocking({
         let text = text.clone();
         move || {
-          let formatted_text = String::from_utf8(formatted_text).map_err(|_| WorkspaceError::FormattedTextNotUtf8)?;
+          let formatted_text = String::from_utf8(formatted_text).map_err(WorkspaceError::FormattedTextNotUtf8)?;
           // the editor owns the document's line endings, so match them rather than
           // imposing the plugin's configured newline kind (see #965)
           let formatted_text = normalize_to_source_line_endings(&text, formatted_text);

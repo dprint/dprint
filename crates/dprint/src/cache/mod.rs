@@ -177,11 +177,15 @@ impl MessagedError {
 
 impl std::fmt::Display for MessagedError {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    write!(f, "{}: {}", self.message, self.err)
+    write!(f, "{}", self.message)
   }
 }
 
-impl std::error::Error for MessagedError {}
+impl std::error::Error for MessagedError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    Some(&self.err)
+  }
+}
 
 #[sys_traits::auto_impl]
 pub trait HttpCacheSys:

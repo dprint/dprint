@@ -26,8 +26,8 @@ use crate::utils::verify_sha256_checksum;
 
 #[derive(Debug, Error)]
 pub enum ParseProcessPluginFileError {
-  #[error("Error deserializing plugin file: {0}\n\nThis might mean you're using an old version of dprint.")]
-  Deserialize(serde_json::Error),
+  #[error("Error deserializing plugin file. This might mean you're using an old version of dprint")]
+  Deserialize(#[source] serde_json::Error),
   #[error("Expected schema version 2, but found {0}. This may indicate you need to upgrade your CLI version or plugin.")]
   InvalidSchemaVersion(String),
   #[error("Unsupported plugin kind: {0}\nOnly process plugins are supported by this version of dprint. Please upgrade your CLI.")]
