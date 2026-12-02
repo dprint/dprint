@@ -86,6 +86,11 @@ impl<'a> InfoRegion<'a> {
     }
   }
 
+  /// Reserves the capacity for adding the number of infos.
+  pub(crate) fn reserve(&self, additional: usize) {
+    self.state.infos.borrow_mut().reserve(additional);
+  }
+
   /// Adds an info that's resolved within the region.
   ///
   /// This can be done after generating the region's start, but must be done before printing.
