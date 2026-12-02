@@ -24,6 +24,13 @@ pub fn is_start_of_line_or_is_start_of_line_indented() -> ConditionResolver<'sta
   ConditionResolver::from_kind(ConditionResolverKind::IsStartOfLineOrIsStartOfLineIndented)
 }
 
+/// Resolves to true when the column number is at the line start column number.
+///
+/// Unlike `is_start_of_line`, this is false when a newline is only expected next.
+pub fn is_column_number_at_line_start() -> ConditionResolver<'static> {
+  ConditionResolver::from_kind(ConditionResolverKind::IsColumnNumberAtLineStart)
+}
+
 pub fn is_forcing_no_newlines() -> ConditionResolver<'static> {
   ConditionResolver::from_kind(ConditionResolverKind::IsForcingNoNewLines)
 }
