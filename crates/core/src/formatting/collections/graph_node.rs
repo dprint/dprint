@@ -18,13 +18,19 @@ impl<'a, T> GraphNode<'a, T> {
 }
 
 impl<'a, T: Copy> GraphNode<'a, T> {
-  pub fn iter(&'a self) -> impl DoubleEndedIterator<Item = T> {
-    let mut nodes = vec![self.item];
-    let mut curr = self;
-    while let Some(prev) = curr.previous {
-      curr = prev;
-      nodes.push(curr.item);
+  /// Copies the items into a slice in the bump allocator, ordered from first to last.
+  ///
+  /// The length must equal the number of nodes in the list.
+  pub fn to_slice_in(&'a self, len: usize, bump: &'a bumpalo::Bump) -> &'a [T] {
+    let items = bump.alloc_slice_fill_copy(len, self.item);
+    let mut curr = Some(self);
+    // nodes are linked from last to first, so fill the slice from the end
+    for slot in items.iter_mut().rev() {
+      let node = curr.expect("the length should equal the number of nodes");
+      *slot = node.item;
+      curr = node.previous;
     }
-    nodes.into_iter()
+    debug_assert!(curr.is_none());
+    items
   }
 }

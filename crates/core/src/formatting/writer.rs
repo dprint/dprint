@@ -26,6 +26,8 @@ pub struct WriterState<'a> {
   /// The indentation to restore when the sections that reset the indentation finish.
   previous_reset_indents: Option<&'a PreviousResetIndent<'a>>,
   items: Option<&'a GraphNode<'a, WriteItem<'a>>>,
+  /// The number of nodes in `items`.
+  item_count: u32,
 }
 
 // these are linked lists so that cloning the writer state for a save point is cheap
@@ -101,6 +103,7 @@ impl<'a> Writer<'a> {
         ignore_indent_count: 0,
         previous_reset_indents: None,
         items: None,
+        item_count: 0,
       },
       #[cfg(feature = "tracing")]
       nodes: if options.enable_tracing { Some(Vec::new()) } else { None },
@@ -351,6 +354,7 @@ impl<'a> Writer<'a> {
     let previous = self.state.items.take();
     let graph_node = self.arena.alloc_write_item_graph_node(GraphNode::new(item, previous));
     self.state.items = Some(graph_node);
+    self.state.item_count += 1;
 
     #[cfg(feature = "tracing")]
     if let Some(nodes) = self.nodes.as_mut() {
@@ -367,11 +371,14 @@ impl<'a> Writer<'a> {
   fn pop_item(&mut self) {
     if let Some(previous) = &self.state.items {
       self.state.items = previous.previous;
+      self.state.item_count -= 1;
     }
   }
 
-  pub fn items(self) -> Option<impl Iterator<Item = WriteItem<'a>>> {
-    self.state.items.map(|items| items.iter().rev())
+  pub fn items(self) -> Option<&'a [WriteItem<'a>]> {
+    let arena = self.arena;
+    let item_count = self.state.item_count as usize;
+    self.state.items.map(|items| items.to_slice_in(item_count, arena.bump()))
   }
 
   #[cfg(feature = "tracing")]
@@ -389,7 +396,7 @@ impl<'a> Writer<'a> {
   pub fn to_string_for_debugging(&self) -> String {
     use super::WriteItemsPrinter;
     let write_items = self.items_cloned();
-    WriteItemsPrinter::new(self.indent_width, false, "\n").print(write_items.into_iter())
+    WriteItemsPrinter::new(self.indent_width, false, "\n").print(Vec::from(write_items).as_slice())
   }
 
   #[cfg(debug_assertions)]

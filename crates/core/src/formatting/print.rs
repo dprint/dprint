@@ -54,8 +54,6 @@ pub struct TracingResult {
 /// Gets trace information for analysis purposes.
 #[cfg(feature = "tracing")]
 pub fn trace_printing(print_items: PrintItems, options: PrintOptions) -> TracingResult {
-  use std::iter;
-
   {
     let tracing_result = Printer::new(print_items.arena(), print_items.first_node, {
       let mut printer_options = options.to_printer_options();
@@ -71,7 +69,7 @@ pub fn trace_printing(print_items: PrintItems, options: PrintOptions) -> Tracing
         .writer_nodes
         .into_iter()
         .map(|node| {
-          let text = writer_items_printer.print(iter::once(node.item));
+          let text = writer_items_printer.print(std::slice::from_ref(&node.item));
           TraceWriterNode {
             writer_node_id: node.graph_node_id,
             previous_node_id: node.previous.map(|n| n.graph_node_id),

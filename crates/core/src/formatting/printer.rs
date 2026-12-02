@@ -129,7 +129,7 @@ impl<'a> Printer<'a> {
   }
 
   /// Turns the print items into a collection of writer items according to the options.
-  pub fn print(mut self) -> Option<impl Iterator<Item = WriteItem<'a>>> {
+  pub fn print(mut self) -> Option<&'a [WriteItem<'a>]> {
     self.inner_print();
     self.writer.items()
   }
