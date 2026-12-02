@@ -252,7 +252,7 @@ impl RealUrlDownloader {
           return Err(
             DownloadErrorKind::GzipDecompress {
               url: url.clone(),
-              message: err.to_string(),
+              err: Arc::new(err),
             }
             .into_box(),
           );
@@ -310,8 +310,12 @@ pub enum DownloadErrorKind {
   RedirectMissingLocation { url: Url, status: u16 },
   #[error("{}", format_http_status_error(.url, *.status, *.reason))]
   HttpStatus { url: Url, status: u16, reason: Option<&'static str> },
-  #[error("Error downloading {url} - Could not decompress the gzip content: {message}")]
-  GzipDecompress { url: Url, message: String },
+  #[error("Error downloading {url} - Could not decompress the gzip content")]
+  GzipDecompress {
+    url: Url,
+    #[source]
+    err: Arc<std::io::Error>,
+  },
   #[error(transparent)]
   InvalidProxy(#[from] ProxyParseError),
   #[error(transparent)]
@@ -998,7 +1002,7 @@ mod test {
       assert_eq!(file.headers.get("content-length"), None);
       assert_eq!(file.headers.get("x-test").map(|v| v.as_str()), Some("value"));
     }
-    let message = download("/invalid").await.err().unwrap().to_string();
+    let message = dprint_core::plugins::error_to_string(&download("/invalid").await.err().unwrap());
     let expected_start = format!("Error downloading {}/invalid - Could not decompress the gzip content: ", origin);
     assert!(message.starts_with(&expected_start), "{}", message);
   }

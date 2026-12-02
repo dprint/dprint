@@ -1,4 +1,5 @@
 use std::io::Cursor;
+use std::sync::Arc;
 
 use indexmap::IndexSet;
 use rustls::RootCertStore;
@@ -10,14 +11,14 @@ use super::Logger;
 /// Much of this code lifted and adapted from https://github.com/denoland/deno/blob/5de30c53239ac74843725d981afc0bb8c45bdf16/cli/args/mod.rs#L600
 /// Copyright the Deno authors. MIT License.
 
-#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[derive(Error, Debug, Clone)]
 pub enum RootCertStoreLoadError {
   #[error("Unknown certificate store \"{0}\" specified (allowed: \"system,mozilla\")")]
   UnknownStore(String),
-  #[error("Unable to add pem file to certificate store: {0}")]
-  FailedAddPemFile(String),
-  #[error("Failed opening CA file: {0}")]
-  CaFileOpenError(String),
+  #[error("Unable to add pem file to certificate store")]
+  FailedAddPemFile(#[source] Arc<std::io::Error>),
+  #[error("Failed opening CA file")]
+  CaFileOpenError(#[source] Arc<std::io::Error>),
 }
 
 pub fn get_root_cert_store(
@@ -116,11 +117,11 @@ fn load_certs_from_file(
   file_path: &str,
   read_file_bytes: &impl Fn(&str) -> Result<Vec<u8>, std::io::Error>,
 ) -> Result<Vec<CertificateDer<'static>>, RootCertStoreLoadError> {
-  let certfile = read_file_bytes(file_path).map_err(|err| RootCertStoreLoadError::CaFileOpenError(err.to_string()))?;
+  let certfile = read_file_bytes(file_path).map_err(|err| RootCertStoreLoadError::CaFileOpenError(Arc::new(err)))?;
   let mut reader = Cursor::new(certfile);
   let mut data = Vec::new();
   for result in rustls_pemfile::certs(&mut reader) {
-    let cert = result.map_err(|e| RootCertStoreLoadError::FailedAddPemFile(e.to_string()))?;
+    let cert = result.map_err(|e| RootCertStoreLoadError::FailedAddPemFile(Arc::new(e)))?;
     data.push(cert);
   }
   Ok(data)
@@ -139,14 +140,18 @@ mod test {
       ("mozilla,system,mozilla,system", Ok(vec![CaStore::Mozilla, CaStore::System])),
       ("system,mozilla", Ok(vec![CaStore::System, CaStore::Mozilla])),
       ("  system  ,  mozilla,  , ,,", Ok(vec![CaStore::System, CaStore::Mozilla])),
-      ("system,mozilla,other", Err(RootCertStoreLoadError::UnknownStore("other".to_string()))),
+      ("system,mozilla,other", Err("other")),
     ];
     for (input, expected) in test_cases {
       let actual = parse_ca_stores(&move |var_name| {
         assert_eq!(var_name, "DPRINT_TLS_CA_STORE");
         Some(input.to_string())
       });
-      assert_eq!(actual, expected);
+      let actual = actual.map_err(|err| match err {
+        RootCertStoreLoadError::UnknownStore(store) => store,
+        err => panic!("{}", err),
+      });
+      assert_eq!(actual.as_ref().map_err(String::as_str), expected.as_ref().map_err(|store| *store));
     }
   }
 
@@ -188,11 +193,8 @@ MNf4EgWfK+tZMnuqfpfO9740KzfcVoMNo4QJD4yn5YxroUOO/Azi
     })
     .err()
     .unwrap();
-    let err = match err {
-      RootCertStoreLoadError::CaFileOpenError(e) => e,
-      _ => unreachable!(),
-    };
-    assert_eq!(err, "not found 'not_found.pem'");
+    assert!(matches!(err, RootCertStoreLoadError::CaFileOpenError(_)));
+    assert_eq!(dprint_core::plugins::error_to_string(&err), "Failed opening CA file: not found 'not_found.pem'");
   }
 
   #[test]

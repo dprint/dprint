@@ -5045,7 +5045,7 @@ mod test {
           assert_format!(backend, file_uri, None);
           assert_logged!(
             MessageType::ERROR,
-            "Failed formatting 'file:///file.txt': Error deserializing. Unterminated object on line 1 column 2\n    at /dprint.json"
+            "Failed formatting 'file:///file.txt': Error deserializing: Unterminated object on line 1 column 2\n    at /dprint.json"
           );
 
           backend.shutdown().await.unwrap();

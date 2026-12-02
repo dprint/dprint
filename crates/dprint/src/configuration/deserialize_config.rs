@@ -15,10 +15,11 @@ pub enum DeserializeConfigError {
   JsonParse(#[from] jsonc_parser::errors::ParseError),
   #[error(transparent)]
   ParseInt(#[from] std::num::ParseIntError),
-  #[error("Expected property '{property_name}' with value '{value}' to be convertible to a signed integer. {err}")]
+  #[error("Expected property '{property_name}' with value '{value}' to be convertible to a signed integer")]
   InvalidRootInt {
     property_name: String,
     value: String,
+    #[source]
     err: std::num::ParseIntError,
   },
   #[error("Unexpected null value in root object property '{property_name}'")]

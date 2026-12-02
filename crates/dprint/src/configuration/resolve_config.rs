@@ -177,8 +177,8 @@ pub enum ResolveConfigErrorKind {
   UntrustedDownload(#[from] UntrustedDownloadError),
   #[error(transparent)]
   Utf8(#[from] std::string::FromUtf8Error),
-  #[error("Error deserializing. {0}")]
-  Deserialize(DeserializeConfigError),
+  #[error("Error deserializing")]
+  Deserialize(#[source] DeserializeConfigError),
   #[error("The global configuration file cannot specify \"inherit\": true because there is no configuration file for it to inherit from.")]
   GlobalConfigCannotInherit,
   #[error("Circular extends detected: {chain} -> {target}")]
@@ -2507,7 +2507,7 @@ mod tests {
       assert_eq!(
         result.to_string(),
         concat!(
-          "Error deserializing. Expected colon after the string or word in object property on line 2 column 21\n",
+          "Error deserializing: Expected colon after the string or word in object property on line 2 column 21\n",
           "    at https://dprint.dev/dir/test.json"
         )
       );

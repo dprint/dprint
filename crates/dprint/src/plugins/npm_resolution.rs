@@ -593,11 +593,21 @@ pub fn resolve_dependency_age_cutoff(
 /// `dprint config update` can leave the plugin where it is instead of
 /// reporting an error.
 #[derive(Debug, thiserror::Error)]
-#[error("No version of {name} at or below {latest} is old enough for the minimum dependency age ({configured}).")]
-pub struct MinimumDependencyAgeError {
-  pub name: String,
-  pub latest: String,
-  pub configured: String,
+pub enum MinimumDependencyAgeError {
+  #[error("No version of {name} at or below {latest} is old enough for the minimum dependency age ({configured}).")]
+  TooNew { name: String, latest: String, configured: String },
+  /// The newest versions are too new and the latest tag isn't a version,
+  /// so there's nothing to bound walking back through the older ones.
+  #[error(
+    "The latest version of {name} is too new for the minimum dependency age ({configured}) and isn't a valid version ('{latest}'), so an older one can't be chosen"
+  )]
+  InvalidLatestVersion {
+    name: String,
+    latest: String,
+    configured: String,
+    #[source]
+    err: deno_semver::npm::NpmVersionParseError,
+  },
 }
 
 /// Fetches and parses a package's packument, returning it alongside the URL it
@@ -711,8 +721,19 @@ pub fn find_version_in_packument(
   // a latest tag that isn't a version leaves nothing to measure the rest of
   // the package against, so the walk back is refused rather than run without
   // its ceiling — which would let it reach past the release the tag names
-  let Ok(latest_version) = Version::parse_from_npm(&latest) else {
-    return Err(too_new_error(name, &latest, cutoff));
+  let latest_version = match Version::parse_from_npm(&latest) {
+    Ok(version) => version,
+    Err(err) => {
+      return Err(
+        MinimumDependencyAgeError::InvalidLatestVersion {
+          name: name.to_string(),
+          latest,
+          configured: cutoff.description().to_string(),
+          err,
+        }
+        .into(),
+      );
+    }
   };
   // a package whose latest tag is itself a prerelease has nothing but
   // prereleases to walk back through, so they're only passed over when there's
@@ -764,7 +785,7 @@ pub fn find_version_in_packument(
 /// The error for a package with nothing left to select once the minimum
 /// dependency age has ruled its newest releases out.
 fn too_new_error(name: &str, latest: &str, cutoff: &DependencyAgeCutoff) -> NpmResolutionError {
-  MinimumDependencyAgeError {
+  MinimumDependencyAgeError::TooNew {
     name: name.to_string(),
     latest: latest.to_string(),
     configured: cutoff.description().to_string(),
@@ -3039,7 +3060,15 @@ mod tests {
     packument["dist-tags"]["latest"] = serde_json::json!("not-a-version");
     packument["time"]["not-a-version"] = serde_json::json!("2024-05-09T00:00:00Z");
     let (result, _) = resolve_version_with_age(packument, "P3D").await;
-    assert!(result.unwrap_err().is_minimum_dependency_age());
+    let err = result.unwrap_err();
+    // it's still skipped like the plugins that are too new are
+    assert!(err.is_minimum_dependency_age());
+    assert_eq!(
+      dprint_core::plugins::error_to_string(&err),
+      "The latest version of foo is too new for the minimum dependency age (--minimum-dependency-age P3D) and isn't a valid version ('not-a-version'), so an older one can't be chosen: Invalid npm version: Unexpected character.
+  not-a-version
+  ~"
+    );
   }
 
   #[tokio::test]
