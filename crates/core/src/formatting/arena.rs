@@ -64,9 +64,7 @@ impl Default for Arena {
 impl Drop for Arena {
   fn drop(&mut self) {
     if let Some(pool) = self.pool.take() {
-      let mut bump = std::mem::take(&mut self.bump);
-      bump.reset();
-      pool.lock_bumps().push(bump);
+      pool.give_back(std::mem::take(&mut self.bump));
     }
     thread_state::set_counts(std::mem::take(&mut self.outer_counts));
   }
@@ -157,9 +155,11 @@ impl Arena {
 /// instead of allocating it again for each file that's formatted.
 ///
 /// The memory is kept until it's cleared or the pool is dropped, so store the pool
-/// for as long as it's useful to reuse the memory (ex. in a plugin's state). Each
-/// arena's memory keeps the largest chunk it needed, so the pool holds about as much
-/// as the largest files that were formatted at the same time.
+/// for as long as it's useful to reuse the memory (ex. in a plugin's state). When an
+/// arena needed more memory than it started with, the pool keeps a single chunk that
+/// fits what it used (plus an eighth), so the next arena with as much to allocate
+/// doesn't need to grow again. The pool holds about as much as the largest files
+/// that were formatted at the same time.
 ///
 /// ```ignore
 /// let arena = self.arena_pool.create_arena();
@@ -194,6 +194,18 @@ impl ArenaPool {
     self.lock_bumps().clear();
   }
 
+  fn give_back(&self, mut bump: bumpalo::Bump) {
+    let used_bytes = bump.iter_allocated_chunks().map(|chunk| chunk.len()).sum::<usize>();
+    // a reset only keeps the largest chunk, so when the arena needed more than that, the
+    // memory is replaced with one chunk that fits what it used instead of growing again
+    bump.reset();
+    if bump.allocated_bytes() < used_bytes {
+      drop(bump);
+      bump = bumpalo::Bump::with_capacity(used_bytes + used_bytes / 8);
+    }
+    self.lock_bumps().push(bump);
+  }
+
   fn lock_bumps(&self) -> std::sync::MutexGuard<'_, Vec<bumpalo::Bump>> {
     // the bumps are still usable if a thread panicked while holding the lock
     self.bumps.lock().unwrap_or_else(|err| err.into_inner())
@@ -218,6 +230,40 @@ mod test {
       assert!(arena.bump().allocated_bytes() >= 10_000);
     }
     assert_eq!(pool.lock_bumps().len(), 1);
+  }
+
+  #[test]
+  fn should_keep_one_chunk_that_fits_what_an_arena_used_when_it_grew() {
+    fn alloc_600_kb(arena: &Arena) {
+      for _ in 0..60 {
+        arena.bump().alloc_slice_fill_copy(10_000, 0u8);
+      }
+    }
+
+    let pool = ArenaPool::new();
+    alloc_600_kb(&pool.create_arena());
+    let allocated_bytes = pool.lock_bumps()[0].allocated_bytes();
+    assert!((600_000..700_000).contains(&allocated_bytes), "{allocated_bytes}");
+    {
+      let arena = pool.create_arena();
+      alloc_600_kb(&arena);
+      // it didn't need to grow
+      assert_eq!(arena.bump().allocated_bytes(), allocated_bytes);
+    }
+    assert_eq!(pool.lock_bumps()[0].allocated_bytes(), allocated_bytes);
+  }
+
+  #[test]
+  fn should_keep_the_memory_of_arenas_that_did_not_grow() {
+    let pool = ArenaPool::new();
+    pool.lock_bumps().push(bumpalo::Bump::with_capacity(100_000));
+    let allocated_bytes = pool.lock_bumps()[0].allocated_bytes();
+    let alloc = || pool.create_arena().bump().alloc_slice_fill_copy(10_000, 0u8).as_ptr();
+    let address = alloc();
+    assert_eq!(pool.lock_bumps()[0].allocated_bytes(), allocated_bytes);
+    // the same memory is used again
+    assert_eq!(alloc(), address);
+    assert_eq!(pool.lock_bumps()[0].allocated_bytes(), allocated_bytes);
   }
 
   #[test]
