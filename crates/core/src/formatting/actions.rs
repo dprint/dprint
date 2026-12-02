@@ -19,16 +19,8 @@ pub fn if_column_number_changes<'a>(arena: &'a Arena, inner_action: impl Fn(&mut
 ///
 /// The action needs to be `Copy` (see [`Arena::alloc_resolver`]).
 pub fn action<'a>(arena: &'a Arena, name: &'static str, action: impl Fn(&mut ConditionResolverContext) + Copy + 'a) -> PrintItems<'a> {
-  Condition::new(
-    name,
-    ConditionProperties {
-      condition: arena.alloc_resolver(move |context| {
-        action(context);
-        Some(true)
-      }),
-      true_path: None,
-      false_path: None,
-    },
-  )
-  .into_print_items(arena)
+  let action = arena.bump().alloc(Action::new(name, arena.bump().alloc(action)));
+  let mut items = PrintItems::new(arena);
+  items.push_action(action);
+  items
 }

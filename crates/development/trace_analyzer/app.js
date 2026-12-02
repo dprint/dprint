@@ -115,6 +115,8 @@ function getNodeHoverText(node) {
       return `Anchor: ${printItem.content.name} (${node.printNodeId})`;
     case "conditionReevaluation":
       return `Condition reevaluation: ${printItem.content.name} (${printItem.content.conditionId}) (${node.printNodeId})`;
+    case "action":
+      return `Action: ${printItem.content.name} (${node.printNodeId})`;
   }
 }
 
@@ -711,6 +713,8 @@ function getNodeColor(node) {
       return "pink";
     case "conditionReevaluation":
       return "purple";
+    case "action":
+      return "brown";
   }
 }
 

@@ -51,6 +51,9 @@ pub fn get_trace_print_nodes(start_node: Option<PrintItemPath>) -> Vec<TracePrin
         condition_id: reevaluation.condition_id,
         name: reevaluation.name().to_string(),
       }),
+      PrintItem::Action(action) => TracePrintItem::Action(TraceAction {
+        name: action.name().to_string(),
+      }),
     };
 
     // create and store the trace print node
