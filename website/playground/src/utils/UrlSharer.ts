@@ -10,6 +10,7 @@ export const knownPlugins = new Set([
   "oxc",
   "bun",
   "tidy",
+  "ini",
   "mago",
   "ruff",
   "roslyn",

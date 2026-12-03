@@ -50,6 +50,7 @@ export function getPluginShortNameFromPluginUrl(url: string) {
     case "clang-format":
     case "cedar":
     case "sql":
+    case "ini":
     case "typstyle":
     case "nix":
     case "alejandra":
@@ -109,6 +110,8 @@ export function getLanguageFromPluginUrl(url: string) {
       return "plaintext";
     case "sql":
       return "sql";
+    case "ini":
+      return "ini";
     case "shuck":
     case "shfmt":
       return "shell";
