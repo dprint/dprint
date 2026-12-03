@@ -74,6 +74,11 @@ struct SpilledConditionalIndents<'a> {
 }
 
 impl WriterState<'_> {
+  #[inline]
+  pub fn output_len(&self) -> usize {
+    self.output_len
+  }
+
   pub fn writer_info(&self, indent_width: u8) -> WriterInfo {
     WriterInfo {
       line_number: self.current_line_number,
@@ -92,6 +97,30 @@ impl WriterState<'_> {
       (indent_width as u32) * (self.indent_level as u32) + self.align_columns
     } else {
       self.current_line_column
+    }
+  }
+}
+
+/// Where the writer was on the line at the end of a print, which another print continues from
+/// when text is printed in parts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrintPosition {
+  /// The line number counted from the start of the first part.
+  pub line_number: u32,
+  /// The column on the line, which is zero when nothing was written on it yet.
+  pub line_column: u32,
+  pub line_start_indent_level: u8,
+  pub line_start_align_columns: u32,
+  pub expect_new_line: bool,
+  pub pending_space: bool,
+}
+
+impl PrintPosition {
+  /// The start of the first line at the indentation level.
+  pub fn line_start(indent_level: u8) -> Self {
+    Self {
+      line_start_indent_level: indent_level,
+      ..Default::default()
     }
   }
 }
@@ -156,6 +185,70 @@ impl<'a> Writer<'a> {
 
   pub fn writer_info(&self) -> WriterInfo {
     self.state.writer_info(self.indent_width)
+  }
+
+  /// Continues writing after the output at the position, indented at the indentation level.
+  pub fn continue_from(&mut self, output: String, indent_level: u8, position: &PrintPosition) {
+    debug_assert!(self.output.is_empty());
+    self.output = output;
+    // the printer can't go back to before the output, so it isn't hashed
+    #[cfg(debug_assertions)]
+    {
+      self.output_hashes = OutputHashes::starting_at(self.output.len());
+    }
+    self.state.indent_level = indent_level;
+    self.state.current_line_number = position.line_number;
+    self.state.current_line_column = position.line_column;
+    self.state.last_line_indent_level = position.line_start_indent_level;
+    self.state.last_line_align_columns = position.line_start_align_columns;
+    self.state.expect_newline_next = position.expect_new_line;
+    self.state.pending_space = position.pending_space;
+  }
+
+  /// Gets where the writer is on the line, for continuing from it in another print.
+  pub fn position(&self) -> PrintPosition {
+    PrintPosition {
+      line_number: self.state.current_line_number,
+      line_column: self.state.current_line_column,
+      line_start_indent_level: self.state.last_line_indent_level,
+      line_start_align_columns: self.state.last_line_align_columns,
+      expect_new_line: self.state.expect_newline_next,
+      pending_space: self.state.pending_space,
+    }
+  }
+
+  /// Writes text that was printed at the start of a line at the current indentation, which
+  /// ended at the position.
+  pub fn write_printed(&mut self, text: &str, end: &PrintPosition) {
+    debug_assert!(self.state.current_line_column == 0 && !self.state.pending_space);
+    self.output.push_str(text);
+    #[cfg(debug_assertions)]
+    self.output_hashes.push(text.as_bytes());
+    let start_line_number = self.state.current_line_number;
+    self.state.current_line_number = start_line_number + end.line_number;
+    self.state.current_line_column = end.line_column;
+    self.state.last_line_indent_level = end.line_start_indent_level;
+    self.state.last_line_align_columns = end.line_start_align_columns;
+    self.state.expect_newline_next = end.expect_new_line;
+    self.state.pending_space = end.pending_space;
+  }
+
+  /// Whether the writer is at the start of a line with nothing written on it, at the indentation
+  /// level and without anything that changes how the line is indented.
+  pub fn is_line_start_at_indent(&self, indent_level: u8) -> bool {
+    let state = &self.state;
+    state.current_line_column == 0
+      && !state.pending_space
+      && !state.expect_newline_next
+      && state.indent_level == indent_level
+      && state.indent_queue_count == 0
+      && state.align_columns == 0
+      && state.ignore_indent_count == 0
+  }
+
+  /// Takes the text that was written so far, which leaves a pending space out.
+  pub fn take_output(&mut self) -> String {
+    std::mem::take(&mut self.output)
   }
 
   pub fn state(&self) -> WriterState<'a> {
@@ -370,6 +463,21 @@ impl<'a> Writer<'a> {
   }
 
   #[inline]
+  pub fn output_len(&self) -> usize {
+    self.output.len()
+  }
+
+  #[inline]
+  pub fn expects_new_line(&self) -> bool {
+    self.state.expect_newline_next
+  }
+
+  #[inline]
+  pub fn indent_queue_count(&self) -> u8 {
+    self.state.indent_queue_count
+  }
+
+  #[inline]
   pub fn line_number(&self) -> u32 {
     self.state.current_line_number
   }
@@ -529,7 +637,11 @@ struct OutputHashes {
 #[cfg(debug_assertions)]
 impl OutputHashes {
   fn new() -> Self {
-    Self { entries: vec![(0, 0)] }
+    Self::starting_at(0)
+  }
+
+  fn starting_at(len: usize) -> Self {
+    Self { entries: vec![(len, 0)] }
   }
 
   fn current_hash(&self) -> u64 {

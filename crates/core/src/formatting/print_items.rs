@@ -6,6 +6,7 @@ use super::condition_helpers;
 use super::condition_resolvers;
 use super::printer::Printer;
 use super::thread_state;
+use super::writer::PrintPosition;
 
 /// A list of print items allocated in an [`Arena`].
 pub struct PrintItems<'a> {
@@ -140,6 +141,20 @@ impl<'a> PrintItems<'a> {
     self.push_item_internal(PrintItem::Signal(signal));
   }
 
+  /// Pushes text that was printed on its own, copying it into the arena.
+  ///
+  /// It needs to be printed at the start of a line at the indentation level the text was
+  /// printed at (see [`PrintedText::new`](super::PrintedText::new)), which printing it with
+  /// [`PrintedText::print`](super::PrintedText::print) checks.
+  pub fn push_printed_text(&mut self, printed: &super::PrintedText) {
+    let item = self.arena.alloc_printed_text_item(PrintedTextItem {
+      text: self.arena.bump().alloc_str(printed.text()),
+      indent_level: printed.indent_level(),
+      end: printed.end(),
+    });
+    self.push_item_internal(PrintItem::PrintedText(item));
+  }
+
   pub fn push_path(&mut self, path: PrintItemPath<'a>) {
     self.push_item_internal(PrintItem::RcPath(path))
   }
@@ -197,6 +212,7 @@ impl<'a> PrintItems<'a> {
           }
           PrintItem::ConditionReevaluation(reevaluation) => text.push_str(&get_line(format!("Condition reevaluation: {}", reevaluation.name()), &indent_text)),
           PrintItem::Action(action) => text.push_str(&get_line(format!("Action: {}", action.name()), &indent_text)),
+          PrintItem::PrintedText(printed) => text.push_str(&get_line(format!("Printed text: {:?}", printed.text), &indent_text)),
         }
       }
 
@@ -579,6 +595,17 @@ pub enum PrintItem<'a> {
   Info(Info),
   ConditionReevaluation(ConditionReevaluation),
   Action(&'a Action<'a>),
+  /// Text that was printed on its own (see [`PrintItems::push_printed_text`]).
+  PrintedText(&'a PrintedTextItem<'a>),
+}
+
+/// Text that was printed on its own, which is written as is.
+pub struct PrintedTextItem<'a> {
+  pub(super) text: &'a str,
+  /// The indentation level the text was printed at.
+  pub(super) indent_level: u8,
+  /// Where the text ended.
+  pub(super) end: PrintPosition,
 }
 
 #[derive(Clone, PartialEq, Eq, Copy, Debug, serde::Serialize)]

@@ -21,6 +21,7 @@ pub fn get_trace_print_nodes(start_node: Option<PrintItemPath>) -> Vec<TracePrin
     // get the trace print item
     let trace_print_item = match node.get_item() {
       PrintItem::String(text) => TracePrintItem::String(text.text.to_string()),
+      PrintItem::PrintedText(printed) => TracePrintItem::String(printed.text.to_string()),
       PrintItem::Info(info) => TracePrintItem::Info(TraceInfo::from(&info)),
       PrintItem::Condition(condition) => {
         if let Some(true_path) = condition.true_path() {

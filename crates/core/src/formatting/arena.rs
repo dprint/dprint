@@ -5,6 +5,7 @@ use super::Condition;
 use super::ConditionResolver;
 use super::ConditionResolverContext;
 use super::PrintNodeCell;
+use super::PrintedTextItem;
 use super::SavePoint;
 use super::StringContainer;
 #[cfg(feature = "tracing")]
@@ -87,6 +88,30 @@ impl Arena {
     }
   }
 
+  /// Frees what was allocated in the arena so its memory can be used again, such as
+  /// for printing a large file in parts (ex. a statement at a time).
+  ///
+  /// Like an arena returned to a pool, it keeps a single chunk that fits what it used
+  /// when it needed more than its largest chunk, so allocating as much again doesn't
+  /// need to grow it. This also starts the identifiers of the infos and conditions
+  /// created after it from zero again.
+  ///
+  /// The print items in the arena can't be used after it's reset:
+  ///
+  /// ```compile_fail
+  /// use dprint_core::formatting::Arena;
+  /// use dprint_core::formatting::PrintItems;
+  ///
+  /// let mut arena = Arena::new();
+  /// let print_items = PrintItems::new(&arena);
+  /// arena.reset();
+  /// print_items.is_empty();
+  /// ```
+  pub fn reset(&mut self) {
+    reset_fitted(&mut self.bump);
+    thread_state::set_counts(Counts::default());
+  }
+
   /// Gets the bump allocator, which can be used to allocate other values that
   /// should live as long as the print items.
   ///
@@ -127,6 +152,10 @@ impl Arena {
 
   pub(super) fn alloc_string_container<'a>(&'a self, text: &'a str) -> &'a StringContainer<'a> {
     self.bump.alloc(StringContainer::new(text))
+  }
+
+  pub(super) fn alloc_printed_text_item<'a>(&'a self, item: PrintedTextItem<'a>) -> &'a PrintedTextItem<'a> {
+    self.bump.alloc(item)
   }
 
   pub(super) fn alloc_print_node_cell<'a>(&'a self, cell: PrintNodeCell<'a>) -> &'a PrintNodeCell<'a> {
@@ -195,20 +224,24 @@ impl ArenaPool {
   }
 
   fn give_back(&self, mut bump: bumpalo::Bump) {
-    let used_bytes = bump.iter_allocated_chunks().map(|chunk| chunk.len()).sum::<usize>();
-    // a reset only keeps the largest chunk, so when the arena needed more than that, the
-    // memory is replaced with one chunk that fits what it used instead of growing again
-    bump.reset();
-    if bump.allocated_bytes() < used_bytes {
-      drop(bump);
-      bump = bumpalo::Bump::with_capacity(used_bytes + used_bytes / 8);
-    }
+    reset_fitted(&mut bump);
     self.lock_bumps().push(bump);
   }
 
   fn lock_bumps(&self) -> std::sync::MutexGuard<'_, Vec<bumpalo::Bump>> {
     // the bumps are still usable if a thread panicked while holding the lock
     self.bumps.lock().unwrap_or_else(|err| err.into_inner())
+  }
+}
+
+/// Frees what was allocated in the bump allocator, keeping memory that fits what it used.
+fn reset_fitted(bump: &mut bumpalo::Bump) {
+  let used_bytes = bump.iter_allocated_chunks().map(|chunk| chunk.len()).sum::<usize>();
+  // a reset only keeps the largest chunk, so when the arena needed more than that, the
+  // memory is replaced with one chunk that fits what it used instead of growing again
+  bump.reset();
+  if bump.allocated_bytes() < used_bytes {
+    *bump = bumpalo::Bump::with_capacity(used_bytes + used_bytes / 8);
   }
 }
 
@@ -274,6 +307,41 @@ mod test {
       let _inner = pool.create_arena();
     }
     assert_eq!(pool.lock_bumps().len(), 2);
+  }
+
+  #[test]
+  fn should_keep_one_chunk_that_fits_what_was_used_when_reset() {
+    let mut arena = Arena::new();
+    for _ in 0..60 {
+      arena.bump().alloc_slice_fill_copy(10_000, 0u8);
+    }
+    arena.reset();
+    let allocated_bytes = arena.bump().allocated_bytes();
+    assert!((600_000..700_000).contains(&allocated_bytes), "{allocated_bytes}");
+    for _ in 0..60 {
+      arena.bump().alloc_slice_fill_copy(10_000, 0u8);
+    }
+    // it didn't need to grow
+    assert_eq!(arena.bump().allocated_bytes(), allocated_bytes);
+    arena.reset();
+    assert_eq!(arena.bump().allocated_bytes(), allocated_bytes);
+  }
+
+  #[test]
+  fn should_start_the_ids_from_zero_when_reset() {
+    use crate::formatting::LineNumber;
+
+    let _outer = Arena::new();
+    assert_eq!(LineNumber::new("").unique_id(), 0);
+    {
+      let mut arena = Arena::new();
+      assert_eq!(LineNumber::new("").unique_id(), 0);
+      assert_eq!(LineNumber::new("").unique_id(), 1);
+      arena.reset();
+      assert_eq!(LineNumber::new("").unique_id(), 0);
+    }
+    // the ids of the outer arena continue when the inner one is dropped
+    assert_eq!(LineNumber::new("").unique_id(), 1);
   }
 
   #[test]

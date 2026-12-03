@@ -3,6 +3,7 @@ use std::hash::BuildHasherDefault;
 type BumpHashMap<'a, K, V> = hashbrown::HashMap<K, V, BuildHasherDefault<rustc_hash::FxHasher>, &'a bumpalo::Bump>;
 
 use super::Arena;
+use super::PrintPartError;
 #[cfg(feature = "tracing")]
 use super::WriteItem;
 use super::collections::*;
@@ -83,6 +84,17 @@ pub struct Printer<'a> {
   looked_ahead_values: BumpHashMap<'a, u32, Option<bool>>,
   /// What more than one condition looked ahead at, where only the first one is gone back to.
   shared_look_ahead_keys: hashbrown::HashSet<LookAheadKey, BuildHasherDefault<rustc_hash::FxHasher>, &'a bumpalo::Bump>,
+  /// The indentation level the print started at, which is above zero when printing a part.
+  start_indent_level: u8,
+  /// The line that text printed elsewhere ended on, where writing more text might not print
+  /// the same as printing it along with that text (ex. it would go back to a possible new line in it).
+  printed_elsewhere_line: Option<u32>,
+  /// The length of the output before the last printed text that was written.
+  printed_text_start: Option<usize>,
+  /// Why the print might not print the same as when printing the parts at once.
+  part_error: Option<&'static str>,
+  /// Whether printing a part of text printed in parts.
+  is_part: bool,
   #[cfg(feature = "tracing")]
   traces: Option<Vec<Trace>>,
   /// Why the printer went back to an earlier point while printing the current node.
@@ -133,6 +145,11 @@ impl<'a> Printer<'a> {
       did_look_ahead: false,
       looked_ahead_values: BumpHashMap::with_hasher_in(Default::default(), arena.bump()),
       shared_look_ahead_keys: hashbrown::HashSet::with_hasher_in(Default::default(), arena.bump()),
+      start_indent_level: 0,
+      printed_elsewhere_line: None,
+      printed_text_start: None,
+      part_error: None,
+      is_part: false,
       #[cfg(feature = "tracing")]
       traces: if options.enable_tracing { Some(Vec::new()) } else { None },
       #[cfg(feature = "tracing")]
@@ -145,7 +162,32 @@ impl<'a> Printer<'a> {
   /// Prints the print items to text according to the options.
   pub fn print(mut self) -> String {
     self.inner_print();
+    if let Some(error) = self.part_error {
+      panic!("Printed text couldn't be printed: {error}. Print it with PrintedText::print to handle this.");
+    }
     self.writer.into_output()
+  }
+
+  /// Prints the print items after the text, continuing from the position at the indentation level.
+  pub fn print_part(mut self, text: &mut String, indent_level: u8, position: &mut PrintPosition) -> Result<(), PrintPartError> {
+    self.writer.continue_from(std::mem::take(text), indent_level, position);
+    self.start_indent_level = indent_level;
+    self.is_part = true;
+    if position.line_column > 0 {
+      self.printed_elsewhere_line = Some(position.line_number);
+    }
+    self.inner_print();
+    *text = self.writer.take_output();
+    *position = self.writer.position();
+    if let Some(error) = self.part_error {
+      Err(PrintPartError(error))
+    } else if !self.look_ahead_save_points.is_empty() {
+      Err(PrintPartError("a condition looked ahead at something that isn't in the part"))
+    } else if self.writer.indent_queue_count() > 0 {
+      Err(PrintPartError("an indent was queued at the end of the part"))
+    } else {
+      Ok(())
+    }
   }
 
   /// Prints the print items according to the options, returning the traces and the writer nodes.
@@ -180,10 +222,15 @@ impl<'a> Printer<'a> {
       }
     }
 
+    // a part can look ahead at something in another part, which is an error instead
     #[cfg(debug_assertions)]
-    self.verify_no_look_ahead_save_points();
+    if !self.is_part && self.part_error.is_none() {
+      self.verify_no_look_ahead_save_points();
+    }
     #[cfg(debug_assertions)]
-    self.ensure_counts_zero();
+    if self.part_error.is_none() {
+      self.ensure_counts_zero();
+    }
   }
 
   #[cfg(feature = "tracing")]
@@ -366,7 +413,40 @@ impl<'a> Printer<'a> {
       PrintItem::Info(info) => self.handle_targeted_info(info),
       PrintItem::ConditionReevaluation(reevaluation) => self.handle_condition_reevaluation(reevaluation),
       PrintItem::Action(action) => action.run(&mut ConditionResolverContext::new(self, self.get_writer_info())),
+      PrintItem::PrintedText(printed) => self.handle_printed_text(printed),
     }
+  }
+
+  fn handle_printed_text(&mut self, printed: &PrintedTextItem<'a>) {
+    if !self.writer.is_line_start_at_indent(printed.indent_level) {
+      self.fail_part("printed text wasn't at the start of a line at the indentation level it was printed at");
+    } else if self.force_no_newlines_depth > 0 {
+      self.fail_part("printed text was where new lines aren't allowed");
+    } else if self.possible_new_line_save_point.is_some() || !self.look_ahead_save_points.is_empty() {
+      self.fail_part("printed text was after something that might change once it's printed");
+    } else {
+      self.printed_text_start = Some(self.writer.output_len());
+      self.writer.write_printed(printed.text, &printed.end);
+      if printed.end.line_column > 0 {
+        self.printed_elsewhere_line = Some(self.writer.line_number());
+      }
+    }
+  }
+
+  /// Stops printing because the text printed in parts might not print the same as at once.
+  #[cold]
+  fn fail_part(&mut self, error: &'static str) {
+    if self.part_error.is_none() {
+      self.part_error = Some(error);
+    }
+    self.current_node = None;
+    self.next_node_stack = NodeStack::default();
+  }
+
+  /// Whether something written now goes on the line that text printed elsewhere ended on.
+  #[inline]
+  fn is_writing_after_printed_elsewhere(&self) -> bool {
+    self.printed_elsewhere_line == Some(self.writer.line_number()) && !self.writer.expects_new_line()
   }
 
   fn write_new_line(&mut self) {
@@ -430,6 +510,12 @@ impl<'a> Printer<'a> {
   }
 
   fn update_state_to_save_point(&mut self, save_point: &SavePoint<'a>, is_for_new_line: bool) {
+    if let Some(printed_text_start) = self.printed_text_start
+      && save_point.writer_state.output_len() <= printed_text_start
+    {
+      self.fail_part("the printer went back to before printed text");
+      return;
+    }
     self.writer.set_state(save_point.writer_state.clone());
     self.possible_new_line_save_point = match save_point.possible_new_line_save_point {
       Some(save_point) if !is_for_new_line => PossibleNewLineSavePoint::Allocated(save_point),
@@ -470,6 +556,9 @@ impl<'a> Printer<'a> {
       Signal::SpaceOrNewLine => {
         if self.allow_new_lines() {
           if self.is_above_max_width(1) {
+            if self.printed_elsewhere_line.is_some() && self.is_writing_after_printed_elsewhere() {
+              return self.fail_part("a part went over the line width on the line the text before it ended on");
+            }
             let optional_save_state = self.possible_new_line_save_point.take();
             match optional_save_state.get() {
               Some(save_state) if save_state.new_line_group_depth < self.new_line_group_depth => {
@@ -759,6 +848,9 @@ impl<'a> Printer<'a> {
       self.trace_jump(|_| TraceJump::NewLine);
       self.update_state_to_save_point(save_point.get().unwrap(), true);
     } else {
+      if self.printed_elsewhere_line.is_some() && self.is_writing_after_printed_elsewhere() {
+        return self.fail_part("a part wrote on the line the text before it ended on");
+      }
       self.writer.write(text);
     }
   }
@@ -822,7 +914,7 @@ impl<'a> Printer<'a> {
         self.force_no_newlines_depth
       );
     }
-    if self.writer.indentation_level() != 0 {
+    if self.writer.indentation_level() != self.start_indent_level {
       panic!(
         "Debug panic! The writer indentation level was not zero after printing. {0}",
         self.writer.indentation_level()
