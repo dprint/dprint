@@ -404,16 +404,39 @@ impl<'a> Printer<'a> {
 
   #[inline]
   fn handle_print_node(&mut self, print_node: &PrintNode<'a>) {
-    match &print_node.item {
-      PrintItem::String(text) => self.handle_string(text),
-      PrintItem::Condition(condition) => self.handle_condition(condition, &print_node.next),
-      PrintItem::Signal(signal) => self.handle_signal(signal),
-      PrintItem::RcPath(rc_path) => self.handle_rc_path(rc_path, &print_node.next),
+    // the kinds are told apart with a few branches on groups of them instead of one match,
+    // which compiles to a jump table that's often mispredicted since the kind of each item
+    // depends on the one before it in ways that a single indirect jump doesn't learn well.
+    let item = &print_node.item;
+    if matches!(
+      item,
+      PrintItem::String(_) | PrintItem::Condition(_) | PrintItem::Signal(_) | PrintItem::RcPath(_)
+    ) {
+      if matches!(item, PrintItem::String(_) | PrintItem::Condition(_)) {
+        if let PrintItem::String(text) = item {
+          self.handle_string(text)
+        } else if let PrintItem::Condition(condition) = item {
+          self.handle_condition(condition, &print_node.next)
+        }
+      } else if let PrintItem::Signal(signal) = item {
+        self.handle_signal(signal)
+      } else if let PrintItem::RcPath(rc_path) = item {
+        self.handle_rc_path(rc_path, &print_node.next)
+      }
+    } else if let PrintItem::Info(info) = item {
+      self.handle_targeted_info(info)
+    } else {
+      self.handle_rare_print_item(item)
+    }
+  }
+
+  fn handle_rare_print_item(&mut self, item: &PrintItem<'a>) {
+    match item {
       PrintItem::Anchor(anchor) => self.handle_anchor(anchor),
-      PrintItem::Info(info) => self.handle_targeted_info(info),
       PrintItem::ConditionReevaluation(reevaluation) => self.handle_condition_reevaluation(reevaluation),
       PrintItem::Action(action) => action.run(&mut ConditionResolverContext::new(self, self.get_writer_info())),
       PrintItem::PrintedText(printed) => self.handle_printed_text(printed),
+      _ => unreachable!(),
     }
   }
 
