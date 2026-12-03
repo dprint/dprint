@@ -436,7 +436,8 @@ impl<'a> Printer<'a> {
       PrintItem::ConditionReevaluation(reevaluation) => self.handle_condition_reevaluation(reevaluation),
       PrintItem::Action(action) => action.run(&mut ConditionResolverContext::new(self, self.get_writer_info())),
       PrintItem::PrintedText(printed) => self.handle_printed_text(printed),
-      _ => unreachable!(),
+      // handled in handle_print_node
+      PrintItem::String(_) | PrintItem::Condition(_) | PrintItem::Signal(_) | PrintItem::RcPath(_) | PrintItem::Info(_) => unreachable!(),
     }
   }
 
