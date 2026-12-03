@@ -39,6 +39,16 @@ Code blocks are formatted based on the other provided plugins. For example, if y
 }
 ```
 
+## YAML front matter
+
+Start the file with `---`, put the YAML on the next line without a blank line, and close the block with `---` or `...`.
+
+If a YAML plugin is configured, dprint uses it to format the front matter. With [Pretty YAML](/plugins/pretty_yaml/), set `yaml.printWidth` to control YAML wrapping. Markdown's paragraph wrapping applies to the document body.
+
+With only the Markdown plugin, the YAML keeps its line layout. Formatting can still trim trailing whitespace and normalize the closing delimiter to `---`.
+
+To preserve the file byte for byte, [exclude it from formatting](/config/#excludes) or put `<!-- dprint-ignore-file -->` immediately after the closing `---`. The `<!-- dprint-ignore -->` comment applies to the next Markdown block in the body.
+
 ## Ignore Comments
 
 Use an ignore comment:
