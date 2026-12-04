@@ -1406,7 +1406,7 @@ impl<'a> StringContainer<'a> {
   /// Creates a new string container.
   pub fn new(text: &'a str) -> Self {
     // fast path: every printable ascii character (0x20..=0x7e) has a width of one
-    let char_count = if text.bytes().all(|b| b.wrapping_sub(0x20) < 0x5f) {
+    let char_count = if is_printable_ascii(text.as_bytes()) {
       text.len() as u32
     } else {
       unicode_width::UnicodeWidthStr::width(text) as u32
@@ -1419,6 +1419,31 @@ impl<'a> StringContainer<'a> {
   pub const fn proc_macro_new_with_char_count(text: &'a str, char_count: u32) -> Self {
     Self { text, char_count }
   }
+}
+
+/// Whether every byte is printable ascii (0x20..=0x7e), checked eight bytes at a time.
+#[inline]
+fn is_printable_ascii(bytes: &[u8]) -> bool {
+  const HIGH: u64 = 0x8080_8080_8080_8080;
+  // with the high bits clear, adding 0x60 sets a byte's high bit when it's at
+  // least 0x20, and adding 0x01 sets it when it's 0x7f, without carrying
+  #[inline(always)]
+  fn is_printable_word(word: u64) -> bool {
+    word & HIGH == 0 && (word.wrapping_add(0x6060_6060_6060_6060) & !word.wrapping_add(0x0101_0101_0101_0101) & HIGH) == HIGH
+  }
+  let len = bytes.len();
+  if len < 8 {
+    return bytes.iter().all(|b| b.wrapping_sub(0x20) < 0x5f);
+  }
+  let mut index = 0;
+  while index + 8 <= len {
+    if !is_printable_word(u64::from_le_bytes(bytes[index..index + 8].try_into().unwrap())) {
+      return false;
+    }
+    index += 8;
+  }
+  // the last bytes are checked within the eight that end the text
+  index == len || is_printable_word(u64::from_le_bytes(bytes[len - 8..].try_into().unwrap()))
 }
 
 /// Information about a certain location being printed.
@@ -1464,6 +1489,23 @@ impl WriterInfo {
 #[cfg(test)]
 mod test {
   use super::StringContainer;
+  use super::is_printable_ascii;
+
+  #[test]
+  fn is_printable_ascii_checks_every_byte() {
+    let scalar = |bytes: &[u8]| bytes.iter().all(|b| b.wrapping_sub(0x20) < 0x5f);
+    // every byte value at every position of texts up to two words long, within printable text
+    for len in 1..=17 {
+      for position in 0..len {
+        for byte in 0..=u8::MAX {
+          let mut bytes = vec![b'a'; len];
+          bytes[position] = byte;
+          assert_eq!(is_printable_ascii(&bytes), scalar(&bytes), "{bytes:?}");
+        }
+      }
+    }
+    assert!(is_printable_ascii(b""));
+  }
 
   #[test]
   fn string_container_ascii_width_matches_unicode_width() {
