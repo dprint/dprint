@@ -1,3 +1,4 @@
+mod file_encoding;
 #[cfg(any(feature = "process", feature = "wasm"))]
 mod plugin_handler;
 #[cfg(any(feature = "process", feature = "wasm"))]
@@ -9,6 +10,9 @@ pub mod process;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 
+#[cfg(feature = "bumpalo")]
+pub use file_encoding::decode_file_bytes_in;
+pub use file_encoding::{DecodeFileError, FileEncoding, decode_file_bytes};
 #[cfg(any(feature = "process", feature = "wasm"))]
 pub use plugin_handler::*;
 #[cfg(any(feature = "process", feature = "wasm"))]

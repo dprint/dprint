@@ -113,6 +113,7 @@ impl_format_error_from!(
   std::io::Error,
   std::str::Utf8Error,
   std::string::FromUtf8Error,
+  super::DecodeFileError,
   CriticalFormatError,
 );
 
