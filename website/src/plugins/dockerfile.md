@@ -31,7 +31,7 @@ This will update your config file to have an entry for the plugin. Then optional
 
 By default, the plugin formats files named `Dockerfile` or `Containerfile`, and files with a `.dockerfile`, `.Dockerfile`, `.containerfile` or `.Containerfile` extension (ex. `app.Dockerfile`).
 
-To also format files like `Dockerfile.dev` or `Containerfile.prod`, add an association. Associations are added to the default matches, so they don't need to be repeated:
+To also format files like `Dockerfile.dev` or `Containerfile.prod`, add an association:
 
 ```json
 {
