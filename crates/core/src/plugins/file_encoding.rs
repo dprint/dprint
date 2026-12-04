@@ -175,7 +175,8 @@ impl Utf8Buf for bumpalo::collections::Vec<'_, u8> {
     bumpalo::collections::Vec::push(self, byte);
   }
   fn extend_from_slice(&mut self, bytes: &[u8]) {
-    bumpalo::collections::Vec::extend_from_slice(self, bytes);
+    // `extend_from_slice` copies one element at a time
+    bumpalo::collections::Vec::extend_from_slice_copy(self, bytes);
   }
 }
 
