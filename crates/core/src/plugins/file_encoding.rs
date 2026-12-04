@@ -94,6 +94,23 @@ impl FileEncoding {
     }
   }
 
+  /// The encoding without a UTF-8 byte order mark, for a plugin that removes it (ex. since a
+  /// format says not to write one). UTF-16 keeps its byte order mark, since the file couldn't be
+  /// decoded as UTF-16 again without it.
+  ///
+  /// ```
+  /// use dprint_core::plugins::FileEncoding;
+  ///
+  /// assert_eq!(FileEncoding::Utf8Bom.without_utf8_bom(), FileEncoding::Utf8);
+  /// assert_eq!(FileEncoding::Utf16Le.without_utf8_bom(), FileEncoding::Utf16Le);
+  /// ```
+  pub fn without_utf8_bom(self) -> FileEncoding {
+    match self {
+      FileEncoding::Utf8Bom => FileEncoding::Utf8,
+      encoding => encoding,
+    }
+  }
+
   /// The range of the decoded text for a range of the file's bytes, which is what dprint gives a
   /// plugin to format, so a plugin can format the same part of the text.
   ///
