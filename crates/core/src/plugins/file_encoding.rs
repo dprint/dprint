@@ -1,4 +1,5 @@
 use std::fmt;
+use std::ops::Range;
 
 const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 const UTF16_LE_BOM: [u8; 2] = [0xFF, 0xFE];
@@ -90,6 +91,63 @@ impl FileEncoding {
       }
       FileEncoding::Utf16Le => encode_utf16::<false>(&text, UTF16_LE_BOM),
       FileEncoding::Utf16Be => encode_utf16::<true>(&text, UTF16_BE_BOM),
+    }
+  }
+
+  /// The encoding without a UTF-8 byte order mark, for a plugin that removes it (ex. since a
+  /// format says not to write one). UTF-16 keeps its byte order mark, since the file couldn't be
+  /// decoded as UTF-16 again without it.
+  ///
+  /// ```
+  /// use dprint_core::plugins::FileEncoding;
+  ///
+  /// assert_eq!(FileEncoding::Utf8Bom.without_utf8_bom(), FileEncoding::Utf8);
+  /// assert_eq!(FileEncoding::Utf16Le.without_utf8_bom(), FileEncoding::Utf16Le);
+  /// ```
+  pub fn without_utf8_bom(self) -> FileEncoding {
+    match self {
+      FileEncoding::Utf8Bom => FileEncoding::Utf8,
+      encoding => encoding,
+    }
+  }
+
+  /// The range of the decoded text for a range of the file's bytes, which is what dprint gives a
+  /// plugin to format, so a plugin can format the same part of the text.
+  ///
+  /// `text` is the text [`decode_file_bytes`] decoded from the file. An end that's inside a
+  /// character (ex. between the bytes of a UTF-16 code unit, or the two code units of a surrogate
+  /// pair) moves to the start or end of the character, so the range only ever grows to include
+  /// it, and an end past the text is the end of the text. UTF-8 without a byte order mark is the
+  /// same range.
+  ///
+  /// ```
+  /// use dprint_core::plugins::decode_file_bytes;
+  ///
+  /// // "é😀a" in UTF-16 little endian: the byte order mark, then 1, 2 and 1 code units
+  /// let bytes = vec![0xFF, 0xFE, 0xE9, 0, 0x3D, 0xD8, 0x00, 0xDE, b'a', 0];
+  /// let (text, encoding) = decode_file_bytes(bytes).unwrap();
+  /// // the bytes of "😀" are 4..8 in the file and 2..6 in the text
+  /// assert_eq!(encoding.text_range(&text, 4..8), 2..6);
+  /// assert_eq!(&text[2..6], "😀");
+  /// ```
+  pub fn text_range(self, text: &str, file_range: Range<usize>) -> Range<usize> {
+    match self {
+      FileEncoding::Utf8 => file_range,
+      FileEncoding::Utf8Bom => {
+        let start = file_range.start.saturating_sub(UTF8_BOM.len()).min(text.len());
+        let end = file_range.end.saturating_sub(UTF8_BOM.len()).min(text.len());
+        floor_char_boundary(text, start)..ceil_char_boundary(text, end.max(start))
+      }
+      FileEncoding::Utf16Le | FileEncoding::Utf16Be => {
+        // the offsets in code units after the byte order mark, rounding the start down and the
+        // end up when they're between the bytes of a code unit
+        let start = file_range.start.saturating_sub(UTF16_LE_BOM.len()) / 2;
+        let end = file_range.end.saturating_sub(UTF16_LE_BOM.len()).div_ceil(2).max(start);
+        let (text_start, start_units) = utf16_offset_to_text_offset(text, (0, 0), start, false);
+        // continue from the start, since the end is after it
+        let (text_end, _) = utf16_offset_to_text_offset(text, (text_start, start_units), end, true);
+        text_start..text_end
+      }
     }
   }
 }
@@ -283,6 +341,53 @@ fn encode_utf16<const BIG_ENDIAN: bool>(text: &str, bom: [u8; 2]) -> Vec<u8> {
   bytes
 }
 
+/// The offset in the text of the UTF-16 code unit at `target`, scanning from `from` (a text offset
+/// and the code units before it). When `target` is inside a surrogate pair, it's the start of the
+/// character, or its end when `round_up`. Returns the text offset and the code units before it.
+fn utf16_offset_to_text_offset(text: &str, from: (usize, usize), target: usize, round_up: bool) -> (usize, usize) {
+  let bytes = text.as_bytes();
+  let (mut i, mut units) = from;
+  while i < bytes.len() && units < target {
+    // ASCII is a code unit a byte, so eight at a time when they're all ASCII and before the target
+    if units + 8 <= target
+      && let Some(chunk) = bytes.get(i..i + 8)
+      && chunk.iter().all(|byte| *byte < 0x80)
+    {
+      i += 8;
+      units += 8;
+      continue;
+    }
+    // characters of four UTF-8 bytes are two code units, and the rest are one
+    let (len, char_units) = match bytes[i] {
+      0..0x80 => (1, 1),
+      0x80..0xE0 => (2, 1),
+      0xE0..0xF0 => (3, 1),
+      _ => (4, 2),
+    };
+    if units + char_units > target {
+      // the target is between the code units of a surrogate pair
+      return if round_up { (i + len, units + char_units) } else { (i, units) };
+    }
+    i += len;
+    units += char_units;
+  }
+  (i, units)
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+  while !text.is_char_boundary(index) {
+    index -= 1;
+  }
+  index
+}
+
+fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
+  while !text.is_char_boundary(index) {
+    index += 1;
+  }
+  index
+}
+
 fn utf16_name(encoding: FileEncoding) -> &'static str {
   match encoding {
     FileEncoding::Utf16Be => "UTF-16 big endian",
@@ -341,6 +446,63 @@ mod test {
       decode_file_bytes_in(b"caf\xE9", &bump).unwrap_err(),
       decode_file_bytes(b"caf\xE9".to_vec()).unwrap_err()
     );
+  }
+
+  #[test]
+  fn maps_utf16_ranges_to_the_text() {
+    // ASCII runs longer than a chunk, and characters of one, two, three and four UTF-8 bytes
+    let text = "abcdefghij é中😀x😀 klmnopqrstuv";
+    for big_endian in [false, true] {
+      let bytes = utf16(text, big_endian);
+      let (decoded, encoding) = decode_file_bytes(bytes.clone()).unwrap();
+      assert_eq!(decoded, text);
+      // each character's range of bytes in the file and in the text
+      let mut spans = Vec::new();
+      let mut file_offset = 2;
+      for (text_offset, c) in text.char_indices() {
+        let file_end = file_offset + c.len_utf16() * 2;
+        spans.push((file_offset..file_end, text_offset..text_offset + c.len_utf8()));
+        file_offset = file_end;
+      }
+      let expected_start = |start: usize| {
+        (spans.iter())
+          .find(|(file, _)| file.start <= start && start < file.end)
+          .map_or(if start <= 2 { 0 } else { text.len() }, |(_, text)| text.start)
+      };
+      let expected_end = |end: usize| {
+        (spans.iter())
+          .find(|(file, _)| file.start < end && end <= file.end)
+          .map_or(if end <= 2 { 0 } else { text.len() }, |(_, text)| text.end)
+      };
+      for start in 0..=bytes.len() + 2 {
+        for end in start..=bytes.len() + 2 {
+          let range = encoding.text_range(text, start..end);
+          let expected = expected_start(start)..expected_end(end).max(expected_start(start));
+          assert_eq!(range, expected, "{start}..{end} {big_endian}");
+          // it's always a range of the text that can be sliced
+          assert!(text.get(range).is_some());
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn maps_utf8_ranges_to_the_text() {
+    let text = "aé中😀b";
+    for start in 0..=text.len() + 5 {
+      for end in start..=text.len() + 5 {
+        assert_eq!(FileEncoding::Utf8.text_range(text, start..end), start..end);
+        let range = FileEncoding::Utf8Bom.text_range(text, start..end);
+        // the byte order mark's three bytes come off, and a range inside a character grows to it
+        let bom_start = start.saturating_sub(3).min(text.len());
+        assert!(range.start <= bom_start && text.is_char_boundary(range.start), "{start}..{end}");
+        assert!(range.end >= end.saturating_sub(3).min(text.len()).max(bom_start), "{start}..{end}");
+        assert!(text.get(range.clone()).is_some(), "{start}..{end}");
+        assert!(range.start + 4 > bom_start && range.end < end.saturating_sub(3).min(text.len()).max(bom_start) + 4);
+      }
+    }
+    assert_eq!(FileEncoding::Utf8Bom.text_range(text, 3..4), 0..1);
+    assert_eq!(FileEncoding::Utf8Bom.text_range(text, 4..5), 1..3);
   }
 
   #[test]
