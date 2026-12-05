@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::cell::OnceCell;
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -28,6 +29,9 @@ pub struct WasmPluginState<TPlugin, TConfiguration: Clone + serde::Serialize> {
   create_plugin: fn() -> TPlugin,
   plugin: OnceCell<RefCell<TPlugin>>,
   shared_bytes: RefCell<Vec<u8>>,
+  /// The length of the bytes the host is writing to `shared_bytes`, which become its length when
+  /// they're taken.
+  shared_bytes_written_len: Cell<Option<usize>>,
   override_config: RefCell<Option<ConfigKeyMap>>,
   file_path: RefCell<Option<PathBuf>>,
   formatted_text: RefCell<Option<Vec<u8>>>,
@@ -48,6 +52,7 @@ impl<TPlugin, TConfiguration: Clone + serde::Serialize> WasmPluginState<TPlugin,
       create_plugin,
       plugin: OnceCell::new(),
       shared_bytes: RefCell::new(Vec::new()),
+      shared_bytes_written_len: Cell::new(None),
       override_config: RefCell::new(None),
       file_path: RefCell::new(None),
       formatted_text: RefCell::new(None),
@@ -70,9 +75,13 @@ impl<TPlugin: SyncPluginHandler<TConfiguration>, TConfiguration: Clone + serde::
   }
 
   pub fn set_file_path(&self) {
-    // convert windows back slashes to forward slashes so it works with PathBuf
-    let text = self.take_shared_bytes_string().replace('\\', "/");
-    *self.file_path.borrow_mut() = Some(PathBuf::from(text));
+    // convert windows back slashes to forward slashes so it works with PathBuf. Both are a single
+    // byte in UTF-8, so they're swapped in place rather than copying the path
+    let mut bytes = self.take_shared_bytes();
+    for byte in bytes.iter_mut().filter(|byte| **byte == b'\\') {
+      *byte = b'/';
+    }
+    *self.file_path.borrow_mut() = Some(PathBuf::from(String::from_utf8(bytes).unwrap()));
   }
 
   pub fn format(&self, config_id: u32, range: FormatRange) -> u8 {
@@ -182,8 +191,11 @@ impl<TPlugin: SyncPluginHandler<TConfiguration>, TConfiguration: Clone + serde::
   }
 
   pub fn clear_shared_bytes(&self, size: usize) -> *const u8 {
+    // the host writes all the bytes before they're read, so the buffer isn't zeroed first,
+    // which would write every byte of a file twice. Its length is set once it's taken
     let mut shared_bytes = self.shared_bytes.borrow_mut();
-    *shared_bytes = vec![0; size];
+    *shared_bytes = Vec::with_capacity(size);
+    self.shared_bytes_written_len.set(Some(size));
     shared_bytes.as_mut_ptr()
   }
 
@@ -271,17 +283,20 @@ impl<TPlugin: SyncPluginHandler<TConfiguration>, TConfiguration: Clone + serde::
     Ok(serde_json::to_value(&result)?)
   }
 
-  fn take_shared_bytes_string(&self) -> String {
-    String::from_utf8(self.take_shared_bytes()).unwrap()
-  }
-
   fn take_shared_bytes(&self) -> Vec<u8> {
-    std::mem::take(&mut *self.shared_bytes.borrow_mut())
+    let mut bytes = std::mem::take(&mut *self.shared_bytes.borrow_mut());
+    if let Some(len) = self.shared_bytes_written_len.take() {
+      // SAFETY: the buffer from `clear_shared_bytes` has a capacity of `len`, and the host wrote
+      // all `len` bytes to it before calling the export that takes them
+      unsafe { bytes.set_len(len) };
+    }
+    bytes
   }
 
   fn set_shared_bytes(&self, bytes: Vec<u8>) -> usize {
     let length = bytes.len();
     *self.shared_bytes.borrow_mut() = bytes;
+    self.shared_bytes_written_len.set(None);
     length
   }
 }
