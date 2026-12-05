@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
 
@@ -61,6 +62,56 @@ pub fn decode_file_bytes_in<'a>(bytes: &'a [u8], bump: &'a bumpalo::Bump) -> Res
     Some(text) => Ok((text, FileEncoding::Utf8Bom)),
     None => Ok((text, FileEncoding::Utf8)),
   }
+}
+
+/// Formats a file's bytes, which dprint gives a plugin as they are, with a function that formats
+/// its text, then encodes the formatted text back in the file's encoding.
+///
+/// `format` gets the text from [`decode_file_bytes`], so without a byte order mark, and when
+/// formatting a range, the range of the text from [`FileEncoding::text_range`]. It returns the
+/// formatted text, or `None` when the text didn't change.
+///
+/// The text is owned, so a formatter that needs a `String` gets it with [`Cow::into_owned`]
+/// without copying, except when it's borrowed to remove a UTF-8 byte order mark from a file
+/// that's already formatted.
+///
+/// Formatting the whole file removes a UTF-8 byte order mark, even when the text is already
+/// formatted. Formatting a range keeps it, since only the range changes. UTF-16 always keeps its
+/// byte order mark, since the file couldn't be decoded as UTF-16 again without it. A plugin that
+/// keeps a UTF-8 byte order mark can use [`decode_file_bytes`] and [`FileEncoding::encode`]
+/// instead.
+///
+/// ```
+/// use dprint_core::plugins::format_file_bytes_as_text;
+/// use dprint_core::plugins::DecodeFileError;
+///
+/// fn format(file_bytes: Vec<u8>) -> Result<Option<Vec<u8>>, DecodeFileError> {
+///   format_file_bytes_as_text(file_bytes, None, |text, _range| {
+///     let formatted = text.trim_end().to_string() + "\n";
+///     Ok(if formatted == text { None } else { Some(formatted) })
+///   })
+/// }
+///
+/// // UTF-8 with a byte order mark loses it, even when the text is already formatted
+/// assert_eq!(format(b"\xEF\xBB\xBFa\n".to_vec()).unwrap(), Some(b"a\n".to_vec()));
+/// // "a " in UTF-16 little endian keeps its byte order mark
+/// let bytes = vec![0xFF, 0xFE, b'a', 0, b' ', 0];
+/// assert_eq!(format(bytes).unwrap(), Some(vec![0xFF, 0xFE, b'a', 0, b'\n', 0]));
+/// ```
+pub fn format_file_bytes_as_text<E: From<DecodeFileError>>(
+  bytes: Vec<u8>,
+  range: Option<Range<usize>>,
+  format: impl FnOnce(Cow<'_, str>, Option<Range<usize>>) -> Result<Option<String>, E>,
+) -> Result<Option<Vec<u8>>, E> {
+  let (text, encoding) = decode_file_bytes(bytes)?;
+  let range = range.map(|range| encoding.text_range(&text, range));
+  if range.is_none() && encoding == FileEncoding::Utf8Bom {
+    // the text is borrowed so it's kept for removing the mark from a file that's already formatted
+    let formatted = format(Cow::Borrowed(&text), None)?;
+    return Ok(Some(FileEncoding::Utf8.encode(formatted.unwrap_or(text))));
+  }
+  let formatted = format(Cow::Owned(text), range)?;
+  Ok(formatted.map(|text| encoding.encode(text)))
 }
 
 /// The encoding of a file's text, which [`decode_file_bytes`] finds from its bytes.
@@ -558,5 +609,108 @@ mod test {
         "{units:X?}"
       );
     }
+  }
+
+  #[test]
+  fn formats_utf8() {
+    assert_eq!(format_spaces("a  =  'é'".into(), None), Ok(Some("a = 'é'".into())));
+    assert_eq!(format_spaces("a = 1".into(), None), Ok(None));
+  }
+
+  #[test]
+  fn formats_utf8_and_removes_byte_order_mark() {
+    let bytes = [&UTF8_BOM, "a  =  'é'".as_bytes()].concat();
+    assert_eq!(format_spaces(bytes, None), Ok(Some("a = 'é'".into())));
+  }
+
+  #[test]
+  fn removes_byte_order_mark_from_formatted_utf8() {
+    let bytes = [&UTF8_BOM, "a = 1".as_bytes()].concat();
+    assert_eq!(format_spaces(bytes, None), Ok(Some("a = 1".into())));
+  }
+
+  #[test]
+  fn keeps_utf8_byte_order_mark_when_formatting_range() {
+    // the range is of the file's bytes, which start with the mark's three bytes
+    let bytes = [&UTF8_BOM, "a  =  1\nb  =  2".as_bytes()].concat();
+    let b_start = bytes.iter().position(|byte| *byte == b'b').unwrap();
+    let expected = [&UTF8_BOM, "a  =  1\nb = 2".as_bytes()].concat();
+    assert_eq!(format_spaces(bytes.clone(), Some(b_start..bytes.len())), Ok(Some(expected.clone())));
+    // a range that's already formatted isn't a change
+    assert_eq!(format_spaces(expected.clone(), Some(b_start..expected.len())), Ok(None));
+  }
+
+  #[test]
+  fn formats_utf16_and_keeps_byte_order_mark() {
+    for big_endian in [false, true] {
+      let result = format_spaces(utf16("a  =  'é😀'", big_endian), None);
+      assert_eq!(result, Ok(Some(utf16("a = 'é😀'", big_endian))), "{big_endian}");
+      assert_eq!(format_spaces(utf16("a = 1", big_endian), None), Ok(None), "{big_endian}");
+    }
+  }
+
+  #[test]
+  fn formats_utf16_range() {
+    let bytes = utf16("a  =  1\nb  =  2", false);
+    // "b" is the ninth code unit, after the two bytes of the byte order mark
+    let b_start = 2 + 8 * 2;
+    let result = format_spaces(bytes.clone(), Some(b_start..bytes.len()));
+    assert_eq!(result, Ok(Some(utf16("a  =  1\nb = 2", false))));
+  }
+
+  #[test]
+  fn errors_formatting_other_encodings() {
+    // "é" in Latin-1
+    let err = format_spaces(b"a = '\xE9'".to_vec(), None).unwrap_err();
+    assert!(matches!(err, TestError::Decode(DecodeFileError::InvalidUtf8(_))), "{err:?}");
+  }
+
+  #[test]
+  fn gives_owned_text_unless_removing_utf8_byte_order_mark() {
+    let is_owned = |bytes: Vec<u8>, range: Option<Range<usize>>| {
+      let mut is_owned = None;
+      format_file_bytes_as_text::<DecodeFileError>(bytes, range, |text, _| {
+        is_owned = Some(matches!(text, Cow::Owned(_)));
+        Ok(None)
+      })
+      .unwrap();
+      is_owned.unwrap()
+    };
+    for (encoding, bytes) in cases("a") {
+      assert_eq!(is_owned(bytes.clone(), None), encoding != FileEncoding::Utf8Bom, "{encoding:?}");
+      assert!(is_owned(bytes.clone(), Some(0..bytes.len())), "{encoding:?}");
+    }
+  }
+
+  #[test]
+  fn returns_format_error() {
+    let result = format_file_bytes_as_text(b"a".to_vec(), None, |_, _| Err(TestError::Format));
+    assert_eq!(result, Err(TestError::Format));
+  }
+
+  #[derive(Debug, PartialEq)]
+  enum TestError {
+    Decode(DecodeFileError),
+    Format,
+  }
+
+  impl From<DecodeFileError> for TestError {
+    fn from(err: DecodeFileError) -> Self {
+      TestError::Decode(err)
+    }
+  }
+
+  /// Formats with a formatter that collapses runs of spaces in the range, or in all the text.
+  fn format_spaces(bytes: Vec<u8>, range: Option<Range<usize>>) -> Result<Option<Vec<u8>>, TestError> {
+    format_file_bytes_as_text(bytes, range, |text, range| {
+      assert!(!text.starts_with('\u{FEFF}'), "the formatter shouldn't get the byte order mark");
+      let range = range.unwrap_or(0..text.len());
+      let mut formatted = text[range.clone()].to_string();
+      while formatted.contains("  ") {
+        formatted = formatted.replace("  ", " ");
+      }
+      let formatted = format!("{}{}{}", &text[..range.start], formatted, &text[range.end..]);
+      Ok(if formatted == text { None } else { Some(formatted) })
+    })
   }
 }
