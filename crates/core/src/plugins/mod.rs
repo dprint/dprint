@@ -15,6 +15,7 @@ pub use file_encoding::FileEncoding;
 pub use file_encoding::decode_file_bytes;
 #[cfg(feature = "bumpalo")]
 pub use file_encoding::decode_file_bytes_in;
+pub use file_encoding::format_file_bytes;
 #[cfg(any(feature = "process", feature = "wasm"))]
 pub use plugin_handler::*;
 #[cfg(any(feature = "process", feature = "wasm"))]
