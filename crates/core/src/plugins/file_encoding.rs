@@ -82,11 +82,11 @@ pub fn decode_file_bytes_in<'a>(bytes: &'a [u8], bump: &'a bumpalo::Bump) -> Res
 /// instead.
 ///
 /// ```
-/// use dprint_core::plugins::format_file_bytes;
+/// use dprint_core::plugins::format_file_bytes_as_text;
 /// use dprint_core::plugins::DecodeFileError;
 ///
 /// fn format(file_bytes: Vec<u8>) -> Result<Option<Vec<u8>>, DecodeFileError> {
-///   format_file_bytes(file_bytes, None, |text, _range| {
+///   format_file_bytes_as_text(file_bytes, None, |text, _range| {
 ///     let formatted = text.trim_end().to_string() + "\n";
 ///     Ok(if formatted == text { None } else { Some(formatted) })
 ///   })
@@ -98,7 +98,7 @@ pub fn decode_file_bytes_in<'a>(bytes: &'a [u8], bump: &'a bumpalo::Bump) -> Res
 /// let bytes = vec![0xFF, 0xFE, b'a', 0, b' ', 0];
 /// assert_eq!(format(bytes).unwrap(), Some(vec![0xFF, 0xFE, b'a', 0, b'\n', 0]));
 /// ```
-pub fn format_file_bytes<E: From<DecodeFileError>>(
+pub fn format_file_bytes_as_text<E: From<DecodeFileError>>(
   bytes: Vec<u8>,
   range: Option<Range<usize>>,
   format: impl FnOnce(Cow<'_, str>, Option<Range<usize>>) -> Result<Option<String>, E>,
@@ -669,7 +669,7 @@ mod test {
   fn gives_owned_text_unless_removing_utf8_byte_order_mark() {
     let is_owned = |bytes: Vec<u8>, range: Option<Range<usize>>| {
       let mut is_owned = None;
-      format_file_bytes::<DecodeFileError>(bytes, range, |text, _| {
+      format_file_bytes_as_text::<DecodeFileError>(bytes, range, |text, _| {
         is_owned = Some(matches!(text, Cow::Owned(_)));
         Ok(None)
       })
@@ -684,7 +684,7 @@ mod test {
 
   #[test]
   fn returns_format_error() {
-    let result = format_file_bytes(b"a".to_vec(), None, |_, _| Err(TestError::Format));
+    let result = format_file_bytes_as_text(b"a".to_vec(), None, |_, _| Err(TestError::Format));
     assert_eq!(result, Err(TestError::Format));
   }
 
@@ -702,7 +702,7 @@ mod test {
 
   /// Formats with a formatter that collapses runs of spaces in the range, or in all the text.
   fn format_spaces(bytes: Vec<u8>, range: Option<Range<usize>>) -> Result<Option<Vec<u8>>, TestError> {
-    format_file_bytes(bytes, range, |text, range| {
+    format_file_bytes_as_text(bytes, range, |text, range| {
       assert!(!text.starts_with('\u{FEFF}'), "the formatter shouldn't get the byte order mark");
       let range = range.unwrap_or(0..text.len());
       let mut formatted = text[range.clone()].to_string();
