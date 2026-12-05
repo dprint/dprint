@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
 
@@ -70,6 +71,10 @@ pub fn decode_file_bytes_in<'a>(bytes: &'a [u8], bump: &'a bumpalo::Bump) -> Res
 /// formatting a range, the range of the text from [`FileEncoding::text_range`]. It returns the
 /// formatted text, or `None` when the text didn't change.
 ///
+/// The text is owned, so a formatter that needs a `String` gets it with [`Cow::into_owned`]
+/// without copying, except when it's borrowed to remove a UTF-8 byte order mark from a file
+/// that's already formatted.
+///
 /// Formatting the whole file removes a UTF-8 byte order mark, even when the text is already
 /// formatted. Formatting a range keeps it, since only the range changes. UTF-16 always keeps its
 /// byte order mark, since the file couldn't be decoded as UTF-16 again without it. A plugin that
@@ -96,16 +101,16 @@ pub fn decode_file_bytes_in<'a>(bytes: &'a [u8], bump: &'a bumpalo::Bump) -> Res
 pub fn format_file_bytes<E: From<DecodeFileError>>(
   bytes: Vec<u8>,
   range: Option<Range<usize>>,
-  format: impl FnOnce(String, Option<Range<usize>>) -> Result<Option<String>, E>,
+  format: impl FnOnce(Cow<'_, str>, Option<Range<usize>>) -> Result<Option<String>, E>,
 ) -> Result<Option<Vec<u8>>, E> {
   let (text, encoding) = decode_file_bytes(bytes)?;
   let range = range.map(|range| encoding.text_range(&text, range));
   if range.is_none() && encoding == FileEncoding::Utf8Bom {
-    // the text is kept for removing the mark from a file that's already formatted
-    let formatted = format(text.clone(), None)?;
+    // the text is borrowed so it's kept for removing the mark from a file that's already formatted
+    let formatted = format(Cow::Borrowed(&text), None)?;
     return Ok(Some(FileEncoding::Utf8.encode(formatted.unwrap_or(text))));
   }
-  let formatted = format(text, range)?;
+  let formatted = format(Cow::Owned(text), range)?;
   Ok(formatted.map(|text| encoding.encode(text)))
 }
 
@@ -658,6 +663,23 @@ mod test {
     // "é" in Latin-1
     let err = format_spaces(b"a = '\xE9'".to_vec(), None).unwrap_err();
     assert!(matches!(err, TestError::Decode(DecodeFileError::InvalidUtf8(_))), "{err:?}");
+  }
+
+  #[test]
+  fn gives_owned_text_unless_removing_utf8_byte_order_mark() {
+    let is_owned = |bytes: Vec<u8>, range: Option<Range<usize>>| {
+      let mut is_owned = None;
+      format_file_bytes::<DecodeFileError>(bytes, range, |text, _| {
+        is_owned = Some(matches!(text, Cow::Owned(_)));
+        Ok(None)
+      })
+      .unwrap();
+      is_owned.unwrap()
+    };
+    for (encoding, bytes) in cases("a") {
+      assert_eq!(is_owned(bytes.clone(), None), encoding != FileEncoding::Utf8Bom, "{encoding:?}");
+      assert!(is_owned(bytes.clone(), Some(0..bytes.len())), "{encoding:?}");
+    }
   }
 
   #[test]
