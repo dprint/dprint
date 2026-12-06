@@ -16,6 +16,7 @@ use crate::plugins::RawFormatConfig;
 use crate::plugins::SyncFormatRequest;
 use crate::plugins::SyncHostFormatRequest;
 use crate::plugins::SyncPluginHandler;
+use crate::plugins::error_to_string;
 
 use super::JsonResponse;
 
@@ -116,7 +117,7 @@ impl<TPlugin: SyncPluginHandler<TConfiguration>, TConfiguration: Clone + serde::
         1 // change
       }
       Err(err) => {
-        *self.error_text.borrow_mut() = Some(err.to_string());
+        *self.error_text.borrow_mut() = Some(error_to_string(&err));
         2 // error
       }
     }
@@ -179,7 +180,7 @@ impl<TPlugin: SyncPluginHandler<TConfiguration>, TConfiguration: Clone + serde::
     let bytes = self.take_shared_bytes();
     let response = match self.try_check_config_updates(&bytes) {
       Ok(value) => JsonResponse::Ok(value),
-      Err(err) => JsonResponse::Err(err.to_string()),
+      Err(err) => JsonResponse::Err(error_to_string(&err)),
     };
     self.set_shared_bytes(serde_json::to_vec(&response).unwrap())
   }
