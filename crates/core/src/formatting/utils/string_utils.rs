@@ -40,6 +40,12 @@ fn get_line_end_byte_pos(text: &str, pos: usize) -> usize {
 }
 
 pub fn format_diagnostic(range: Option<(usize, usize)>, message: &str, file_text: &str) -> String {
+  // the range comes from a plugin and may be outside the text, not on a char
+  // boundary, or reversed, which would panic when slicing the text
+  let range = range.map(|(start, end)| {
+    let start = floor_char_boundary(file_text, start);
+    (start, floor_char_boundary(file_text, end).max(start))
+  });
   let mut result = String::new();
   if let Some((error_start, _)) = range {
     let line_number = get_line_number_of_pos(file_text, error_start);
@@ -57,6 +63,15 @@ pub fn format_diagnostic(range: Option<(usize, usize)>, message: &str, file_text
     result.push_str(&code);
   }
   result
+}
+
+/// Gets the closest position at or before the byte position that's on a char boundary.
+fn floor_char_boundary(text: &str, pos: usize) -> usize {
+  let mut pos = pos.min(text.len());
+  while !text.is_char_boundary(pos) {
+    pos -= 1;
+  }
+  pos
 }
 
 fn get_range_text_highlight(file_text: &str, byte_range: (usize, usize)) -> String {
@@ -247,5 +262,42 @@ mod tests {
     let semi_colon_index = text.find(';').unwrap();
     let message = get_range_text_highlight(text, (semi_colon_index, semi_colon_index + 1));
     assert_eq!(message, concat!("test ≥ ; test\n", "       ~",));
+  }
+
+  // format_diagnostic
+
+  #[test]
+  fn should_format_diagnostic_with_range_outside_text() {
+    let text = "a ≥ b";
+    let message = format_diagnostic(Some((3, 4)), "Error.", text);
+    // within the multi-byte char, so moved to its start
+    assert_eq!(
+      message,
+      "Line 1, column 3: Error.
+
+  a ≥ b"
+    );
+    let message = format_diagnostic(Some((4, 100)), "Error.", text);
+    assert_eq!(
+      message,
+      "Line 1, column 3: Error.
+
+  a ≥ b
+    ~~~"
+    );
+    let message = format_diagnostic(Some((100, 200)), "Error.", text);
+    assert_eq!(
+      message,
+      "Line 1, column 6: Error.
+
+  a ≥ b"
+    );
+    let message = format_diagnostic(Some((4, 2)), "Error.", text);
+    assert_eq!(
+      message,
+      "Line 1, column 3: Error.
+
+  a ≥ b"
+    );
   }
 }
