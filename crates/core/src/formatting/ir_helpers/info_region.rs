@@ -177,8 +177,11 @@ impl<'a> InfoRegion<'a> {
     actions::action(arena, "infoRegionEnd", move |context| {
       if let Some(start) = state.last_start.get()
         && context.writer_info.line_number == start.line_number
+        // the column at the start of a line is where the indentation would end, which
+        // can be past the end of the line (ex. when the indentation is finished or ignored)
+        && let Some(width) = context.writer_info.column_number.checked_sub(start.column_number)
       {
-        state.single_line_width.set(Some(context.writer_info.column_number - start.column_number));
+        state.single_line_width.set(Some(width));
       }
     })
   }
@@ -305,6 +308,26 @@ mod test {
       items
     });
     assert_eq!(text, "L");
+  }
+
+  #[test]
+  fn ends_before_the_column_it_started_at_on_the_same_line() {
+    // the region starts at the start of an indented line, where the column is past the
+    // indentation, and the indentation is ignored for what's written in it
+    let text = format_for_test(|arena| {
+      let region = InfoRegion::new(arena);
+      let mut items = PrintItems::new(arena);
+      items.push_signal(Signal::StartIndent);
+      items.push_signal(Signal::NewLine);
+      items.extend(region.gen_start(arena));
+      items.push_signal(Signal::StartIgnoringIndent);
+      items.push_str_runtime_width_computed("a");
+      items.push_signal(Signal::FinishIgnoringIndent);
+      items.extend(region.gen_end(arena));
+      items.push_signal(Signal::FinishIndent);
+      items
+    });
+    assert_eq!(text, "\na");
   }
 
   fn format_for_test(get_print_items: impl for<'a> FnOnce(&'a Arena) -> PrintItems<'a>) -> String {
