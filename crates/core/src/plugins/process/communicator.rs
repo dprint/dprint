@@ -108,6 +108,8 @@ enum CommunicatorError {
   UnknownMessageKind(u32),
   #[error("Could not find host format callback for message id: {0}")]
   HostFormatCallbackNotFound(u32),
+  #[error("Could not deserialize the host format override config.")]
+  DeserializeHostFormatOverrideConfig(#[source] serde_json::Error),
 }
 
 impl From<CommunicatorError> for FormatError {
@@ -580,10 +582,11 @@ fn handle_stdout_message(message: ProcessPluginMessage, context: &Rc<Context>) -
       None => {}
     },
     MessageBody::CancelFormat(message_id) => {
+      // this is the id of a host format message from the plugin, so don't remove
+      // from the host format callbacks, which are by the ids of the format requests
       if let Some(token) = context.format_request_tokens.take(message_id) {
         token.cancel();
       }
-      context.host_format_callbacks.take(message_id);
       // do not clear from context.messages here because the cancellation will do that
     }
     MessageBody::HostFormat(body) => {
@@ -650,6 +653,12 @@ async fn host_format(context: Rc<Context>, message_id: u32, body: HostFormatMess
   let Some(callback) = context.host_format_callbacks.get_cloned(body.original_message_id) else {
     return FormatResult::Err(CommunicatorError::HostFormatCallbackNotFound(body.original_message_id).into());
   };
+  // empty is no override config, the same as for a format request
+  let override_config = if body.override_config.is_empty() {
+    Default::default()
+  } else {
+    serde_json::from_slice(&body.override_config).map_err(CommunicatorError::DeserializeHostFormatOverrideConfig)?
+  };
 
   let token = Arc::new(CancellationToken::new());
   let store_guard = context.format_request_tokens.store_with_guard(message_id, token.clone());
@@ -657,7 +666,7 @@ async fn host_format(context: Rc<Context>, message_id: u32, body: HostFormatMess
     file_path: body.file_path,
     file_bytes: body.file_text,
     range: body.range,
-    override_config: serde_json::from_slice(&body.override_config).unwrap(),
+    override_config,
     token,
   })
   .await;
@@ -709,10 +718,12 @@ impl Drop for ProcessJob {
   }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod test {
   use super::*;
+  use crate::async_runtime::FutureExt;
 
+  #[cfg(unix)]
   #[test]
   fn start_process_error_missing_loader() {
     let dir = std::env::temp_dir().join(format!("dprint-core-missing-loader-{}", std::process::id()));
@@ -746,5 +757,67 @@ mod test {
     assert!(matches!(err, CommunicatorError::StartProcess { .. }), "{err}");
 
     std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[tokio::test]
+  async fn keeps_host_format_callback_when_host_format_cancelled() {
+    let context = create_test_context();
+    let callback: HostFormatCallback = Rc::new(|_| async { Ok(None) }.boxed_local());
+    context.host_format_callbacks.store(1, callback);
+    // the plugin cancelling its host format message that has the same id as the
+    // host's format request
+    handle_stdout_message(
+      ProcessPluginMessage {
+        id: 5,
+        body: MessageBody::CancelFormat(1),
+      },
+      &context,
+    )
+    .unwrap();
+    assert!(context.host_format_callbacks.get_cloned(1).is_some());
+  }
+
+  #[tokio::test]
+  async fn host_format_override_config() {
+    let context = create_test_context();
+    let callback: HostFormatCallback = Rc::new(|request| {
+      async move {
+        let text = serde_json::to_string(&request.override_config).unwrap();
+        Ok(Some(text.into_bytes()))
+      }
+      .boxed_local()
+    });
+    context.host_format_callbacks.store(1, callback);
+    let host_format_with_override_config = |override_config: &[u8]| {
+      host_format(
+        context.clone(),
+        2,
+        HostFormatMessageBody {
+          original_message_id: 1,
+          file_path: PathBuf::from("file.txt"),
+          range: None,
+          override_config: override_config.to_vec(),
+          file_text: Vec::new(),
+        },
+      )
+    };
+
+    let result = host_format_with_override_config(br#"{"a":1}"#).await.unwrap();
+    assert_eq!(result.unwrap(), br#"{"a":1}"#);
+    let result = host_format_with_override_config(b"").await.unwrap();
+    assert_eq!(result.unwrap(), b"{}");
+    let err = host_format_with_override_config(b"{").await.unwrap_err();
+    assert_eq!(err.to_string(), "Could not deserialize the host format override config.");
+  }
+
+  fn create_test_context() -> Rc<Context> {
+    Rc::new(Context {
+      stdin_writer: SingleThreadMessageWriter::for_stdin(MessageWriter::new(std::io::sink())),
+      shutdown_flag: Default::default(),
+      id_generator: Default::default(),
+      messages: Default::default(),
+      format_request_tokens: Default::default(),
+      host_format_callbacks: Default::default(),
+    })
   }
 }
