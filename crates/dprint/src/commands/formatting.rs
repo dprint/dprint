@@ -5583,20 +5583,19 @@ text2"
       }
     };
     // the plugins hash, the number of file stats when they're used (none because the
-    // files are too new), and then the file hashes, each 8 bytes
-    let read_file_hashes = |bytes: &[u8]| -> Vec<u64> {
+    // files are too new), and then the hashes of each formatted file's path and
+    // contents, each 8 bytes
+    let count_formatted_files = |bytes: &[u8]| -> usize {
       assert_eq!(bytes.len() % 8, 0);
-      bytes[if should_use_file_stats(IncrementalMode::Auto, &environment) { 16 } else { 8 }..]
-        .chunks_exact(8)
-        .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
-        .collect()
+      let start = if should_use_file_stats(IncrementalMode::Auto, &environment) { 16 } else { 8 };
+      (bytes.len() - start) / 16
     };
     let skipped_msg = "Incremental file unchanged. Skipping write.";
 
     run_test_cli(vec!["fmt", "--log-level=debug"], &environment).unwrap();
     assert!(!environment.take_stderr_messages().iter().any(|msg| msg.contains(skipped_msg)));
     let first_bytes = read_incremental_file();
-    assert_eq!(read_file_hashes(&first_bytes).len(), 3);
+    assert_eq!(count_formatted_files(&first_bytes), 3);
 
     // nothing changed, so the file is not rewritten and its bytes stay the same
     for _ in 0..3 {
@@ -5613,37 +5612,36 @@ text2"
     assert!(environment.take_stderr_messages().iter().any(|msg| msg.contains(skipped_msg)));
     assert_eq!(read_incremental_file(), first_bytes);
 
-    // a file changed in a partial run, so the file is rewritten with the new
-    // hash merged into the existing ones (the old hash of the changed file is
-    // kept until a full run prunes it)
+    // a file changed in a partial run, so the file is rewritten with the changed
+    // file's entry replaced and the others kept, rather than growing
     environment.write_file("/file1.txt", "asdf").unwrap();
     environment.clear_logs();
     run_test_cli(vec!["fmt", "--log-level=debug", "/file1.txt"], &environment).unwrap();
     assert!(!environment.take_stderr_messages().iter().any(|msg| msg.contains(skipped_msg)));
-    assert_eq!(read_file_hashes(&read_incremental_file()).len(), 4);
+    assert_eq!(count_formatted_files(&read_incremental_file()), 3);
 
-    // a full run that learns nothing new doesn't prune yet
+    // a full run that learns nothing new isn't written
     environment.clear_logs();
     run_test_cli(vec!["fmt", "--log-level=debug"], &environment).unwrap();
     assert!(environment.take_stderr_messages().iter().any(|msg| msg.contains(skipped_msg)));
-    assert_eq!(read_file_hashes(&read_incremental_file()).len(), 4);
 
     // running from a sub directory only covers that directory, so it's a
-    // partial run and merges too
+    // partial run that keeps the entries of the other files
     environment.write_file("/subdir/file3.txt", "asdf3").unwrap();
     environment.set_cwd("/subdir");
     environment.clear_logs();
     run_test_cli(vec!["fmt", "--log-level=debug"], &environment).unwrap();
     assert!(!environment.take_stderr_messages().iter().any(|msg| msg.contains(skipped_msg)));
-    assert_eq!(read_file_hashes(&read_incremental_file()).len(), 5);
+    assert_eq!(count_formatted_files(&read_incremental_file()), 3);
     environment.set_cwd("/");
 
-    // a full run with a change writes only the hashes it saw, pruning the stale one
+    // a full run with a change writes only the files it saw, pruning a deleted one
     environment.write_file("/file2.txt", "asdf2").unwrap();
+    environment.remove_file("/subdir/file3.txt").unwrap();
     environment.clear_logs();
     run_test_cli(vec!["fmt", "--log-level=debug"], &environment).unwrap();
     assert!(!environment.take_stderr_messages().iter().any(|msg| msg.contains(skipped_msg)));
-    assert_eq!(read_file_hashes(&read_incremental_file()).len(), 3);
+    assert_eq!(count_formatted_files(&read_incremental_file()), 2);
     environment.clear_logs();
   }
 
@@ -5733,7 +5731,7 @@ text2"
 
     run_test_cli(vec!["check"], &environment).unwrap();
     let file_name = incremental_file_name();
-    assert!(file_name.ends_with("-v1"), "{}", file_name);
+    assert!(file_name.ends_with("-v2"), "{}", file_name);
 
     // the next run uses the same file
     environment.clear_logs();
@@ -5745,9 +5743,9 @@ text2"
 
   #[test]
   fn should_use_specified_incremental_mode() {
-    const CONTENT: &[&str] = &["-v1"];
+    const CONTENT: &[&str] = &["-v2"];
     // not every version of Windows has what's necessary
-    let metadata: &[&str] = if crate::utils::has_fast_file_stat() { &["-v1-stats"] } else { &["-v1"] };
+    let metadata: &[&str] = if crate::utils::has_fast_file_stat() { &["-v2-stats"] } else { &["-v2"] };
     let config_texts = ["", r#""incremental": "content","#, r#""incremental": "metadata","#, r#""incremental": false,"#];
     // for each of the config texts
     let default = if cfg!(target_os = "macos") { metadata } else { CONTENT };
@@ -8500,7 +8498,7 @@ text_formatted"
 
   fn get_node_modules_incremental_file_path(environment: &TestEnvironment, node_modules_parent_dir: &str, relative_path: &str) -> String {
     format!(
-      "{}/node_modules/.cache/dprint/incremental-{}-v1{}",
+      "{}/node_modules/.cache/dprint/incremental-{}-v2{}",
       node_modules_parent_dir.trim_end_matches('/'),
       crate::utils::get_bytes_hash(relative_path.as_bytes()),
       if should_use_file_stats(IncrementalMode::Auto, environment) {
