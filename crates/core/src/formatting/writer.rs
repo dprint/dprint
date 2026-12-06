@@ -447,7 +447,7 @@ impl<'a> Writer<'a> {
     self.state.previous_aligns.is_some()
   }
 
-  #[cfg(debug_assertions)]
+  #[cfg(any(debug_assertions, test))]
   pub fn is_conditionally_indenting(&self) -> bool {
     self.state.conditional_indents.len > 0 || self.state.conditional_indents.spilled.is_some()
   }
