@@ -12,7 +12,11 @@ pub struct WriterState<'a> {
   last_line_indent_level: u8,
   indent_level: u8,
   /// The indents past the maximum indent level, which don't add more indentation.
-  overflowed_indent_count: u32,
+  ///
+  /// A `u16` so it fits in the padding beside the `u8` fields. This state is copied
+  /// whenever the printer saves where it is, and a `u32` made formatting about 3%
+  /// slower by growing it.
+  overflowed_indent_count: u16,
   /// The columns of spaces after the indentation that the line started with.
   last_line_align_columns: u32,
   /// The columns of spaces written after the indentation.
@@ -54,7 +58,7 @@ struct PreviousAlign<'a> {
 /// The indentation from before a section that resets the indentation.
 struct PreviousResetIndent<'a> {
   indent_level: u8,
-  overflowed_indent_count: u32,
+  overflowed_indent_count: u16,
   indent_queue_count: u8,
   align_columns: u32,
   previous_aligns: Option<&'a PreviousAlign<'a>>,
@@ -108,7 +112,8 @@ impl WriterState<'_> {
   fn add_indent_levels(&mut self, count: u32) -> u8 {
     let total = self.indent_level as u32 + count;
     let new_level = total.min(u8::MAX as u32);
-    self.overflowed_indent_count += total - new_level;
+    // nothing is nested over 65,000 levels deep before the stack overflows
+    self.overflowed_indent_count = self.overflowed_indent_count.saturating_add((total - new_level) as u16);
     new_level as u8
   }
 }
