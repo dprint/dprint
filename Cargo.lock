@@ -936,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "dprint-core"
-version = "0.80.7"
+version = "0.80.8"
 dependencies = [
  "async-trait",
  "bumpalo",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "dprint-development"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "console",
  "file_test_runner",
