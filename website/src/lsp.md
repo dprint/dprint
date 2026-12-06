@@ -61,7 +61,7 @@ The same goes for downloading through a proxy that an `.npmrc` file other than y
 The server doesn't use a single configuration file for a workspace. On each request it resolves the configuration file for the file being formatted:
 
 1. The closest `dprint.json`, `dprint.jsonc`, `.dprint.json`, or `.dprint.jsonc` in the file's directory or its ancestor directories is used, or a `.config/dprint.json` or `.config/dprint.jsonc` in one of those directories when it has none of these. A `.config` directory is searched as part of its parent directory, except the one in the home directory.
-2. When that configuration file specifies [`"inherit": true`](/config#directory-specific-configuration), it's merged with the next configuration file found in its ancestor directories, the same as the CLI does. That one may also inherit. It's an error when there's no configuration file in an ancestor directory to inherit from. The global configuration file is never inherited from and may not specify `"inherit": true` itself.
+2. When that configuration file specifies [`"inherit": true`](/config#directory-specific-configuration), it's merged with the next configuration file found in its ancestor directories, the same as the CLI does. That one may also inherit. When there's no configuration file in an ancestor directory to inherit from, the configuration file is used on its own and a warning is logged. The global configuration file is never inherited from and may not specify `"inherit": true` itself.
 3. When no configuration file is found in an ancestor directory, the [global configuration file](/global-config) is used when one exists and the server is set to [use it](#global-configuration).
 4. Otherwise the file is not formatted and you're [notified](#no-configuration-file-notification) the first time that happens in a session.
 
@@ -120,7 +120,7 @@ Not selecting an action (ex. closing the message) doesn't run them either, and y
 
 Nothing is formatted with the configuration file until they're allowed, not even by its Wasm plugins, because formatting only some files or formatting them with other plugins would format differently than the CLI. The next format uses them once they're allowed. In a client that can't show the actions of a message, the message says that they're not allowed instead.
 
-Running dprint with the configuration file is the same as choosing to run its process plugins, so `dprint fmt`, `dprint check`, `dprint install`, `dprint config update`, `dprint config add`, `dprint init`, and the commands that output what the plugins do (ex. `dprint output-resolved-config`) allow them too, which is the same as `Allow` (except in CI, where the `CI` environment variable is `true` or `1`). Run one of them in the directory of the configuration file to allow them in a client that can't ask or after denying them:
+Running dprint with the configuration file is the same as choosing to run its process plugins, so `dprint fmt`, `dprint check`, `dprint install`, `dprint config update`, `dprint config add`, `dprint init`, and the commands that output what the plugins do (ex. `dprint resolved-config`) allow them too, which is the same as `Allow` (except in CI, where the `CI` environment variable is `true` or `1`). Run one of them in the directory of the configuration file to allow them in a client that can't ask or after denying them:
 
 ```sh
 dprint install
@@ -189,7 +189,9 @@ The following is logged to the client with `window/logMessage`, which most edito
 Some things are only written to the server's stderr, which is where the server's other logging goes:
 
 - `Path did not have a dprint config file: <path>` when no configuration file was resolved for a file.
-- `[DEBUG] Excluded file: <path>` when the file isn't matched by the configuration's `includes` or is matched by its `excludes` or a `.gitignore` file. A file that no plugin handles isn't logged this way. It shows up as a format request with an empty list of plugins. These and the timing of each format request are only logged with `dprint lsp --log-level=debug`.
+- The timing of each format request (`Received format request for <uri>` and `Finished format request for <uri> in <ms>ms`), which is only logged with `dprint lsp --log-level=debug`.
+
+A file that's excluded (not matched by the configuration's `includes`, or matched by its `excludes` or a `.gitignore` file) or that no plugin handles isn't logged. The server responds with no edits.
 
 When a file isn't being formatted in the editor, check that `dprint fmt` formats it from the command line and see [diagnostic commands and flags](/cli#diagnostic-commands-and-flags).
 

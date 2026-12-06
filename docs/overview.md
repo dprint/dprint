@@ -53,7 +53,7 @@ Conditions have three main properties:
 
 #### Condition Resolver
 
-A condition resolver is a `ConditionResolver` (`Rc<dyn Fn(&mut ConditionResolverContext) -> Option<bool>>`). Returning `None` means the condition can't be resolved yet, which is treated as _false_.
+A condition resolver is a `ConditionResolver`, which is `Copy`. Create one from a function with `arena.alloc_resolver(|context| ...)` (the function must be `Copy`), or use a built-in one from the `condition_resolvers` module or `ConditionReference::create_resolver`. Returning `None` means the condition can't be resolved yet, which is treated as _false_.
 
 Conditions are usually resolved by looking at the value of a resolved info, another condition (see `Condition::create_reference()`), the current writer position (`context.writer_info`), or based on the original AST node.
 
@@ -142,7 +142,7 @@ The printer never checks the contents of the provided strings—it only looks at
 1. Never use a tab in a string. Instead, use `Signal::Tab` (see _Signals_ above). Tabs increase the column width based on the indent width and need to be treated differently.
 2. Never use a newline in a string. Instead use `Signal::NewLine`.
 
-Strings that include newlines or tabs should be broken up when generating the IR (ex. template literals in JavaScript may contain those characters). The `ir_helpers::gen_from_string(text)` and `ir_helpers::gen_from_raw_string(text)` (ignores indentation) helpers do this.
+Strings that include newlines or tabs should be broken up when generating the IR (ex. template literals in JavaScript may contain those characters). The `ir_helpers::gen_from_string(arena, text)` and `ir_helpers::gen_from_raw_string(arena, text)` (ignores indentation) helpers do this.
 
 The printer will enforce these rules in debug builds.
 
