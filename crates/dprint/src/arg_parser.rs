@@ -689,7 +689,7 @@ fn inner_parse_args<TStdInReader: StdInReader>(
         list_different: matches.get_flag("list-different"),
         json,
         diff_format: parse_diff_format(matches, if json { DiffFormat::Unified } else { DiffFormat::Pretty }),
-        allow_no_files: matches.get_flag("allow-no-files"),
+        allow_no_files: matches.get_flag("staged") || matches.get_flag("dirty") || matches.get_flag("allow-no-files"),
         fail_fast,
       })
     }
@@ -1963,6 +1963,19 @@ mod test {
     let fmt_cmd = parse_fmt_sub_command(vec!["fmt", "--dirty"]).unwrap();
     assert_eq!(fmt_cmd.only_dirty, true);
     assert_eq!(fmt_cmd.allow_no_files, true);
+    let fmt_cmd = parse_fmt_sub_command(vec!["fmt"]).unwrap();
+    assert_eq!(fmt_cmd.allow_no_files, false);
+
+    let check_cmd = parse_check_sub_command(vec!["check", "--staged"]).unwrap();
+    assert_eq!(check_cmd.only_staged, true);
+    assert_eq!(check_cmd.allow_no_files, true);
+    let check_cmd = parse_check_sub_command(vec!["check", "--dirty"]).unwrap();
+    assert_eq!(check_cmd.only_dirty, true);
+    assert_eq!(check_cmd.allow_no_files, true);
+    let check_cmd = parse_check_sub_command(vec!["check"]).unwrap();
+    assert_eq!(check_cmd.allow_no_files, false);
+    let check_cmd = parse_check_sub_command(vec!["check", "--allow-no-files"]).unwrap();
+    assert_eq!(check_cmd.allow_no_files, true);
   }
 
   #[test]
