@@ -310,28 +310,12 @@ pub fn gen_js_like_comment_block<'a>(arena: &'a Arena, text: &'a str) -> PrintIt
 
 /// Gets if the provided text has the provided searching text in it (ex. "dprint-ignore").
 pub fn text_has_dprint_ignore(text: &str, searching_text: &str) -> bool {
-  let pos = text.find(searching_text);
-  if let Some(pos) = pos {
-    let end = pos + searching_text.len();
-    if pos > 0 && is_alpha_numeric_at_pos(text, pos - 1) {
-      return false;
-    }
-    if is_alpha_numeric_at_pos(text, end) {
-      return false;
-    }
-    return true;
-  } else {
-    return false;
-  }
-
-  fn is_alpha_numeric_at_pos(text: &str, pos: usize) -> bool {
-    if let Some(chars_after) = text.get(pos..)
-      && let Some(char_after) = chars_after.chars().next()
-    {
-      return char_after.is_alphanumeric();
-    }
-    false
-  }
+  // check every occurrence because an earlier one may be part of another word
+  text.match_indices(searching_text).any(|(pos, _)| {
+    let char_before = text[..pos].chars().next_back();
+    let char_after = text[pos + searching_text.len()..].chars().next();
+    !char_before.is_some_and(char::is_alphanumeric) && !char_after.is_some_and(char::is_alphanumeric)
+  })
 }
 
 fn with_conditional_indent(start_signal: Signal, item: PrintItems<'_>) -> PrintItems<'_> {
@@ -344,4 +328,29 @@ fn with_conditional_indent(start_signal: Signal, item: PrintItems<'_>) -> PrintI
   items.extend(item);
   items.push_signal(Signal::FinishConditionalIndent);
   items
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn text_has_dprint_ignore_checks_word_boundaries() {
+    assert!(text_has_dprint_ignore("dprint-ignore", "dprint-ignore"));
+    assert!(text_has_dprint_ignore("// dprint-ignore: reason", "dprint-ignore"));
+    assert!(!text_has_dprint_ignore("adprint-ignore", "dprint-ignore"));
+    assert!(!text_has_dprint_ignore("dprint-ignorea", "dprint-ignore"));
+    assert!(!text_has_dprint_ignore("other", "dprint-ignore"));
+  }
+
+  #[test]
+  fn text_has_dprint_ignore_non_ascii_char_before() {
+    assert!(!text_has_dprint_ignore("cafédprint-ignore", "dprint-ignore"));
+    assert!(text_has_dprint_ignore("café dprint-ignore", "dprint-ignore"));
+  }
+
+  #[test]
+  fn text_has_dprint_ignore_later_occurrence() {
+    assert!(text_has_dprint_ignore("adprint-ignore dprint-ignore", "dprint-ignore"));
+  }
 }
