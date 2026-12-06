@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "dprint"
-version = "0.66.1"
+version = "0.66.2"
 dependencies = [
  "base64 0.22.1",
  "boxed_error",
