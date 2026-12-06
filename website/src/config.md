@@ -282,7 +282,7 @@ Files that are gitignored will be excluded by default, but you can "un-exclude" 
 }
 ```
 
-Alternatively, you can disable all `.gitignore` handling with the `--no-gitignore` CLI flag (see [CLI docs](/cli#ignoring-gitignore)).
+Alternatively, you can disable all `.gitignore` handling with the `--no-gitignore` CLI flag (see [CLI docs](/cli#ignoring-.gitignore)).
 
 ### Un-excluding `node_modules`
 
