@@ -57,11 +57,13 @@ impl LineIndex {
     let mut curr_col = 0.into();
     let mut curr_offset_u16 = 0.into();
     let mut line = 0;
-    for c in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
       let c_len = TextSize::of(c);
       curr_row += c_len;
       curr_offset_u16 += TextSize::from(c.len_utf16() as u32);
-      if c == '\n' {
+      // a lone `\r` is also a line ending in the language server protocol
+      if c == '\n' || c == '\r' && chars.peek() != Some(&'\n') {
         let line_ending_len = if was_last_cr { 2 } else { 1 };
         utf8_line_ends.push(curr_row - TextSize::from(line_ending_len));
         was_last_cr = false;
@@ -216,27 +218,32 @@ impl LineIndex {
 /// produced spurious edits that some editors mishandled, resulting in doubled
 /// or garbled newlines (see https://github.com/dprint/dprint/issues/965).
 pub fn normalize_to_source_line_endings(source: &str, formatted: String) -> String {
-  let Some(source_uses_crlf) = detect_crlf(source) else {
+  let Some(source_line_ending) = detect_line_ending(source) else {
     return formatted; // can't tell what the source uses, so leave it alone
   };
-  if Some(source_uses_crlf) == detect_crlf(&formatted) {
+  if Some(source_line_ending) == detect_line_ending(&formatted) {
     return formatted;
   }
-  if source_uses_crlf {
-    formatted.replace("\r\n", "\n").replace('\n', "\r\n")
-  } else {
-    formatted.replace("\r\n", "\n")
+  let formatted = formatted.replace("\r\n", "\n");
+  match source_line_ending {
+    "\n" => formatted,
+    line_ending => formatted.replace('\n', line_ending),
   }
 }
 
-/// Determines whether the text uses `\r\n` line endings based on the first line
-/// ending found. Returns `None` when there are no line endings.
-fn detect_crlf(text: &str) -> Option<bool> {
-  match text.find('\n') {
-    None => None,
-    Some(0) => Some(false),
-    Some(index) => Some(text.as_bytes()[index - 1] == b'\r'),
-  }
+/// Gets the line ending that the text uses based on the first one found, which is
+/// `\n`, `\r\n`, or a lone `\r` (also a line ending in the language server protocol).
+/// Returns `None` when there are no line endings.
+fn detect_line_ending(text: &str) -> Option<&'static str> {
+  let index = text.find(['\r', '\n'])?;
+  let bytes = text.as_bytes();
+  Some(if bytes[index] == b'\n' {
+    "\n"
+  } else if bytes.get(index + 1) == Some(&b'\n') {
+    "\r\n"
+  } else {
+    "\r"
+  })
 }
 
 /// An edit of a text where the offsets are UTF-16 code units of that text.
@@ -504,6 +511,20 @@ mod tests {
     assert_eq!(index.position_utf16(2.into()), lsp::Position { line: 1, character: 1 });
     assert_eq!(index.position_utf16(6.into()), lsp::Position { line: 1, character: 5 });
     assert_eq!(index.position_utf16(7.into()), lsp::Position { line: 2, character: 0 });
+
+    // a lone CR is a line ending, the same as LF and CRLF
+    let text = "ab\rcd\r\nef\r\rg";
+    let index = LineIndex::new(text);
+    assert_eq!(index.position_utf16(2.into()), lsp::Position { line: 0, character: 2 });
+    assert_eq!(index.position_utf16(3.into()), lsp::Position { line: 1, character: 0 });
+    assert_eq!(index.position_utf16(7.into()), lsp::Position { line: 2, character: 0 });
+    assert_eq!(index.position_utf16(10.into()), lsp::Position { line: 3, character: 0 });
+    assert_eq!(index.position_utf16(11.into()), lsp::Position { line: 4, character: 0 });
+    assert_eq!(index.last_line(), 4);
+    assert_eq!(u32::from(index.offset(lsp::Position { line: 0, character: 100 })), 2);
+    assert_eq!(u32::from(index.offset(lsp::Position { line: 1, character: 100 })), 5);
+    assert_eq!(u32::from(index.offset(lsp::Position { line: 3, character: 100 })), 10);
+    assert_eq!(u32::from(index.offset(lsp::Position { line: 4, character: 0 })), 11);
   }
 
   #[test]
@@ -786,6 +807,11 @@ const C: char = \"メ メ\";
     assert_eq!(normalize_to_source_line_endings("abc", "abc\r\n".to_string()), "abc\r\n");
     // leading newline still detects the source kind
     assert_eq!(normalize_to_source_line_endings("\nabc", "\r\nabc".to_string()), "\nabc");
+    // source lone CR, formatted LF or CRLF -> formatted becomes lone CR
+    assert_eq!(normalize_to_source_line_endings("a\rb\r", "a\nb\r\nc\n".to_string()), "a\rb\rc\r");
+    assert_eq!(normalize_to_source_line_endings("a\rb\r", "a\rb\r".to_string()), "a\rb\r");
+    // a lone CR in the formatted text is kept for an LF source
+    assert_eq!(normalize_to_source_line_endings("a\nb\n", "a\r\nb\rc\r\n".to_string()), "a\nb\rc\n");
   }
 
   #[test]
