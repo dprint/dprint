@@ -48,12 +48,19 @@ impl<R> Future for JoinHandle<R> {
   }
 }
 
-/// Equivalent to [`tokio::task::spawn`], but does not require the future to be [`Send`]. Must only be
-/// used on a [`RuntimeFlavor::CurrentThread`] executor, though this is only checked when running with
-/// debug assertions.
+/// Equivalent to [`tokio::task::spawn`], but does not require the future to be [`Send`].
+///
+/// # Panics
+///
+/// Panics when not called on a [`RuntimeFlavor::CurrentThread`] executor.
 #[inline(always)]
 pub fn spawn<F: Future<Output = R> + 'static, R: 'static>(f: F) -> JoinHandle<R> {
-  debug_assert!(Handle::current().runtime_flavor() == RuntimeFlavor::CurrentThread);
+  // this must be checked in release builds too because polling a non-`Send`
+  // future on a multi-threaded runtime is undefined behavior
+  assert!(
+    Handle::current().runtime_flavor() == RuntimeFlavor::CurrentThread,
+    "dprint_core::async_runtime::spawn must be called on a current thread runtime"
+  );
   // SAFETY: we know this is a current-thread executor
   let future = unsafe { MaskFutureAsSend::new(f) };
   JoinHandle {
@@ -153,5 +160,24 @@ impl<T: FnOnce()> DropGuardAction<T> {
   /// Forget about running the finalizer on this drop guard.
   pub fn forget(&mut self) {
     self.finalizer.take();
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use std::rc::Rc;
+
+  #[tokio::test]
+  async fn spawn_runs_non_send_future_on_current_thread_runtime() {
+    let value = Rc::new(5);
+    let result = super::spawn(async move { *value }).await.unwrap();
+    assert_eq!(result, 5);
+  }
+
+  #[tokio::test(flavor = "multi_thread")]
+  #[should_panic(expected = "must be called on a current thread runtime")]
+  async fn spawn_panics_on_multi_thread_runtime() {
+    let value = Rc::new(5);
+    drop(super::spawn(async move { *value }));
   }
 }
