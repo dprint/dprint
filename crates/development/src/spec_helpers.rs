@@ -188,7 +188,8 @@ pub fn run_specs(
             let fits = result.len() >= prefix.len() + suffix.len() && result.starts_with(prefix) && result.ends_with(suffix);
             fits.then(|| range.start..result.len() - suffix.len())
           });
-          let file_text = file_text.replace(
+          let file_text = replace_in_spec_file_text(
+            &file_text,
             &with_range_markers(&spec.expected_text, spec.expected_range.as_ref()),
             &with_range_markers(&result, result_range.as_ref()),
           );
@@ -310,6 +311,16 @@ fn with_range_markers(text: &str, range: Option<&Range<usize>>) -> String {
   }
 }
 
+/// Replaces text in a spec file, whose specs were parsed with
+/// their CRLF newlines converted to LF.
+fn replace_in_spec_file_text(file_text: &str, from: &str, to: &str) -> String {
+  if file_text.contains("\r\n") {
+    file_text.replace("\r\n", "\n").replace(from, to).replace('\n', "\r\n")
+  } else {
+    file_text.replace(from, to)
+  }
+}
+
 /// Formats an error and its source chain into a single string,
 /// joining each level with `: ` (similar to the alternate `{:#}` specifier).
 fn error_to_string(err: &(dyn std::error::Error + 'static)) -> String {
@@ -325,4 +336,24 @@ fn error_to_string(err: &(dyn std::error::Error + 'static)) -> String {
     source = err.source();
   }
   result
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn replace_in_spec_file_text_lf() {
+    let file_text = "== message ==\na\n\n[expect]\nb\n";
+    assert_eq!(replace_in_spec_file_text(file_text, "b\n", "c\n"), "== message ==\na\n\n[expect]\nc\n");
+  }
+
+  #[test]
+  fn replace_in_spec_file_text_crlf() {
+    let file_text = "== message ==\r\na\r\n\r\n[expect]\r\nb\r\nb\r\n";
+    assert_eq!(
+      replace_in_spec_file_text(file_text, "b\nb\n", "c\nc\n"),
+      "== message ==\r\na\r\n\r\n[expect]\r\nc\r\nc\r\n"
+    );
+  }
 }
