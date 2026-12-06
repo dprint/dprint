@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::hash::Hasher;
 use std::path::Path;
-use std::path::PathBuf;
 use std::time::Duration;
 use std::time::SystemTime;
 
@@ -9,7 +8,6 @@ use parking_lot::Mutex;
 
 use crate::environment::Environment;
 use crate::utils::FastInsecureHasher;
-use crate::utils::get_bytes_hash;
 use crate::utils::has_fast_file_stat;
 
 use super::IncrementalMode;
@@ -69,7 +67,6 @@ pub fn should_use_file_stats(mode: IncrementalMode, environment: &impl Environme
 /// knowing a file's hash without having to open it.
 pub struct FileStats<TEnvironment: Environment> {
   environment: TEnvironment,
-  base_path: PathBuf,
   start_time: SystemTime,
   read_entries: FileStatEntries,
   /// The stats the files had before they were read this run.
@@ -78,7 +75,7 @@ pub struct FileStats<TEnvironment: Environment> {
 }
 
 pub type FileStatEntries = HashMap<PathHash, FileStatEntry>;
-type PathHash = u64;
+pub type PathHash = u64;
 type StatHash = u64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,9 +94,8 @@ pub struct FoundFile {
 }
 
 impl<TEnvironment: Environment> FileStats<TEnvironment> {
-  pub fn new(base_path: PathBuf, read_entries: FileStatEntries, environment: &TEnvironment) -> Self {
+  pub fn new(read_entries: FileStatEntries, environment: &TEnvironment) -> Self {
     Self {
-      base_path,
       start_time: environment.sys_time_now(),
       environment: environment.clone(),
       read_entries,
@@ -109,8 +105,7 @@ impl<TEnvironment: Environment> FileStats<TEnvironment> {
   }
 
   /// Stats a file, which needs to be done before the file is read.
-  pub fn find(&self, path: &Path) -> FoundFile {
-    let path_hash = self.get_path_hash(path);
+  pub fn find(&self, path: &Path, path_hash: PathHash) -> FoundFile {
     let stat_hash = self.get_stat_hash(path);
     FoundFile {
       path_hash,
@@ -140,8 +135,7 @@ impl<TEnvironment: Environment> FileStats<TEnvironment> {
   }
 
   /// Stores the hash of the contents that were read for a file.
-  pub fn set_content_hash(&self, path: &Path, content_hash: u64) {
-    let path_hash = self.get_path_hash(path);
+  pub fn set_content_hash(&self, path_hash: PathHash, content_hash: u64) {
     let stat_hash = self.found_stats.lock().remove(&path_hash);
     if let Some(stat_hash) = stat_hash {
       self.write_entries.lock().insert(path_hash, FileStatEntry { stat_hash, content_hash });
@@ -178,13 +172,6 @@ impl<TEnvironment: Environment> FileStats<TEnvironment> {
     hasher.write_u64(stat.device_id);
     Some(hasher.finish())
   }
-
-  fn get_path_hash(&self, path: &Path) -> PathHash {
-    // relative so that the stats are still found after the directory is moved, which
-    // keeps the stats of the files and could move the incremental file along with it
-    let path = path.strip_prefix(&self.base_path).unwrap_or(path);
-    get_bytes_hash(path.as_os_str().as_encoded_bytes())
-  }
 }
 
 // these use the real file system because what it does is what's relied on
@@ -195,6 +182,7 @@ mod test {
   use super::*;
   use crate::environment::RealEnvironment;
   use crate::environment::RealEnvironmentOptions;
+  use crate::incremental::incremental_file::get_relative_path_hash;
   use crate::utils::LogLevel;
 
   #[test]
@@ -322,30 +310,32 @@ mod test {
       stats.read_entries = entries;
       stats
     };
+    // the index of a path is its path hash
     let find_hashes = |entries: &FileStatEntries| {
       let stats = new_stats(entries.clone());
-      paths.iter().map(|path| stats.find(path).content_hash).collect::<Vec<_>>()
+      (0..paths.len()).map(|i| stats.find(&paths[i], i as PathHash).content_hash).collect::<Vec<_>>()
     };
-    let add_all = |stats: &FileStats<RealEnvironment>, paths: &[PathBuf]| paths.iter().for_each(|path| stats.add_found(stats.find(path)));
+    let add_all =
+      |stats: &FileStats<RealEnvironment>, indexes: std::ops::Range<usize>| indexes.for_each(|i| stats.add_found(stats.find(&paths[i], i as PathHash)));
 
     let stats = new_stats(Default::default());
-    stats.set_content_hash(&paths[0], 5); // the stats from before reading it aren't known
-    add_all(&stats, &paths);
-    stats.set_content_hash(&paths[1], 1);
-    stats.set_content_hash(&paths[2], 2);
+    stats.set_content_hash(0, 5); // the stats from before reading it aren't known
+    add_all(&stats, 0..3);
+    stats.set_content_hash(1, 1);
+    stats.set_content_hash(2, 2);
     let entries = stats.entries(false);
     assert_eq!(find_hashes(&entries), vec![None, Some(1), Some(2)]);
 
     // partial run
     let stats = new_stats(entries);
-    add_all(&stats, &paths[..1]);
-    stats.set_content_hash(&paths[0], 3);
+    add_all(&stats, 0..1);
+    stats.set_content_hash(0, 3);
     let entries = stats.entries(true);
     assert_eq!(find_hashes(&entries), vec![Some(3), Some(1), Some(2)]);
 
     // a full run only keeps what it saw
     let stats = new_stats(entries);
-    add_all(&stats, &paths[1..]);
+    add_all(&stats, 1..3);
     assert_eq!(find_hashes(&stats.entries(false)), vec![None, Some(1), Some(2)]);
   }
 
@@ -356,28 +346,31 @@ mod test {
     }
     let temp_dir = tempfile::tempdir().unwrap();
     let dirs = ["a", "b"].map(|name| temp_dir.path().join(name));
-    let new_stats = |dir: &Path, entries: FileStatEntries| {
+    let new_stats = |entries: FileStatEntries| {
       let mut stats = new_stats();
       stats.start_time += Duration::from_secs(100);
-      stats.base_path = dir.to_path_buf();
       stats.read_entries = entries;
       stats
     };
+    let find = |stats: &FileStats<RealEnvironment>, dir: &Path| {
+      let path = dir.join("file");
+      stats.find(&path, get_relative_path_hash(dir, &path))
+    };
     std::fs::create_dir(&dirs[0]).unwrap();
     std::fs::write(dirs[0].join("file"), "text").unwrap();
-    let stats = new_stats(&dirs[0], Default::default());
-    stats.add_found(stats.find(&dirs[0].join("file")));
-    stats.set_content_hash(&dirs[0].join("file"), 1);
+    let stats = new_stats(Default::default());
+    stats.add_found(find(&stats, &dirs[0]));
+    stats.set_content_hash(get_relative_path_hash(&dirs[0], &dirs[0].join("file")), 1);
 
     std::fs::rename(&dirs[0], &dirs[1]).unwrap();
-    let stats = new_stats(&dirs[1], stats.entries(false));
-    assert_eq!(stats.find(&dirs[1].join("file")).content_hash, Some(1));
+    let stats = new_stats(stats.entries(false));
+    assert_eq!(find(&stats, &dirs[1]).content_hash, Some(1));
 
     // a copy has the same relative path, but isn't the same file
     std::fs::create_dir(&dirs[0]).unwrap();
     std::fs::copy(dirs[1].join("file"), dirs[0].join("file")).unwrap();
-    let stats = new_stats(&dirs[0], stats.read_entries);
-    assert_eq!(stats.find(&dirs[0].join("file")).content_hash, None);
+    let stats = new_stats(stats.read_entries);
+    assert_eq!(find(&stats, &dirs[0]).content_hash, None);
   }
 
   fn new_stats() -> FileStats<RealEnvironment> {
@@ -388,7 +381,6 @@ mod test {
     })
     .unwrap();
     FileStats {
-      base_path: PathBuf::from("/"),
       read_entries: Default::default(),
       start_time: SystemTime::now(),
       environment,

@@ -858,6 +858,8 @@ where
   ) -> Result<CacheLookup<TEnvironment>, PluginCacheError> {
     let cache_key = self.compute_cache_key(source)?;
     let hash = entry_hash(&cache_key, &self.environment);
+    // a hit skips the checksum on purpose; it only matters when downloading
+    // (see `compute_cache_key`)
     if let Some(item) = self.cached_item(source, &hash, &cache_key, node_modules_executable) {
       return Ok(CacheLookup::Hit(item));
     }
@@ -1137,6 +1139,10 @@ where
   /// (e.g. a remote url and an npm specifier) is cached twice, by design — the
   /// flat layout trades a little duplicate disk for not needing to know a
   /// plugin's name@version before setting it up.
+  ///
+  /// The checksum is deliberately not part of the key. It only verifies the
+  /// bytes when a plugin is downloaded, and a cached entry was already verified
+  /// then, so changing or removing it doesn't need to bust the cache.
   fn compute_cache_key(&self, path_source: &PathSource) -> Result<String, PluginCacheError> {
     Ok(match path_source {
       PathSource::Remote(remote_source) => format!("remote:{}", remote_source.url.as_str()),
