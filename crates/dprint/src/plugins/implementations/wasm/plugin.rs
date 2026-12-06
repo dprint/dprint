@@ -408,12 +408,7 @@ impl<TEnvironment: Environment> InitializedPlugin for InitializedWasmPlugin<TEnv
   async fn license_text(&self) -> Result<String, FormatError> {
     self
       .with_instance(None, move |plugin_sender| {
-        async move {
-          let (tx, rx) = tokio::sync::oneshot::channel();
-          plugin_sender.send(WasmPluginMessage::LicenseText(tx)).map_err(FormatError::new)?;
-          rx.await?.map_err(FormatError::new)
-        }
-        .boxed_local()
+        async move { send_message(&plugin_sender, WasmPluginMessage::LicenseText).await?.map_err(FormatError::new) }.boxed_local()
       })
       .await
   }
@@ -423,9 +418,9 @@ impl<TEnvironment: Environment> InitializedPlugin for InitializedWasmPlugin<TEnv
       .with_instance(None, move |plugin_sender| {
         let config = config.clone();
         async move {
-          let (tx, rx) = tokio::sync::oneshot::channel();
-          plugin_sender.send(WasmPluginMessage::ResolvedConfig(config, tx)).map_err(FormatError::new)?;
-          rx.await?.map_err(FormatError::new)
+          send_message(&plugin_sender, |tx| WasmPluginMessage::ResolvedConfig(config, tx))
+            .await?
+            .map_err(FormatError::new)
         }
         .boxed_local()
       })
@@ -437,9 +432,9 @@ impl<TEnvironment: Environment> InitializedPlugin for InitializedWasmPlugin<TEnv
       .with_instance(None, move |plugin_sender| {
         let config = config.clone();
         async move {
-          let (tx, rx) = tokio::sync::oneshot::channel();
-          plugin_sender.send(WasmPluginMessage::FileMatchingInfo(config, tx)).map_err(FormatError::new)?;
-          rx.await?.map_err(FormatError::new)
+          send_message(&plugin_sender, |tx| WasmPluginMessage::FileMatchingInfo(config, tx))
+            .await?
+            .map_err(FormatError::new)
         }
         .boxed_local()
       })
@@ -451,9 +446,9 @@ impl<TEnvironment: Environment> InitializedPlugin for InitializedWasmPlugin<TEnv
       .with_instance(None, move |plugin_sender| {
         let config = config.clone();
         async move {
-          let (tx, rx) = tokio::sync::oneshot::channel();
-          plugin_sender.send(WasmPluginMessage::ConfigDiagnostics(config, tx)).map_err(FormatError::new)?;
-          rx.await?.map_err(FormatError::new)
+          send_message(&plugin_sender, |tx| WasmPluginMessage::ConfigDiagnostics(config, tx))
+            .await?
+            .map_err(FormatError::new)
         }
         .boxed_local()
       })
@@ -466,11 +461,9 @@ impl<TEnvironment: Environment> InitializedPlugin for InitializedWasmPlugin<TEnv
       .with_instance(None, move |plugin_sender| {
         let message = message.clone();
         async move {
-          let (tx, rx) = tokio::sync::oneshot::channel();
-          plugin_sender
-            .send(WasmPluginMessage::CheckConfigUpdates(message, tx))
-            .map_err(FormatError::new)?;
-          rx.await?.map_err(FormatError::new)
+          send_message(&plugin_sender, |tx| WasmPluginMessage::CheckConfigUpdates(message, tx))
+            .await?
+            .map_err(FormatError::new)
         }
         .boxed_local()
       })
@@ -495,12 +488,7 @@ impl<TEnvironment: Environment> InitializedPlugin for InitializedWasmPlugin<TEnv
     self
       .with_instance(Some(instance_state), move |plugin_sender| {
         let message = message.clone();
-        async move {
-          let (tx, rx) = tokio::sync::oneshot::channel();
-          plugin_sender.send(WasmPluginMessage::FormatRequest(message, tx)).map_err(FormatError::new)?;
-          rx.await?
-        }
-        .boxed_local()
+        async move { send_message(&plugin_sender, |tx| WasmPluginMessage::FormatRequest(message, tx)).await? }.boxed_local()
       })
       .await
   }
@@ -525,12 +513,7 @@ impl<TEnvironment: Environment> InitializedPlugin for InitializedWasmPlugin<TEnv
     self
       .with_instance(Some(instance_state), move |plugin_sender| {
         let message = message.clone();
-        async move {
-          let (tx, rx) = tokio::sync::oneshot::channel();
-          plugin_sender.send(WasmPluginMessage::RunJob(message, tx)).map_err(FormatError::new)?;
-          rx.await?
-        }
-        .boxed_local()
+        async move { send_message(&plugin_sender, |tx| WasmPluginMessage::RunJob(message, tx)).await? }.boxed_local()
       })
       .await
   }
@@ -540,8 +523,71 @@ impl<TEnvironment: Environment> InitializedPlugin for InitializedWasmPlugin<TEnv
   }
 }
 
+/// Sends a message to an instance's thread and waits for its response.
+///
+/// The thread only stops responding when it panicked (ex. in a host function), which
+/// is a critical error so that the instance isn't used again.
+async fn send_message<T>(plugin_sender: &WasmPluginSender, create_message: impl FnOnce(WasmResponseSender<T>) -> WasmPluginMessage) -> Result<T, FormatError> {
+  let (tx, rx) = tokio::sync::oneshot::channel();
+  plugin_sender
+    .send(create_message(tx))
+    .map_err(|err| CriticalFormatError(FormatError::new(err)))?;
+  rx.await.map_err(|err| CriticalFormatError(FormatError::new(err)).into())
+}
+
 fn is_stack_overflow(err: &FormatError) -> bool {
   err
     .downcast_ref::<CriticalFormatError>()
     .is_some_and(|critical| critical.0.downcast_ref::<WasmStackOverflowError>().is_some())
+}
+
+#[cfg(test)]
+mod test {
+  use dprint_core::plugins::FormatConfigId;
+  use dprint_core::plugins::NullCancellationToken;
+
+  use super::*;
+  use crate::arg_parser::CliArgs;
+  use crate::configuration::resolve_config_from_args;
+  use crate::environment::TestEnvironmentBuilder;
+  use crate::plugins::PluginCache;
+  use crate::plugins::PluginResolver;
+  use crate::utils::Downloader;
+
+  #[test]
+  fn should_not_reuse_instance_whose_thread_panicked() {
+    let environment = TestEnvironmentBuilder::with_initialized_remote_wasm_plugin().build();
+    environment.run_in_runtime({
+      let environment = environment.clone();
+      async move {
+        let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
+        let resolver = Rc::new(PluginResolver::new(environment.clone(), plugin_cache, Default::default()));
+        let config = resolve_config_from_args(&CliArgs::empty(), &Downloader::for_testing(&environment))
+          .await
+          .unwrap();
+        let plugins = resolver.resolve_plugins(config.plugins.clone()).await.unwrap();
+        let instance = plugins[0].initialize().await.unwrap();
+        let run_job = |job: FormatThreadJob| {
+          instance.run_on_format_thread(FormatThreadRequest {
+            config: Arc::new(FormatConfig {
+              id: FormatConfigId::from_raw(1),
+              global: Default::default(),
+              plugin: Default::default(),
+            }),
+            on_host_format: Rc::new(|_| async { Ok(None) }.boxed_local()),
+            thread_host_format: None,
+            token: Arc::new(NullCancellationToken),
+            job,
+          })
+        };
+
+        // panicking on the instance's thread, which is like a host function panicking
+        let err = run_job(Arc::new(|_| panic!("test panic"))).await.unwrap_err();
+        assert!(err.downcast_ref::<CriticalFormatError>().is_some(), "{err:#}");
+        // the instance that panicked isn't used again
+        run_job(Arc::new(|_| Ok(()))).await.unwrap();
+        resolver.clear_and_shutdown_initialized().await;
+      }
+    });
+  }
 }
