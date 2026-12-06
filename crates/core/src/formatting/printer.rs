@@ -449,7 +449,10 @@ impl<'a> Printer<'a> {
     } else if self.possible_new_line_save_point.is_some() || !self.look_ahead_save_points.is_empty() {
       self.fail_part("printed text was after something that might change once it's printed");
     } else {
-      self.printed_text_start = Some(self.writer.output_len());
+      // going back to the end of empty text isn't going back to before it
+      if !printed.text.is_empty() {
+        self.printed_text_start = Some(self.writer.output_len());
+      }
       self.writer.write_printed(printed.text, &printed.end);
       if printed.end.line_column > 0 {
         self.printed_elsewhere_line = Some(self.writer.line_number());

@@ -410,6 +410,17 @@ mod test {
   }
 
   #[test]
+  fn should_go_back_to_right_after_empty_printed_text() {
+    let body = PrintedText::new(0, 0);
+    let arena = Arena::new();
+    let mut items = PrintItems::new(&arena);
+    items.push_printed_text(&body);
+    items.push_signal(Signal::PossibleNewLine);
+    items.push_str_runtime_width_computed("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    assert_eq!(print_part(items).unwrap(), "\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  }
+
+  #[test]
   fn should_error_when_a_part_looks_ahead_at_another_part() {
     let arena = Arena::new();
     let end_ln = LineNumber::new("end");
