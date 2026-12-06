@@ -44,8 +44,8 @@ impl std::io::Write for WasiPrintFd {
     {
       let size = buf.len();
       match self.0 {
-        0 => std::io::stdout().write_all(buf)?,
-        1 => std::io::stderr().write_all(buf)?,
+        1 => std::io::stdout().write_all(buf)?,
+        2 => std::io::stderr().write_all(buf)?,
         _ => return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
       }
       Ok(size)
@@ -173,5 +173,19 @@ pub mod macros {
         }
       };
     };
+  }
+}
+
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod test {
+  use std::io::Write;
+
+  use super::WasiPrintFd;
+
+  #[test]
+  fn writes_to_stdout_and_stderr_fds() {
+    assert_eq!(WasiPrintFd(1).write(b"").unwrap(), 0);
+    assert_eq!(WasiPrintFd(2).write(b"").unwrap(), 0);
+    assert_eq!(WasiPrintFd(0).write(b"").unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
   }
 }
