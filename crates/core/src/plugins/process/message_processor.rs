@@ -45,7 +45,7 @@ enum SchemaEstablishmentError {
 /// Errors that can occur while processing messages for a process plugin.
 #[derive(Debug, thiserror::Error)]
 enum MessageProcessorError {
-  #[error("Failed estabilishing schema.")]
+  #[error("Failed establishing schema.")]
   SchemaEstablishment(#[from] SchemaEstablishmentError),
   #[error("Did not find configuration for id: {0}")]
   ConfigNotFound(FormatConfigId),
@@ -68,7 +68,7 @@ pub async fn handle_process_stdio_messages<THandler: AsyncPluginHandler>(handler
   // ensure all process plugins exit on panic on any tokio task
   setup_exit_process_panic_hook();
 
-  // estabilish the schema
+  // establish the schema
   let (mut stdin_reader, stdout_writer) = crate::async_runtime::spawn_blocking(move || {
     let mut stdin_reader = MessageReader::new(std::io::stdin());
     let mut stdout_writer = MessageWriter::new(std::io::stdout());
