@@ -273,10 +273,12 @@ impl<'a, TEnvironment: Environment> EditorService<'a, TEnvironment> {
             });
           }
           ConfigMessage::Format(message_id, body, token) => {
-            self.context.pending_format_tokens.take(message_id);
             if !token.is_cancelled() {
               self.format(message_id, body, token).await;
             }
+            // only removed after `format` stored the token with the other cancellation
+            // tokens, so a cancellation while it waits on the config isn't lost
+            self.context.pending_format_tokens.take(message_id);
           }
         }
       }
