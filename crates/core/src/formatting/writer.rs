@@ -11,6 +11,8 @@ pub struct WriterState<'a> {
   current_line_number: u32,
   last_line_indent_level: u8,
   indent_level: u8,
+  /// The indents past the maximum indent level, which don't add more indentation.
+  overflowed_indent_count: u32,
   /// The columns of spaces after the indentation that the line started with.
   last_line_align_columns: u32,
   /// The columns of spaces written after the indentation.
@@ -52,6 +54,7 @@ struct PreviousAlign<'a> {
 /// The indentation from before a section that resets the indentation.
 struct PreviousResetIndent<'a> {
   indent_level: u8,
+  overflowed_indent_count: u32,
   indent_queue_count: u8,
   align_columns: u32,
   previous_aligns: Option<&'a PreviousAlign<'a>>,
@@ -98,6 +101,15 @@ impl WriterState<'_> {
     } else {
       self.current_line_column
     }
+  }
+
+  /// Gets the indent level after adding to it, which stops increasing at the maximum
+  /// so that very deeply nested code doesn't overflow it.
+  fn add_indent_levels(&mut self, count: u32) -> u8 {
+    let total = self.indent_level as u32 + count;
+    let new_level = total.min(u8::MAX as u32);
+    self.overflowed_indent_count += total - new_level;
+    new_level as u8
   }
 }
 
@@ -163,6 +175,7 @@ impl<'a> Writer<'a> {
         current_line_number: 0,
         last_line_indent_level: 0,
         indent_level: 0,
+        overflowed_indent_count: 0,
         last_line_align_columns: 0,
         align_columns: 0,
         previous_aligns: None,
@@ -273,19 +286,30 @@ impl<'a> Writer<'a> {
   }
 
   pub fn start_indent(&mut self) {
-    self.set_indent_level(self.state.indent_level + 1);
+    self.add_indent_levels(1);
   }
 
   pub fn finish_indent(&mut self) {
     if self.state.indent_queue_count > 0 {
       self.state.indent_queue_count -= 1;
     } else {
+      if self.state.overflowed_indent_count > 0 {
+        self.state.overflowed_indent_count -= 1;
+        return;
+      }
       if self.state.indent_level == 0 {
         panic!("For some reason finish_indent was called without a corresponding start_indent.");
       }
 
       self.set_indent_level(self.state.indent_level - 1);
     }
+  }
+
+  /// Adds to the indent level, which stops increasing at the maximum so that
+  /// very deeply nested code doesn't overflow it.
+  fn add_indent_levels(&mut self, count: u32) {
+    let new_level = self.state.add_indent_levels(count);
+    self.set_indent_level(new_level);
   }
 
   fn set_indent_level(&mut self, new_level: u8) {
@@ -349,6 +373,7 @@ impl<'a> Writer<'a> {
   pub fn start_resetting_indent(&mut self) {
     let previous_reset_indent = self.arena.bump().alloc(PreviousResetIndent {
       indent_level: self.state.indent_level,
+      overflowed_indent_count: self.state.overflowed_indent_count,
       indent_queue_count: self.state.indent_queue_count,
       align_columns: self.state.align_columns,
       previous_aligns: self.state.previous_aligns,
@@ -358,6 +383,7 @@ impl<'a> Writer<'a> {
     // the queued indents are for the indentation outside, so they're applied after the section
     self.state.indent_queue_count = 0;
     self.state.previous_aligns = None;
+    self.state.overflowed_indent_count = 0;
     self.set_indent_level(0);
     self.set_align_columns(0);
   }
@@ -366,11 +392,12 @@ impl<'a> Writer<'a> {
     let Some(previous_reset_indent) = self.state.previous_reset_indents else {
       panic!("For some reason finish_resetting_indent was called without a corresponding start_resetting_indent.");
     };
-    if self.state.indent_level != 0 || self.state.indent_queue_count != 0 || self.state.previous_aligns.is_some() {
+    if self.state.indent_level != 0 || self.state.overflowed_indent_count != 0 || self.state.indent_queue_count != 0 || self.state.previous_aligns.is_some() {
       panic!("For some reason finish_resetting_indent was called without finishing the indents or aligns started after start_resetting_indent.");
     }
     self.state.previous_reset_indents = previous_reset_indent.previous;
     self.state.indent_queue_count = previous_reset_indent.indent_queue_count;
+    self.state.overflowed_indent_count = previous_reset_indent.overflowed_indent_count;
     self.state.previous_aligns = previous_reset_indent.previous_aligns;
     self.set_indent_level(previous_reset_indent.indent_level);
     self.set_align_columns(previous_reset_indent.align_columns);
@@ -592,7 +619,7 @@ impl<'a> Writer<'a> {
     if self.state.indent_queue_count > 0 {
       let indent_count = self.state.indent_queue_count;
       self.state.indent_queue_count = 0;
-      self.state.indent_level += indent_count;
+      self.state.indent_level = self.state.add_indent_levels(indent_count as u32);
     }
   }
 
@@ -711,6 +738,36 @@ mod test {
     writer.new_line();
     write_text(&mut writer, "3", &arena);
     assert_writer_equal(writer, "1\n  2\n3");
+  }
+
+  #[test]
+  fn write_indented_past_max_indent_level() {
+    let arena = Arena::new();
+    let mut writer = create_writer(&arena);
+    for _ in 0..300 {
+      writer.start_indent();
+    }
+    writer.queue_indent();
+    write_text(&mut writer, "1", &arena);
+    writer.new_line();
+    write_text(&mut writer, "2", &arena);
+    // finishes the queued indent and then the ones past the max
+    for _ in 0..46 {
+      writer.finish_indent();
+    }
+    writer.new_line();
+    write_text(&mut writer, "3", &arena);
+    writer.finish_indent();
+    writer.new_line();
+    write_text(&mut writer, "4", &arena);
+    for _ in 0..254 {
+      writer.finish_indent();
+    }
+    writer.new_line();
+    write_text(&mut writer, "5", &arena);
+    let max_indent = " ".repeat(255 * 2);
+    let indent = " ".repeat(254 * 2);
+    assert_writer_equal(writer, &format!("{max_indent}1\n{max_indent}2\n{max_indent}3\n{indent}4\n5"));
   }
 
   #[test]
