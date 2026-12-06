@@ -182,7 +182,7 @@ impl NpmExtendsResolver {
           .ensure_registry_package(&name, &version, base_dir.as_ref(), remote_cache_mode, downloader)
           .await?;
         if let Some(checksum) = &checksum
-          && package.tarball_checksum != checksum.to_ascii_lowercase()
+          && !package.tarball_checksum.eq_ignore_ascii_case(checksum)
         {
           return Err(ResolveNpmExtendsError::InvalidChecksum {
             name,
