@@ -147,9 +147,7 @@ struct Context {
 
 /// Communicates with a process plugin.
 pub struct ProcessPluginCommunicator {
-  child: RefCell<Option<Child>>,
-  #[cfg(windows)]
-  job: Option<ProcessJob>,
+  process: RefCell<Option<PluginProcess>>,
   context: Rc<Context>,
 }
 
@@ -185,8 +183,16 @@ impl ProcessPluginCommunicator {
     #[cfg(windows)]
     let job = ProcessJob::for_child(&child);
 
-    // read and output stderr prefixed
     let stderr = child.stderr.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let process = PluginProcess {
+      child,
+      #[cfg(windows)]
+      job,
+    };
+
+    // read and output stderr prefixed
     crate::async_runtime::spawn_blocking({
       let shutdown_flag = shutdown_flag.clone();
       let on_std_err = on_std_err.clone();
@@ -196,18 +202,28 @@ impl ProcessPluginCommunicator {
     });
 
     // verify the schema version
-    let mut stdout_reader = MessageReader::new(child.stdout.take().unwrap());
-    let mut stdin_writer = MessageWriter::new(child.stdin.take().unwrap());
+    let mut stdout_reader = MessageReader::new(stdout);
+    let mut stdin_writer = MessageWriter::new(stdin);
 
-    let (mut stdout_reader, stdin_writer, schema_version) = crate::async_runtime::spawn_blocking(move || {
+    let handshake_result = crate::async_runtime::spawn_blocking(move || {
       let schema_version = get_plugin_schema_version(&mut stdout_reader, &mut stdin_writer).map_err(CommunicatorError::SchemaVerification)?;
       Ok::<_, FormatError>((stdout_reader, stdin_writer, schema_version))
     })
-    .await??;
+    .await
+    .map_err(FormatError::from)
+    .and_then(|result| result);
+    let (mut stdout_reader, stdin_writer, schema_version) = match handshake_result {
+      Ok(value) => value,
+      Err(err) => {
+        // otherwise the process may keep running
+        process.kill();
+        return Err(err);
+      }
+    };
 
     if schema_version != PLUGIN_SCHEMA_VERSION {
-      // kill the child to prevent it from ouputting to stderr
-      let _ = child.kill();
+      // kill the process to prevent it from outputting to stderr
+      process.kill();
       let err = if schema_version < PLUGIN_SCHEMA_VERSION {
         CommunicatorError::PluginTooOld {
           actual: schema_version,
@@ -275,9 +291,7 @@ impl ProcessPluginCommunicator {
     });
 
     Ok(Self {
-      #[cfg(windows)]
-      job,
-      child: RefCell::new(Some(child)),
+      process: RefCell::new(Some(process)),
       context,
     })
   }
@@ -307,16 +321,8 @@ impl ProcessPluginCommunicator {
 
   pub fn kill(&self) {
     self.context.shutdown_flag.raise();
-    if let Some(mut child) = self.child.borrow_mut().take() {
-      #[cfg(unix)]
-      unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-      }
-      #[cfg(windows)]
-      if let Some(job) = &self.job {
-        job.terminate();
-      }
-      let _ignore = child.kill();
+    if let Some(process) = self.process.borrow_mut().take() {
+      process.kill();
     }
   }
 
@@ -672,6 +678,34 @@ async fn host_format(context: Rc<Context>, message_id: u32, body: HostFormatMess
   .await;
   drop(store_guard); // explicit for clarity
   result
+}
+
+/// The process of a process plugin.
+struct PluginProcess {
+  child: Child,
+  #[cfg(windows)]
+  job: Option<ProcessJob>,
+}
+
+impl PluginProcess {
+  /// Kills the process along with any processes it spawned.
+  fn kill(self) {
+    let mut child = self.child;
+    #[cfg(unix)]
+    unsafe {
+      libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    if let Some(job) = &self.job {
+      job.terminate();
+    }
+    let _ignore = child.kill();
+    // wait on it so that it doesn't stay around as a zombie process on unix, which is
+    // done on another thread because it blocks until the process has exited
+    std::thread::spawn(move || {
+      let _ignore = child.wait();
+    });
+  }
 }
 
 /// A Windows job object the process plugin is assigned to so that any
