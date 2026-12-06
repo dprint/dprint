@@ -124,16 +124,8 @@ impl<TEnvironment: Environment> InitializedProcessPluginCommunicator<TEnvironmen
       Err(err) => {
         // attempt to restart the communicator if this fails and it's no longer alive
         let mut inner = self.inner.lock().await;
-        // don't restart when the failure was caused by shutting down
-        if self.is_shutdown.get() || inner.communicator.is_process_alive().await {
-          Err(err)
-        } else {
-          *inner = InnerState {
-            registered_configs: Default::default(),
-            communicator: Rc::new(create_new_communicator(&self.restart_info).await?),
-          };
-          Err(err)
-        }
+        self.restart_if_not_alive(&mut inner).await?;
+        Err(err)
       }
     }
   }
@@ -143,13 +135,33 @@ impl<TEnvironment: Environment> InitializedProcessPluginCommunicator<TEnvironmen
   }
 
   pub async fn get_inner_ensure_config(&self, config: &FormatConfig) -> Result<Rc<ProcessPluginCommunicator>, FormatError> {
-    let inner = self.inner.lock().await;
+    let mut inner = self.inner.lock().await;
     let has_config = inner.registered_configs.borrow_mut().contains(&config.id);
     if !has_config {
-      inner.communicator.register_config(config.id, &config.global, &config.plugin).await?;
+      if let Err(err) = inner.communicator.register_config(config.id, &config.global, &config.plugin).await {
+        // the process may have stopped since it was last used (ex. it crashed), so
+        // restart it and try again rather than failing for this config forever
+        if !self.restart_if_not_alive(&mut inner).await? {
+          return Err(err);
+        }
+        inner.communicator.register_config(config.id, &config.global, &config.plugin).await?;
+      }
       inner.registered_configs.borrow_mut().insert(config.id);
     }
     Ok(inner.communicator.clone())
+  }
+
+  /// Restarts the process when it's no longer alive, returning whether it was restarted.
+  async fn restart_if_not_alive(&self, inner: &mut InnerState) -> Result<bool, FormatError> {
+    // don't restart when the failure was caused by shutting down
+    if self.is_shutdown.get() || inner.communicator.is_process_alive().await {
+      return Ok(false);
+    }
+    *inner = InnerState {
+      registered_configs: Default::default(),
+      communicator: Rc::new(create_new_communicator(&self.restart_info).await?),
+    };
+    Ok(true)
   }
 }
 
@@ -272,6 +284,40 @@ mod test {
         }
 
         assert_eq!(environment.take_stderr_messages(), Vec::<String>::new());
+
+        communicator.shutdown().await;
+      }
+    })
+  }
+
+  #[test]
+  fn should_restart_killed_process_plugin_when_registering_config() {
+    let environment = TestEnvironmentBuilder::with_initialized_remote_process_plugin().build();
+    environment.run_in_runtime({
+      let environment = environment.clone();
+      async move {
+        let communicator = InitializedProcessPluginCommunicator::new_test_plugin_communicator(environment.clone()).await;
+        let format = |id: u32| {
+          communicator.format_text(InitializedPluginFormatRequest {
+            file_path: PathBuf::from("test.txt"),
+            file_text: Arc::new("testing".to_string().into_bytes()),
+            range: None,
+            config: Arc::new(FormatConfig {
+              id: FormatConfigId::from_raw(id),
+              plugin: Default::default(),
+              global: Default::default(),
+            }),
+            override_config: Default::default(),
+            on_host_format: Rc::new(|_| future::ready(Ok(None)).boxed_local()),
+            token: Arc::new(NullCancellationToken),
+          })
+        };
+        assert!(format(1).await.unwrap().is_some());
+
+        // kill it while it's not doing anything, then format with a config
+        // that hasn't been registered yet (ex. after the config changed)
+        communicator.get_inner().await.kill();
+        assert!(format(2).await.unwrap().is_some());
 
         communicator.shutdown().await;
       }
