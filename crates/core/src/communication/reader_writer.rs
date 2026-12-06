@@ -15,6 +15,12 @@ impl<TRead: Read + Unpin> MessageReader<TRead> {
   /// The reader must only write to the buffers passed to `Read::read` and
   /// never read from them, which is the case for pipes such as `ChildStdout`
   /// and `Stdin`. See `read_exact_into_uninit` for why.
+  ///
+  /// This function is intentionally not `unsafe`. Readers are passed buffers
+  /// that aren't initialized, which strictly breaks the contract of
+  /// `Read::read`, but it's only a problem for a reader that reads from its
+  /// buffer and this is only meant to be used with pipes. Avoiding it would
+  /// either slow down reading messages or change this API.
   pub fn new(reader: TRead) -> Self {
     Self { reader }
   }
@@ -95,7 +101,8 @@ impl<TWrite: Write + Unpin> MessageWriter<TWrite> {
 /// Reads exactly `size` bytes into a newly allocated buffer without zeroing
 /// it first.
 ///
-/// This is not a security issue:
+/// Passing uninitialized memory to `Read::read` is strictly against its
+/// contract and is done on purpose. This is not a security issue:
 ///
 /// - The readers used with this (`ChildStdout` and `Stdin`) only write to the
 ///   buffer they're given and never read from it. A plugin only controls the
