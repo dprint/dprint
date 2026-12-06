@@ -286,30 +286,22 @@ impl<'a> Writer<'a> {
   }
 
   pub fn start_indent(&mut self) {
-    self.add_indent_levels(1);
+    let new_level = self.state.add_indent_levels(1);
+    self.set_indent_level(new_level);
   }
 
   pub fn finish_indent(&mut self) {
     if self.state.indent_queue_count > 0 {
       self.state.indent_queue_count -= 1;
+    } else if self.state.overflowed_indent_count > 0 {
+      self.state.overflowed_indent_count -= 1;
     } else {
-      if self.state.overflowed_indent_count > 0 {
-        self.state.overflowed_indent_count -= 1;
-        return;
-      }
       if self.state.indent_level == 0 {
         panic!("For some reason finish_indent was called without a corresponding start_indent.");
       }
 
       self.set_indent_level(self.state.indent_level - 1);
     }
-  }
-
-  /// Adds to the indent level, which stops increasing at the maximum so that
-  /// very deeply nested code doesn't overflow it.
-  fn add_indent_levels(&mut self, count: u32) {
-    let new_level = self.state.add_indent_levels(count);
-    self.set_indent_level(new_level);
   }
 
   fn set_indent_level(&mut self, new_level: u8) {
