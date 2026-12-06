@@ -63,7 +63,7 @@ impl LineIndex {
       curr_row += c_len;
       curr_offset_u16 += TextSize::from(c.len_utf16() as u32);
       // a lone `\r` is also a line ending in the language server protocol
-      if c == '\n' || c == '\r' && chars.peek() != Some(&'\n') {
+      if c == '\n' || (c == '\r' && chars.peek() != Some(&'\n')) {
         let line_ending_len = if was_last_cr { 2 } else { 1 };
         utf8_line_ends.push(curr_row - TextSize::from(line_ending_len));
         was_last_cr = false;
@@ -523,6 +523,7 @@ mod tests {
     assert_eq!(index.last_line(), 4);
     assert_eq!(u32::from(index.offset(lsp::Position { line: 0, character: 100 })), 2);
     assert_eq!(u32::from(index.offset(lsp::Position { line: 1, character: 100 })), 5);
+    assert_eq!(u32::from(index.offset(lsp::Position { line: 2, character: 100 })), 9);
     assert_eq!(u32::from(index.offset(lsp::Position { line: 3, character: 100 })), 10);
     assert_eq!(u32::from(index.offset(lsp::Position { line: 4, character: 0 })), 11);
   }
