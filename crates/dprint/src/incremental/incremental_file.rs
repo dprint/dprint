@@ -183,13 +183,7 @@ impl<TEnvironment: Environment> IncrementalFile<TEnvironment> {
   fn get_file_hash(&self, file_path: &Path, file_text: &[u8]) -> u64 {
     // relative so that the hashes are still found after the directory is moved
     let path = file_path.strip_prefix(&self.base_path).unwrap_or(file_path);
-    let path_bytes = path.as_os_str().as_encoded_bytes();
-    let mut hasher = FastInsecureHasher::default();
-    // the length separates the path from the contents
-    hasher.write_usize(path_bytes.len());
-    hasher.write(path_bytes);
-    hasher.write(file_text);
-    hasher.finish()
+    get_relative_file_hash(path, file_text)
   }
 
   /// This needs to be done before opening the file, because opening it is what's
@@ -275,9 +269,39 @@ fn write_incremental(file_path: impl AsRef<Path>, file_data: &IncrementalFileDat
   }
 }
 
+/// Gets the hash of a file's path relative to the config directory and its contents.
+fn get_relative_file_hash(relative_path: &Path, file_text: &[u8]) -> u64 {
+  let mut hasher = FastInsecureHasher::default();
+  // hashed by component so that it's the same with either path separator, because
+  // the incremental file in node_modules may be shared between Windows and WSL
+  for component in relative_path.components() {
+    let bytes = component.as_os_str().as_encoded_bytes();
+    // the lengths separate the components, and a component is never empty, so
+    // a zero length separates the path from the contents
+    hasher.write_usize(bytes.len());
+    hasher.write(bytes);
+  }
+  hasher.write_usize(0);
+  hasher.write(file_text);
+  hasher.finish()
+}
+
 #[cfg(test)]
 mod test {
+  use std::path::PathBuf;
+
   use super::*;
+
+  #[test]
+  fn relative_file_hash_is_same_for_either_path_separator() {
+    let text = b"text";
+    let hash = get_relative_file_hash(Path::new("src/a.json"), text);
+    // joined with a backslash on Windows, where both are separators
+    let native_path = ["src", "a.json"].iter().collect::<PathBuf>();
+    assert_eq!(get_relative_file_hash(&native_path, text), hash);
+    assert_ne!(get_relative_file_hash(Path::new("src/b.json"), text), hash);
+    assert_ne!(get_relative_file_hash(Path::new("src/a.json"), b"other"), hash);
+  }
 
   #[test]
   fn serializes() {
