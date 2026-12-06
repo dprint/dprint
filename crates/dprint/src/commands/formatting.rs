@@ -8189,6 +8189,15 @@ text_formatted"
 
   #[test]
   fn should_format_with_versioned_npm_process_plugin() {
+    run_versioned_npm_process_plugin_test(|checksum| checksum);
+  }
+
+  #[test]
+  fn should_format_with_versioned_npm_process_plugin_with_uppercase_checksums() {
+    run_versioned_npm_process_plugin_test(|checksum| checksum.to_ascii_uppercase());
+  }
+
+  fn run_versioned_npm_process_plugin_test(map_checksum: impl Fn(String) -> String) {
     // a self-contained npm-published process plugin: the npm tarball ships
     // both `plugin.json` and `bin.zip`; the manifest references the zip with
     // a relative path that resolves against the extracted package dir.
@@ -8197,7 +8206,7 @@ text_formatted"
     use crate::utils::get_sha256_checksum;
 
     let zip_bytes: &[u8] = &PROCESS_PLUGIN_ZIP_BYTES;
-    let zip_checksum = get_sha256_checksum(zip_bytes);
+    let zip_checksum = map_checksum(get_sha256_checksum(zip_bytes));
     let plugin_json = format!(
       r#"{{
   "schemaVersion": 2,
@@ -8213,7 +8222,7 @@ text_formatted"
       zip_checksum
     );
     let tarball = create_test_npm_tarball(&[("package/plugin.json", plugin_json.as_bytes()), ("package/bin.zip", zip_bytes)]);
-    let tarball_checksum = get_sha256_checksum(&tarball);
+    let tarball_checksum = map_checksum(get_sha256_checksum(&tarball));
 
     let environment = TestEnvironmentBuilder::new()
       .with_local_config("/dprint.json", |c| {

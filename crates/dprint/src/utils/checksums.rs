@@ -17,7 +17,8 @@ pub fn get_sha256_checksum(bytes: &[u8]) -> String {
 
 pub fn verify_sha256_checksum(bytes: &[u8], checksum: &str) -> Result<(), VerifyChecksumError> {
   let bytes_checksum = get_sha256_checksum(bytes);
-  if bytes_checksum != checksum {
+  // the checksum may have been written in uppercase hex
+  if !bytes_checksum.eq_ignore_ascii_case(checksum) {
     Err(VerifyChecksumError {
       actual: bytes_checksum,
       expected: checksum.to_string(),
@@ -53,6 +54,20 @@ pub fn parse_checksum_path_or_url(text: &str) -> ChecksumPathOrUrl {
 #[cfg(test)]
 mod test {
   use super::*;
+
+  #[test]
+  pub fn verifies_sha256_checksum_case_insensitively() {
+    let checksum = get_sha256_checksum(b"test");
+    assert!(verify_sha256_checksum(b"test", &checksum).is_ok());
+    assert!(verify_sha256_checksum(b"test", &checksum.to_ascii_uppercase()).is_ok());
+    assert_eq!(
+      verify_sha256_checksum(b"other", &checksum),
+      Err(VerifyChecksumError {
+        actual: get_sha256_checksum(b"other"),
+        expected: checksum,
+      })
+    );
+  }
 
   #[test]
   pub fn parses_checksum_path_or_url() {

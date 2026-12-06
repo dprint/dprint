@@ -911,7 +911,7 @@ pub async fn resolve_npm_from_registry(
   // establishing it (add mode), where there's nothing to verify against yet.
   if !establish_checksum {
     if let Some(checksum) = checksum {
-      if tarball_sha256 != checksum {
+      if !tarball_sha256.eq_ignore_ascii_case(checksum) {
         // don't keep what couldn't be verified so that it's downloaded again next time
         remove_npm_package_dir(&package.dir, environment);
         return Err(
@@ -1260,7 +1260,7 @@ async fn get_npm_cache_executable(
     }
     .into_box()
   })?;
-  if package.tarball_checksum != reference.checksum {
+  if !package.tarball_checksum.eq_ignore_ascii_case(&reference.checksum) {
     // don't keep what couldn't be verified so that it's downloaded again next time
     remove_npm_package_dir(&package.dir, environment);
     return Err(

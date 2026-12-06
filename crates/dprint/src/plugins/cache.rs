@@ -316,7 +316,8 @@ where
     let Some(expected_checksum) = &meta.npm_executable_checksum else {
       return false;
     };
-    npm_resolution::read_npm_package_dir_checksum(&package_dir, &self.environment).as_ref() == Some(expected_checksum)
+    // the expected checksum is the one written in the plugin's file, which may be in uppercase hex
+    npm_resolution::read_npm_package_dir_checksum(&package_dir, &self.environment).is_some_and(|checksum| checksum.eq_ignore_ascii_case(expected_checksum))
       && self.environment.path_is_file(meta.artifact_file_path("", &self.environment))
   }
 
@@ -1235,6 +1236,27 @@ mod test {
     meta.local_stamps.as_mut().unwrap()[1].path = network_path.to_string();
     assert!(!plugin_cache.local_stamps_match(&meta));
     assert_eq!(environment.stat_count(network_path), 0);
+  }
+
+  #[test]
+  fn npm_executable_usable_with_uppercase_checksum() {
+    let environment = TestEnvironment::new();
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
+    let package_dir = npm_cache_dir(&environment).join("registry.npmjs.org").join("bin@0.1.0");
+    environment.mk_dir_all(&package_dir).unwrap();
+    environment
+      .write_file(package_dir.join(".dprint-npm-meta.json"), r#"{ "tarballChecksum": "abc" }"#)
+      .unwrap();
+    environment.write_file(package_dir.join("plugin"), "").unwrap();
+    let mut meta = make_wasm_meta("npm:plugin@1.0.0/plugin.json", "plugin", "1.0.0", &environment);
+    meta.plugin_kind = PluginKind::Process;
+    meta.npm_executable_sub_path = Some("registry.npmjs.org/bin@0.1.0/plugin".to_string());
+    // ex. a checksum in the plugin's file that's in uppercase hex
+    meta.npm_executable_checksum = Some("ABC".to_string());
+    assert!(plugin_cache.is_npm_executable_usable(&meta));
+
+    meta.npm_executable_checksum = Some("other".to_string());
+    assert!(!plugin_cache.is_npm_executable_usable(&meta));
   }
 
   fn make_wasm_meta(cache_key: &str, name: &str, version: &str, environment: &TestEnvironment) -> PluginCacheMeta {
