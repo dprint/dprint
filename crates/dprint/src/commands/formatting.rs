@@ -509,7 +509,7 @@ pub async fn format<TEnvironment: Environment>(
             if formatted_bytes == file_bytes {
               incremental_file.update_unchanged_file(file_path, formatted_bytes);
             } else {
-              incremental_file.update_file(formatted_bytes);
+              incremental_file.update_file(file_path, formatted_bytes);
             }
           }
 
@@ -3338,6 +3338,35 @@ text2"
     assert_eq!(environment.take_stdout_messages(), vec![get_plural_formatted_text(2)]);
     assert_eq!(environment.read_file("/file.txt").unwrap(), "text_base");
     assert_eq!(environment.read_file("/package.txt").unwrap(), "text_package");
+  }
+
+  #[test]
+  fn should_format_incrementally_same_text_at_path_with_config_override() {
+    let environment = TestEnvironmentBuilder::with_initialized_remote_wasm_plugin()
+      .with_default_config(|c| {
+        c.add_remote_wasm_plugin().add_config_section(
+          "test-plugin",
+          r#"{
+            "ending": "base",
+            "overrides": {
+              "files": "**/package.txt",
+              "ending": "package"
+            }
+          }"#,
+        );
+      })
+      .write_file("/file.txt", "text")
+      .build();
+
+    run_test_cli(vec!["fmt", "--incremental"], &environment).unwrap();
+    assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
+    assert_eq!(environment.read_file("/file.txt").unwrap(), "text_base");
+
+    // the same text that's formatted at the other path isn't formatted at this one
+    environment.write_file("/package.txt", "text_base").unwrap();
+    run_test_cli(vec!["fmt", "--incremental"], &environment).unwrap();
+    assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
+    assert_eq!(environment.read_file("/package.txt").unwrap(), "text_base_package");
   }
 
   #[test]

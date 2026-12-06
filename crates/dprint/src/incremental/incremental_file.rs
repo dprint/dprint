@@ -1,10 +1,12 @@
 use parking_lot::Mutex;
 use std::collections::HashSet;
+use std::hash::Hasher;
 use std::path::Path;
+use std::path::PathBuf;
 
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
-use crate::utils::get_bytes_hash;
+use crate::utils::FastInsecureHasher;
 
 use super::file_stats::FileStatEntries;
 use super::file_stats::FileStatEntry;
@@ -19,6 +21,8 @@ const HASH_SIZE: usize = std::mem::size_of::<u64>();
 
 struct IncrementalFileData {
   plugins_hash: u64,
+  /// The hashes of formatted files, which are of a file's path and contents
+  /// (see `get_file_hash`).
   file_hashes: HashSet<u64>,
   /// For knowing the hash of a file without opening it. `None` when the stats of
   /// files aren't used.
@@ -101,6 +105,8 @@ pub struct IncrementalFilePath {
 
 pub struct IncrementalFile<TEnvironment: Environment> {
   file_path: CanonicalizedPathBuf,
+  /// The directory of the configuration.
+  base_path: PathBuf,
   /// The data read from the existing file, when it exists and was
   /// created with the same plugins.
   read_data: Option<IncrementalFileData>,
@@ -127,12 +133,14 @@ impl<TEnvironment: Environment> IncrementalFile<TEnvironment> {
         None
       }
     });
+    let base_path = base_path.into_path_buf();
     IncrementalFile {
       file_stats: use_file_stats.then(|| {
         let read_entries = read_data.as_ref().and_then(|data| data.file_stats.clone()).unwrap_or_default();
-        FileStats::new(base_path.into_path_buf(), read_entries, &environment)
+        FileStats::new(base_path.clone(), read_entries, &environment)
       }),
       file_path,
+      base_path,
       read_data,
       write_data: Mutex::new(IncrementalFileData::new(plugins_hash)),
       is_partial_run,
@@ -146,7 +154,7 @@ impl<TEnvironment: Environment> IncrementalFile<TEnvironment> {
       return Ok(None);
     }
     let file_text = self.environment.read_file_bytes(file_path)?;
-    let hash = get_bytes_hash(&file_text);
+    let hash = self.get_file_hash(file_path, &file_text);
     if !self.was_formatted(hash) {
       return Ok(Some(file_text));
     }
@@ -158,15 +166,30 @@ impl<TEnvironment: Environment> IncrementalFile<TEnvironment> {
 
   /// Stores that a file that was read is formatted.
   pub fn update_unchanged_file(&self, file_path: &Path, file_text: &[u8]) {
-    let hash = get_bytes_hash(file_text);
+    let hash = self.get_file_hash(file_path, file_text);
     self.add_to_write_data(hash);
     self.set_file_stats_hash(file_path, hash);
   }
 
   /// Stores that the text is formatted, which isn't what was read from a file.
-  pub fn update_file(&self, file_text: &[u8]) {
-    let hash = get_bytes_hash(file_text);
+  pub fn update_file(&self, file_path: &Path, file_text: &[u8]) {
+    let hash = self.get_file_hash(file_path, file_text);
     self.add_to_write_data(hash)
+  }
+
+  /// Gets the hash of a file's path and contents. The path is included because the
+  /// same contents may be formatted differently at another path (ex. a config
+  /// override for some files or a different plugin for another file extension).
+  fn get_file_hash(&self, file_path: &Path, file_text: &[u8]) -> u64 {
+    // relative so that the hashes are still found after the directory is moved
+    let path = file_path.strip_prefix(&self.base_path).unwrap_or(file_path);
+    let path_bytes = path.as_os_str().as_encoded_bytes();
+    let mut hasher = FastInsecureHasher::default();
+    // the length separates the path from the contents
+    hasher.write_usize(path_bytes.len());
+    hasher.write(path_bytes);
+    hasher.write(file_text);
+    hasher.finish()
   }
 
   /// This needs to be done before opening the file, because opening it is what's
