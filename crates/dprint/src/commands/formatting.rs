@@ -5582,13 +5582,13 @@ text2"
         entry => panic!("Expected a file: {:?}", entry),
       }
     };
-    // the plugins hash, the number of file stats when they're used (none because the
-    // files are too new), and then the hashes of each formatted file's path and
-    // contents, each 8 bytes
+    // the plugins hash and then the hashes of each formatted file's path, contents and,
+    // when the stats of files are used, its stats, each 8 bytes
     let count_formatted_files = |bytes: &[u8]| -> usize {
-      assert_eq!(bytes.len() % 8, 0);
-      let start = if should_use_file_stats(IncrementalMode::Auto, &environment) { 16 } else { 8 };
-      (bytes.len() - start) / 16
+      let values_per_file = if should_use_file_stats(IncrementalMode::Auto, &environment) { 3 } else { 2 };
+      let file_bytes = bytes.len() - 8;
+      assert_eq!(file_bytes % (values_per_file * 8), 0);
+      file_bytes / (values_per_file * 8)
     };
     let skipped_msg = "Incremental file unchanged. Skipping write.";
 
