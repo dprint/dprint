@@ -74,7 +74,14 @@ impl<TWrite: Write + Unpin> MessageWriter<TWrite> {
   }
 
   pub fn send_sized_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-    self.send_u32(bytes.len() as u32)?;
+    // the size is sent as a u32, so error rather than truncate it
+    let size = u32::try_from(bytes.len()).map_err(|_| {
+      std::io::Error::new(
+        ErrorKind::InvalidInput,
+        format!("Cannot send {} bytes because messages are limited to {} bytes.", bytes.len(), u32::MAX),
+      )
+    })?;
+    self.send_u32(size)?;
     if !bytes.is_empty() {
       self.writer.write_all(bytes)?;
     }
