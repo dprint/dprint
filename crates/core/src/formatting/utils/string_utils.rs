@@ -76,6 +76,13 @@ fn floor_char_boundary(text: &str, pos: usize) -> usize {
 
 fn get_range_text_highlight(file_text: &str, byte_range: (usize, usize)) -> String {
   // todo: cleanup... kind of confusing
+  // a range ending after a newline would end at the start of the next line, so end
+  // it before the newline and underline one column past the end of the line when
+  // the newline is all it covers
+  let (start, end) = byte_range;
+  let trimmed_end = trim_newline_end(file_text, start, end);
+  let points_at_newline = end > start && trimmed_end == start;
+  let byte_range = (start, trimmed_end);
   let ((text_start, text_end), (error_start, error_end)) = get_text_and_error_range(byte_range, file_text);
   if text_end > file_text.len() {
     return format!("Error formatting diagnostic. Position {} was outside the length of the string.", text_end);
@@ -102,7 +109,9 @@ fn get_range_text_highlight(file_text: &str, byte_range: (usize, usize)) -> Stri
     result.push('\n');
 
     let start_char_index = if i == 0 { get_column_number_of_pos(sub_text, error_start) - 1 } else { 0 };
-    let end_char_index = if is_last_line {
+    let end_char_index = if is_last_line && points_at_newline {
+      start_char_index + 1
+    } else if is_last_line {
       get_column_number_of_pos(sub_text, error_end) - 1
     } else {
       line.chars().count()
@@ -128,6 +137,14 @@ fn get_range_text_highlight(file_text: &str, byte_range: (usize, usize)) -> Stri
     let error_end = error_start + (end - start);
 
     ((text_start, text_end), (error_start, error_end))
+  }
+
+  fn trim_newline_end(file_text: &str, start: usize, end: usize) -> usize {
+    let Some(text) = file_text.get(start..end) else {
+      return end;
+    };
+    let text = text.strip_suffix('\n').map(|text| text.strip_suffix('\r').unwrap_or(text)).unwrap_or(text);
+    start + text.len()
   }
 }
 
@@ -299,5 +316,23 @@ mod tests {
 
   a ≥ b"
     );
+  }
+
+  #[test]
+  fn should_get_range_highlight_for_range_ending_after_newline() {
+    let message = get_range_text_highlight("abc\n", (0, 4));
+    assert_eq!(message, concat!("abc\n", "~~~"));
+    let message = get_range_text_highlight("abc\r\ndef", (0, 5));
+    assert_eq!(message, concat!("abc\n", "~~~"));
+    let message = get_range_text_highlight("abc\ndef\n", (0, 8));
+    assert_eq!(message, concat!("abc\n", "~~~\n", "def\n", "~~~"));
+  }
+
+  #[test]
+  fn should_get_range_highlight_for_range_of_only_newline() {
+    let message = get_range_text_highlight("abc\n", (3, 4));
+    assert_eq!(message, concat!("abc\n", "   ~"));
+    let message = get_range_text_highlight("abc\ndef", (3, 4));
+    assert_eq!(message, concat!("abc\n", "   ~"));
   }
 }
