@@ -1,5 +1,5 @@
 use parking_lot::Mutex;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::hash::Hasher;
 use std::path::Path;
 use std::path::PathBuf;
@@ -7,23 +7,32 @@ use std::path::PathBuf;
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
 use crate::utils::FastInsecureHasher;
+use crate::utils::get_bytes_hash;
 
 use super::file_stats::FileStatEntries;
 use super::file_stats::FileStatEntry;
 use super::file_stats::FileStats;
+use super::file_stats::PathHash;
 
 /// The version of the incremental file's format, which is included in its
 /// file name so a file in a different format is never read. Before this was
 /// versioned, the file was JSON and didn't have the version in its name.
-pub const INCREMENTAL_FILE_VERSION: u32 = 1;
+pub const INCREMENTAL_FILE_VERSION: u32 = 2;
 
 const HASH_SIZE: usize = std::mem::size_of::<u64>();
 
+/// The hash of each formatted file's contents by the hash of its path (see
+/// `get_relative_path_hash`).
+///
+/// This is keyed by path because the same contents may be formatted differently
+/// at another path (ex. a config override for some files or a different plugin
+/// for another file extension), and so that a changed file replaces its entry
+/// instead of adding another one.
+type FormattedFiles = HashMap<PathHash, u64>;
+
 struct IncrementalFileData {
   plugins_hash: u64,
-  /// The hashes of formatted files, which are of a file's path and contents
-  /// (see `get_file_hash`).
-  file_hashes: HashSet<u64>,
+  formatted_files: FormattedFiles,
   /// For knowing the hash of a file without opening it. `None` when the stats of
   /// files aren't used.
   file_stats: Option<FileStatEntries>,
@@ -33,18 +42,19 @@ impl IncrementalFileData {
   pub fn new(plugins_hash: u64) -> IncrementalFileData {
     IncrementalFileData {
       plugins_hash,
-      file_hashes: Default::default(),
+      formatted_files: Default::default(),
       file_stats: Default::default(),
     }
   }
 
-  /// Serializes the data as the plugins hash followed by the file hashes, each a
-  /// little endian `u64`. When the stats of files are used, the number of file
-  /// stats and then the file stats (the hashes of the path, stats and contents) are
-  /// before the file hashes. These are sorted so the bytes are the same for the
-  /// same data.
+  /// Serializes the data as the plugins hash followed by the formatted files (the
+  /// hashes of the path and contents), each a little endian `u64`. When the stats
+  /// of files are used, the number of file stats and then the file stats (the
+  /// hashes of the path, stats and contents) are before the formatted files. These
+  /// are sorted by path hash so the bytes are the same for the same data.
   fn to_bytes(&self) -> Vec<u8> {
-    let mut values = Vec::with_capacity(2 + self.file_stats.as_ref().map_or(0, |s| s.len() * 3) + self.file_hashes.len());
+    let file_stats_len = self.file_stats.as_ref().map_or(0, |s| 1 + s.len() * 3);
+    let mut values = Vec::with_capacity(1 + file_stats_len + self.formatted_files.len() * 2);
     values.push(self.plugins_hash);
     if let Some(file_stats) = &self.file_stats {
       let mut file_stats = file_stats.iter().collect::<Vec<_>>();
@@ -54,9 +64,11 @@ impl IncrementalFileData {
         values.extend([*path_hash, entry.stat_hash, entry.content_hash]);
       }
     }
-    let file_hashes_start = values.len();
-    values.extend(&self.file_hashes);
-    values[file_hashes_start..].sort_unstable();
+    let mut formatted_files = self.formatted_files.iter().collect::<Vec<_>>();
+    formatted_files.sort_unstable_by_key(|(path_hash, _)| **path_hash);
+    for (path_hash, content_hash) in formatted_files {
+      values.extend([*path_hash, *content_hash]);
+    }
     let mut bytes = Vec::with_capacity(values.len() * HASH_SIZE);
     for value in values {
       bytes.extend_from_slice(&value.to_le_bytes());
@@ -86,9 +98,13 @@ impl IncrementalFileData {
     } else {
       None
     };
+    let mut formatted_files = FormattedFiles::with_capacity(values.len() / 2);
+    while let Some(path_hash) = values.next() {
+      formatted_files.insert(path_hash, values.next()?);
+    }
     Some(IncrementalFileData {
       plugins_hash,
-      file_hashes: values.collect(),
+      formatted_files,
       file_stats,
     })
   }
@@ -111,7 +127,7 @@ pub struct IncrementalFile<TEnvironment: Environment> {
   /// created with the same plugins.
   read_data: Option<IncrementalFileData>,
   write_data: Mutex<IncrementalFileData>,
-  /// Whether the run only covers some of the files, in which case the hashes
+  /// Whether the run only covers some of the files, in which case the entries
   /// of the files not seen this run are kept when writing.
   is_partial_run: bool,
   file_stats: Option<FileStats<TEnvironment>>,
@@ -133,14 +149,13 @@ impl<TEnvironment: Environment> IncrementalFile<TEnvironment> {
         None
       }
     });
-    let base_path = base_path.into_path_buf();
     IncrementalFile {
       file_stats: use_file_stats.then(|| {
         let read_entries = read_data.as_ref().and_then(|data| data.file_stats.clone()).unwrap_or_default();
-        FileStats::new(base_path.clone(), read_entries, &environment)
+        FileStats::new(read_entries, &environment)
       }),
       file_path,
-      base_path,
+      base_path: base_path.into_path_buf(),
       read_data,
       write_data: Mutex::new(IncrementalFileData::new(plugins_hash)),
       is_partial_run,
@@ -150,72 +165,68 @@ impl<TEnvironment: Environment> IncrementalFile<TEnvironment> {
 
   /// Reads the file or returns `None` when it's known to be formatted.
   pub fn read_file(&self, file_path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    if self.is_known_formatted_by_stats(file_path) {
+    let path_hash = get_relative_path_hash(&self.base_path, file_path);
+    if self.is_known_formatted_by_stats(file_path, path_hash) {
       return Ok(None);
     }
     let file_text = self.environment.read_file_bytes(file_path)?;
-    let hash = self.get_file_hash(file_path, &file_text);
-    if !self.was_formatted(hash) {
+    let content_hash = get_bytes_hash(&file_text);
+    if !self.was_formatted(path_hash, content_hash) {
       return Ok(Some(file_text));
     }
     // the file is the same, so save it in the write data
-    self.add_to_write_data(hash);
-    self.set_file_stats_hash(file_path, hash);
+    self.add_to_write_data(path_hash, content_hash);
+    self.set_file_stats_hash(path_hash, content_hash);
     Ok(None)
   }
 
   /// Stores that a file that was read is formatted.
   pub fn update_unchanged_file(&self, file_path: &Path, file_text: &[u8]) {
-    let hash = self.get_file_hash(file_path, file_text);
-    self.add_to_write_data(hash);
-    self.set_file_stats_hash(file_path, hash);
+    let path_hash = get_relative_path_hash(&self.base_path, file_path);
+    let content_hash = get_bytes_hash(file_text);
+    self.add_to_write_data(path_hash, content_hash);
+    self.set_file_stats_hash(path_hash, content_hash);
   }
 
   /// Stores that the text is formatted, which isn't what was read from a file.
   pub fn update_file(&self, file_path: &Path, file_text: &[u8]) {
-    let hash = self.get_file_hash(file_path, file_text);
-    self.add_to_write_data(hash)
-  }
-
-  /// Gets the hash of a file's path and contents. The path is included because the
-  /// same contents may be formatted differently at another path (ex. a config
-  /// override for some files or a different plugin for another file extension).
-  fn get_file_hash(&self, file_path: &Path, file_text: &[u8]) -> u64 {
-    // relative so that the hashes are still found after the directory is moved
-    let path = file_path.strip_prefix(&self.base_path).unwrap_or(file_path);
-    get_relative_file_hash(path, file_text)
+    let path_hash = get_relative_path_hash(&self.base_path, file_path);
+    self.add_to_write_data(path_hash, get_bytes_hash(file_text));
   }
 
   /// This needs to be done before opening the file, because opening it is what's
   /// slow on macOS. Opening it and then using the file's stats saves almost nothing.
-  fn is_known_formatted_by_stats(&self, file_path: &Path) -> bool {
+  fn is_known_formatted_by_stats(&self, file_path: &Path, path_hash: PathHash) -> bool {
     let Some(file_stats) = &self.file_stats else {
       return false;
     };
-    let mut found_file = file_stats.find(file_path);
+    let mut found_file = file_stats.find(file_path, path_hash);
     // the stats only say what the hash is and not whether what has it is formatted
-    found_file.content_hash = found_file.content_hash.filter(|hash| self.was_formatted(*hash));
+    found_file.content_hash = found_file.content_hash.filter(|hash| self.was_formatted(path_hash, *hash));
     let content_hash = found_file.content_hash;
     file_stats.add_found(found_file);
     if let Some(hash) = content_hash {
-      self.add_to_write_data(hash);
+      self.add_to_write_data(path_hash, hash);
     }
     content_hash.is_some()
   }
 
-  fn was_formatted(&self, hash: u64) -> bool {
-    self.read_data.as_ref().is_some_and(|data| data.file_hashes.contains(&hash))
+  fn was_formatted(&self, path_hash: PathHash, content_hash: u64) -> bool {
+    self
+      .read_data
+      .as_ref()
+      .is_some_and(|data| data.formatted_files.get(&path_hash) == Some(&content_hash))
   }
 
-  fn set_file_stats_hash(&self, file_path: &Path, hash: u64) {
+  fn set_file_stats_hash(&self, path_hash: PathHash, content_hash: u64) {
     if let Some(file_stats) = &self.file_stats {
-      file_stats.set_content_hash(file_path, hash);
+      file_stats.set_content_hash(path_hash, content_hash);
     }
   }
 
-  fn add_to_write_data(&self, hash: u64) {
+  fn add_to_write_data(&self, path_hash: PathHash, content_hash: u64) {
     let mut write_data = self.write_data.lock();
-    write_data.file_hashes.insert(hash);
+    write_data.formatted_files.insert(path_hash, content_hash);
   }
 
   pub fn write(&self) {
@@ -226,19 +237,41 @@ impl<TEnvironment: Environment> IncrementalFile<TEnvironment> {
       // when every file seen this run was already known to be formatted; this
       // keeps the file's bytes stable so a CI cache of the incremental file can
       // detect it hasn't changed
-      if write_data.file_stats == read_data.file_stats && write_data.file_hashes.is_subset(&read_data.file_hashes) {
+      let has_new_files = write_data
+        .formatted_files
+        .iter()
+        .any(|(path_hash, content_hash)| read_data.formatted_files.get(path_hash) != Some(content_hash));
+      if !has_new_files && write_data.file_stats == read_data.file_stats {
         log_debug!(self.environment, "Incremental file unchanged. Skipping write.");
         return;
       }
-      // a partial run keeps the hashes of the files it didn't see, while a full
-      // run writes only what it saw so the hashes of changed and deleted files
-      // get pruned
+      // a partial run keeps the entries of the files it didn't see, while a full
+      // run writes only what it saw so the entries of deleted files get pruned
+      // (a changed file replaces its entry either way)
       if self.is_partial_run {
-        write_data.file_hashes.extend(&read_data.file_hashes);
+        for (path_hash, content_hash) in &read_data.formatted_files {
+          write_data.formatted_files.entry(*path_hash).or_insert(*content_hash);
+        }
       }
     }
     write_incremental(&self.file_path, &write_data, &self.environment);
   }
+}
+
+/// Gets the hash of a file's path relative to the config directory, so that the
+/// entries are still found after the directory is moved.
+pub(super) fn get_relative_path_hash(base_path: &Path, file_path: &Path) -> PathHash {
+  let relative_path = file_path.strip_prefix(base_path).unwrap_or(file_path);
+  let mut hasher = FastInsecureHasher::default();
+  // hashed by component so that it's the same with either path separator, because
+  // the incremental file in node_modules may be shared between Windows and WSL
+  for component in relative_path.components() {
+    let bytes = component.as_os_str().as_encoded_bytes();
+    // the lengths separate the components
+    hasher.write_usize(bytes.len());
+    hasher.write(bytes);
+  }
+  hasher.finish()
 }
 
 fn read_incremental(file_path: impl AsRef<Path>, use_file_stats: bool, environment: &impl Environment) -> Option<IncrementalFileData> {
@@ -269,65 +302,100 @@ fn write_incremental(file_path: impl AsRef<Path>, file_data: &IncrementalFileDat
   }
 }
 
-/// Gets the hash of a file's path relative to the config directory and its contents.
-fn get_relative_file_hash(relative_path: &Path, file_text: &[u8]) -> u64 {
-  let mut hasher = FastInsecureHasher::default();
-  // hashed by component so that it's the same with either path separator, because
-  // the incremental file in node_modules may be shared between Windows and WSL
-  for component in relative_path.components() {
-    let bytes = component.as_os_str().as_encoded_bytes();
-    // the lengths separate the components, and a component is never empty, so
-    // a zero length separates the path from the contents
-    hasher.write_usize(bytes.len());
-    hasher.write(bytes);
-  }
-  hasher.write_usize(0);
-  hasher.write(file_text);
-  hasher.finish()
-}
-
 #[cfg(test)]
 mod test {
-  use std::path::PathBuf;
-
   use super::*;
+  use crate::environment::TestEnvironment;
 
   #[test]
-  fn relative_file_hash_is_same_for_either_path_separator() {
-    let text = b"text";
-    let hash = get_relative_file_hash(Path::new("src/a.json"), text);
+  fn relative_path_hash_is_same_for_either_path_separator() {
+    let base_path = Path::new("/base");
+    let hash = get_relative_path_hash(base_path, Path::new("/base/src/a.json"));
+    assert_eq!(get_relative_path_hash(Path::new("/other"), Path::new("/other/src/a.json")), hash);
     // joined with a backslash on Windows, where both are separators
-    let native_path = ["src", "a.json"].iter().collect::<PathBuf>();
-    assert_eq!(get_relative_file_hash(&native_path, text), hash);
-    assert_ne!(get_relative_file_hash(Path::new("src/b.json"), text), hash);
-    assert_ne!(get_relative_file_hash(Path::new("src/a.json"), b"other"), hash);
+    let native_path = ["/base", "src", "a.json"].iter().collect::<PathBuf>();
+    assert_eq!(get_relative_path_hash(base_path, &native_path), hash);
+    assert_ne!(get_relative_path_hash(base_path, Path::new("/base/src/b.json")), hash);
+    assert_ne!(get_relative_path_hash(base_path, Path::new("/base/srca.json")), hash);
+  }
+
+  #[test]
+  fn partial_run_replaces_a_changed_file() {
+    let environment = TestEnvironment::new();
+    environment.write_file("/a.txt", "a").unwrap();
+    environment.write_file("/b.txt", "b").unwrap();
+    let new_file = |is_partial_run: bool| {
+      IncrementalFile::new(
+        IncrementalFilePath {
+          path: environment.canonicalize_maybe_not_exists("/incremental").unwrap(),
+          base_path: environment.canonicalize("/").unwrap(),
+          use_file_stats: false,
+        },
+        1,
+        is_partial_run,
+        environment.clone(),
+      )
+    };
+    let read_formatted_files = || {
+      IncrementalFileData::from_bytes(&environment.read_file_bytes("/incremental").unwrap(), false)
+        .unwrap()
+        .formatted_files
+    };
+
+    let file = new_file(false);
+    for path in ["/a.txt", "/b.txt"] {
+      let text = file.read_file(Path::new(path)).unwrap().unwrap();
+      file.update_unchanged_file(Path::new(path), &text);
+    }
+    file.write();
+    assert_eq!(read_formatted_files().len(), 2);
+
+    // a partial run that sees a changed file replaces its entry and keeps the other one
+    environment.write_file("/a.txt", "changed").unwrap();
+    let file = new_file(true);
+    let text = file.read_file(Path::new("/a.txt")).unwrap().unwrap();
+    file.update_unchanged_file(Path::new("/a.txt"), &text);
+    file.write();
+    let formatted_files = read_formatted_files();
+    assert_eq!(formatted_files.len(), 2);
+    assert_eq!(
+      formatted_files[&get_relative_path_hash(Path::new("/"), Path::new("/a.txt"))],
+      get_bytes_hash(b"changed")
+    );
+
+    // both files are known to be formatted
+    let file = new_file(true);
+    assert_eq!(file.read_file(Path::new("/a.txt")).unwrap(), None);
+    assert_eq!(file.read_file(Path::new("/b.txt")).unwrap(), None);
   }
 
   #[test]
   fn serializes() {
     let mut data = IncrementalFileData {
       plugins_hash: 1,
-      file_hashes: HashSet::from([6, 5]),
+      formatted_files: FormattedFiles::from([(6, 9), (5, 8)]),
       file_stats: None,
     };
-    assert_serializes(&data, &[1, 5, 6]);
+    assert_serializes(&data, &[1, 5, 8, 6, 9]);
 
     data.file_stats = Some(Default::default());
-    assert_serializes(&data, &[1, 0, 5, 6]);
+    assert_serializes(&data, &[1, 0, 5, 8, 6, 9]);
 
     data.file_stats = Some(FileStatEntries::from([
       (3, FileStatEntry { stat_hash: 8, content_hash: 6 }),
       (2, FileStatEntry { stat_hash: 7, content_hash: 5 }),
     ]));
-    assert_serializes(&data, &[1, 2, 2, 7, 5, 3, 8, 6, 5, 6]);
+    assert_serializes(&data, &[1, 2, 2, 7, 5, 3, 8, 6, 5, 8, 6, 9]);
 
-    // too short, part of a hash, and a count that's more than what's there
+    // too short, part of a hash, a count that's more than what's there, and a
+    // path hash without a content hash
     for use_file_stats in [false, true] {
       assert!(IncrementalFileData::from_bytes(&[], use_file_stats).is_none());
       assert!(IncrementalFileData::from_bytes(&[0; 25], use_file_stats).is_none());
     }
     assert!(IncrementalFileData::from_bytes(&to_bytes(&[1]), true).is_none());
     assert!(IncrementalFileData::from_bytes(&to_bytes(&[1, u64::MAX, 2, 7, 5]), true).is_none());
+    assert!(IncrementalFileData::from_bytes(&to_bytes(&[1, 5, 8, 6]), false).is_none());
   }
 
   #[track_caller]
@@ -336,7 +404,7 @@ mod test {
     assert_eq!(bytes, to_bytes(expected));
     let read_data = IncrementalFileData::from_bytes(&bytes, data.file_stats.is_some()).unwrap();
     assert_eq!(read_data.plugins_hash, data.plugins_hash);
-    assert_eq!(read_data.file_hashes, data.file_hashes);
+    assert_eq!(read_data.formatted_files, data.formatted_files);
     assert_eq!(read_data.file_stats, data.file_stats);
   }
 
