@@ -381,7 +381,7 @@ fn output_difference(options: OutputDifferenceOptions, environment: &impl Enviro
     Err(err) => {
       log_warn!(
         environment,
-        "Failed outputting difference for {}. Coult not get formatted text as utf-8. {}",
+        "Failed outputting difference for {}. Could not get formatted text as utf-8. {}",
         file_path.display(),
         error_to_string(&err)
       );
@@ -6095,7 +6095,7 @@ text2"
         concat!(
           "Error formatting /file1.txt. Message: Formatting succeeded initially, but failed when ensuring a ",
           "stable format. This is most likely a bug in the plugin where the text it produces is not ",
-          "syntatically correct. Please report this as a bug to the plugin that formatted this file.\n\n",
+          "syntactically correct. Please report this as a bug to the plugin that formatted this file.\n\n",
           "Did error."
         )
         .to_string()

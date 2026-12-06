@@ -513,7 +513,7 @@ pub async fn stabilize_format_text<TFuture: Future<Output = Result<Arc<Vec<u8>>,
         return Err(FormatError::new(format!(
           concat!(
             "Formatting succeeded initially, but failed when ensuring a stable format. ",
-            "This is most likely a bug in the plugin where the text it produces is not syntatically correct. ",
+            "This is most likely a bug in the plugin where the text it produces is not syntactically correct. ",
             "Please report this as a bug to the plugin that formatted this file.\n\n{}"
           ),
           error_to_string(&err),
