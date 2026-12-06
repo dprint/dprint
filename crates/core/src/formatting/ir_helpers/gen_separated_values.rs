@@ -334,7 +334,7 @@ where
       items.push_signal(Signal::PossibleNewLineIfAboveWidth(if opts.force_possible_newline_at_start {
         0
       } else {
-        indent_width + if has_start_space { 1 } else { 0 }
+        indent_width.saturating_add(if has_start_space { 1 } else { 0 })
       }));
     }
     items.extend(generated_values_items);
@@ -778,5 +778,28 @@ fn get_is_multi_line_for_multi_line<'a>(
     } else {
       has_multi_line_value && !allows_single_line
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn max_indent_width_with_space_at_start() {
+    let arena = Arena::new();
+    let result = gen_separated_values(
+      |_| vec![GeneratedValue::from_items("a".into_print_items(&arena))],
+      GenSeparatedValuesOptions {
+        prefer_hanging: false,
+        force_use_new_lines: false,
+        max_blank_lines: 0,
+        indent_width: u8::MAX,
+        single_line_options: SingleLineOptions::surrounded_line(&arena),
+        multi_line_options: MultiLineOptions::surround_newlines_indented(),
+        force_possible_newline_at_start: false,
+      },
+    );
+    assert!(!result.items.is_empty());
   }
 }
