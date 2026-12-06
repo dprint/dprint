@@ -63,12 +63,11 @@ fn is_process_active(process_id: u32) -> bool {
 
   unsafe {
     let process = OpenProcess(SYNCHRONIZE, FALSE, process_id as DWORD);
-    let result = if process == NULL {
-      false
-    } else {
-      WaitForSingleObject(process, 0) == WAIT_TIMEOUT
-    };
+    if process == NULL {
+      return false;
+    }
 
+    let result = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
     CloseHandle(process);
     result
   }
