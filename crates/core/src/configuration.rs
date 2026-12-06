@@ -379,6 +379,10 @@ where
   }
 }
 
+/// If the provided key exists, takes its array value from the provided config and
+/// returns its items, which are each resolved with the provided function.
+/// If the provided key does not exist or is null, it returns None.
+/// Adds a diagnostic if the value is not an array.
 pub fn get_nullable_vec<T: std::str::FromStr>(
   config: &mut ConfigKeyMap,
   key: &str,
@@ -396,6 +400,8 @@ pub fn get_nullable_vec<T: std::str::FromStr>(
         }
         Some(result)
       }
+      // the same as `get_nullable_value`, where null is the same as not specifying it
+      ConfigKeyValue::Null => None,
       _ => {
         diagnostics.push(ConfigurationDiagnostic {
           property_name: key.to_string(),
@@ -590,5 +596,27 @@ mod test {
     assert_eq!(diagnostics.len(), 1);
     assert_eq!(diagnostics[0].message, "The configuration key was renamed to 'newProp'");
     assert_eq!(diagnostics[0].property_name, "oldProp");
+  }
+
+  #[test]
+  fn get_nullable_vec_for_null_and_non_array() {
+    let get_item = |value: ConfigKeyValue, _: usize, _: &mut Vec<ConfigurationDiagnostic>| match value {
+      ConfigKeyValue::String(value) => Some(value),
+      _ => None,
+    };
+    let mut config = ConfigKeyMap::new();
+    let mut diagnostics = Vec::new();
+    config.insert("array".to_string(), ConfigKeyValue::Array(vec![ConfigKeyValue::from_str("a")]));
+    config.insert("null".to_string(), ConfigKeyValue::Null);
+    config.insert("string".to_string(), ConfigKeyValue::from_str("a"));
+    assert_eq!(get_nullable_vec(&mut config, "array", get_item, &mut diagnostics), Some(vec!["a".to_string()]));
+    assert_eq!(get_nullable_vec(&mut config, "null", get_item, &mut diagnostics), None);
+    assert_eq!(get_nullable_vec(&mut config, "missing", get_item, &mut diagnostics), None);
+    assert!(diagnostics.is_empty());
+    assert_eq!(get_nullable_vec(&mut config, "string", get_item, &mut diagnostics), None);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].message, "Expected an array.");
+    assert_eq!(diagnostics[0].property_name, "string");
+    assert!(config.is_empty());
   }
 }
