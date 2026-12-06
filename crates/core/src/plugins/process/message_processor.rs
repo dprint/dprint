@@ -51,6 +51,8 @@ enum MessageProcessorError {
   ConfigNotFound(FormatConfigId),
   #[error("Could not deserialize the check config updates message body.")]
   DeserializeCheckConfigUpdates(#[source] serde_json::Error),
+  #[error("Could not deserialize the override config.")]
+  DeserializeOverrideConfig(#[source] serde_json::Error),
   #[error("Cannot host format with a plugin.")]
   CannotHostFormat,
 }
@@ -212,7 +214,14 @@ pub async fn handle_process_stdio_messages<THandler: AsyncPluginHandler>(handler
                   config.config.clone()
                 } else {
                   let mut config_map = config.config_map.clone();
-                  let override_config_map: ConfigKeyMap = serde_json::from_slice(&body.override_config)?;
+                  let override_config_map: ConfigKeyMap = match serde_json::from_slice(&body.override_config) {
+                    Ok(override_config_map) => override_config_map,
+                    Err(err) => {
+                      // fail only this request rather than every message after it
+                      send_error_response(&context, message.id, MessageProcessorError::DeserializeOverrideConfig(err).into());
+                      continue;
+                    }
+                  };
                   for (key, value) in override_config_map {
                     config_map.insert(key, value);
                   }
@@ -265,7 +274,7 @@ pub async fn handle_process_stdio_messages<THandler: AsyncPluginHandler>(handler
         MessageBody::Error(body) => {
           let text = String::from_utf8_lossy(&body.data);
           if let Some(sender) = context.format_host_senders.take(body.message_id) {
-            sender.send(Err(text.into_owned().into())).unwrap();
+            let _ignore = sender.send(Err(text.into_owned().into()));
           } else {
             #[allow(clippy::print_stderr)]
             {
@@ -275,7 +284,7 @@ pub async fn handle_process_stdio_messages<THandler: AsyncPluginHandler>(handler
         }
         MessageBody::FormatResponse(body) => {
           if let Some(sender) = context.format_host_senders.take(body.message_id) {
-            sender.send(Ok(body.data)).unwrap();
+            let _ignore = sender.send(Ok(body.data));
           }
         }
         MessageBody::Success(_) | MessageBody::DataResponse(_) => {
@@ -301,7 +310,9 @@ fn host_format<TConfiguration: Serialize + Clone + Send + Sync>(
 ) -> LocalBoxFuture<'static, FormatResult> {
   let (tx, rx) = tokio::sync::oneshot::channel::<FormatResult>();
   let id = context.id_generator.next();
-  context.format_host_senders.store(id, tx);
+  // removes the sender once this finishes, which is also when it's cancelled or
+  // dropped, so a response from the host that arrives after that is ignored
+  let sender_guard = context.format_host_senders.store_with_owned_guard(id, tx);
 
   context
     .stdout_writer
@@ -323,6 +334,7 @@ fn host_format<TConfiguration: Serialize + Clone + Send + Sync>(
   let original_message_id = id;
 
   async move {
+    let _sender_guard = sender_guard;
     tokio::select! {
       _ = token.wait_cancellation() => {
         // send a cancellation to the host
@@ -405,4 +417,33 @@ fn schema_establishment_phase<TRead: Read + Unpin, TWrite: Write + Unpin>(
   stdout.flush()?;
 
   Ok(())
+}
+
+#[cfg(test)]
+mod test {
+  use std::path::PathBuf;
+
+  use super::*;
+
+  #[tokio::test]
+  async fn removes_host_format_sender_when_cancelled() {
+    let context = ProcessContext::<()>::new(SingleThreadMessageWriter::for_stdin(MessageWriter::new(std::io::sink())));
+    let token = Arc::new(CancellationToken::new());
+    let future = host_format(
+      &context,
+      1,
+      HostFormatRequest {
+        file_path: PathBuf::from("file.txt"),
+        file_bytes: Vec::new(),
+        range: None,
+        override_config: Default::default(),
+        token: token.clone(),
+      },
+    );
+    token.cancel();
+    assert_eq!(future.await.unwrap(), None);
+    // otherwise a response from the host after the cancellation is sent to
+    // a receiver that was dropped
+    assert!(context.format_host_senders.take_all().is_empty());
+  }
 }
