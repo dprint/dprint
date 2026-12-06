@@ -209,22 +209,20 @@ impl ProcessPluginCommunicator {
       let schema_version = get_plugin_schema_version(&mut stdout_reader, &mut stdin_writer).map_err(CommunicatorError::SchemaVerification)?;
       Ok::<_, FormatError>((stdout_reader, stdin_writer, schema_version))
     })
-    .await;
+    .await
+    .map_err(FormatError::from)
+    .and_then(|result| result);
     let (mut stdout_reader, stdin_writer, schema_version) = match handshake_result {
-      Ok(Ok(value)) => value,
-      Ok(Err(err)) => {
+      Ok(value) => value,
+      Err(err) => {
         // otherwise the process may keep running
         process.kill();
         return Err(err);
       }
-      Err(err) => {
-        process.kill();
-        return Err(err.into());
-      }
     };
 
     if schema_version != PLUGIN_SCHEMA_VERSION {
-      // kill the process to prevent it from ouputting to stderr
+      // kill the process to prevent it from outputting to stderr
       process.kill();
       let err = if schema_version < PLUGIN_SCHEMA_VERSION {
         CommunicatorError::PluginTooOld {
