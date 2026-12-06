@@ -742,8 +742,10 @@ impl<'a> Printer<'a> {
     self.resolving_save_point.take();
     let is_same_path = value.unwrap_or(false) == printed_value.unwrap_or(false);
     let is_same = if condition.is_stored {
-      // the conditions using its value got what it was
-      value == printed_value || is_same_path && condition.is_unknown_same_as_false
+      // the conditions using its value got what it was, unless one before it looked ahead at it,
+      // which is only gone back to once it's printed again with its value
+      value == printed_value
+        || is_same_path && condition.is_unknown_same_as_false && !self.look_ahead_save_points.contains(LookAheadKey::Condition(condition_id))
     } else {
       is_same_path
     };
