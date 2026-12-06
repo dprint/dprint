@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::hash::Hasher;
 use std::path::Path;
-use std::path::PathBuf;
 use std::time::Duration;
 use std::time::SystemTime;
 
@@ -9,7 +8,6 @@ use parking_lot::Mutex;
 
 use crate::environment::Environment;
 use crate::utils::FastInsecureHasher;
-use crate::utils::get_bytes_hash;
 use crate::utils::has_fast_file_stat;
 
 use super::IncrementalMode;
@@ -65,101 +63,41 @@ pub fn should_use_file_stats(mode: IncrementalMode, environment: &impl Environme
   }
 }
 
-/// The stats of files and the hash of the contents they had, which is for
-/// knowing a file's hash without having to open it.
+/// The stats of files, which are for knowing that a file wasn't changed without
+/// having to open it.
 pub struct FileStats<TEnvironment: Environment> {
   environment: TEnvironment,
-  base_path: PathBuf,
   start_time: SystemTime,
-  read_entries: FileStatEntries,
   /// The stats the files had before they were read this run.
   found_stats: Mutex<HashMap<PathHash, StatHash>>,
-  write_entries: Mutex<FileStatEntries>,
 }
 
-pub type FileStatEntries = HashMap<PathHash, FileStatEntry>;
-type PathHash = u64;
-type StatHash = u64;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FileStatEntry {
-  pub stat_hash: StatHash,
-  pub content_hash: u64,
-}
-
-/// What was found for a file.
-pub struct FoundFile {
-  path_hash: PathHash,
-  /// `None` when the stats can't be trusted to change when the file does.
-  stat_hash: Option<StatHash>,
-  /// The hash of the file's contents when it's not changed since it was stored.
-  pub content_hash: Option<u64>,
-}
+pub type PathHash = u64;
+pub type StatHash = u64;
 
 impl<TEnvironment: Environment> FileStats<TEnvironment> {
-  pub fn new(base_path: PathBuf, read_entries: FileStatEntries, environment: &TEnvironment) -> Self {
+  pub fn new(environment: &TEnvironment) -> Self {
     Self {
-      base_path,
       start_time: environment.sys_time_now(),
       environment: environment.clone(),
-      read_entries,
       found_stats: Default::default(),
-      write_entries: Default::default(),
     }
   }
 
-  /// Stats a file, which needs to be done before the file is read.
-  pub fn find(&self, path: &Path) -> FoundFile {
-    let path_hash = self.get_path_hash(path);
-    let stat_hash = self.get_stat_hash(path);
-    FoundFile {
-      path_hash,
-      stat_hash,
-      content_hash: self
-        .read_entries
-        .get(&path_hash)
-        .filter(|entry| Some(entry.stat_hash) == stat_hash)
-        .map(|entry| entry.content_hash),
-    }
+  /// Remembers the stats a file had before it was read, for when it's later
+  /// found to be formatted.
+  pub fn set_found(&self, path_hash: PathHash, stat_hash: StatHash) {
+    self.found_stats.lock().insert(path_hash, stat_hash);
   }
 
-  /// Remembers what was found for a file, which is kept as-is when it has a content hash.
-  pub fn add_found(&self, file: FoundFile) {
-    let Some(stat_hash) = file.stat_hash else {
-      return;
-    };
-    match file.content_hash {
-      Some(content_hash) => {
-        let entry = FileStatEntry { stat_hash, content_hash };
-        self.write_entries.lock().insert(file.path_hash, entry);
-      }
-      None => {
-        self.found_stats.lock().insert(file.path_hash, stat_hash);
-      }
-    }
+  /// Takes the stats a file had before it was read.
+  pub fn take_found(&self, path_hash: PathHash) -> Option<StatHash> {
+    self.found_stats.lock().remove(&path_hash)
   }
 
-  /// Stores the hash of the contents that were read for a file.
-  pub fn set_content_hash(&self, path: &Path, content_hash: u64) {
-    let path_hash = self.get_path_hash(path);
-    let stat_hash = self.found_stats.lock().remove(&path_hash);
-    if let Some(stat_hash) = stat_hash {
-      self.write_entries.lock().insert(path_hash, FileStatEntry { stat_hash, content_hash });
-    }
-  }
-
-  /// Gets the entries to store, where a partial run keeps the ones it didn't see.
-  pub fn entries(&self, is_partial_run: bool) -> FileStatEntries {
-    let mut entries = self.write_entries.lock().clone();
-    if is_partial_run {
-      for (path_hash, entry) in &self.read_entries {
-        entries.entry(*path_hash).or_insert(*entry);
-      }
-    }
-    entries
-  }
-
-  fn get_stat_hash(&self, path: &Path) -> Option<StatHash> {
+  /// Gets the hash of a file's stats, which needs to be done before the file is
+  /// read. `None` when the stats can't be trusted to change when the file does.
+  pub fn get_stat_hash(&self, path: &Path) -> Option<StatHash> {
     // not trusting the stats on an error means the file gets read, which surfaces
     // the error when it's a problem with the file
     let stat = self.environment.file_stat(path).ok()?;
@@ -177,13 +115,6 @@ impl<TEnvironment: Environment> FileStats<TEnvironment> {
     hasher.write_u128(stat.file_id);
     hasher.write_u64(stat.device_id);
     Some(hasher.finish())
-  }
-
-  fn get_path_hash(&self, path: &Path) -> PathHash {
-    // relative so that the stats are still found after the directory is moved, which
-    // keeps the stats of the files and could move the incremental file along with it
-    let path = path.strip_prefix(&self.base_path).unwrap_or(path);
-    get_bytes_hash(path.as_os_str().as_encoded_bytes())
   }
 }
 
@@ -307,77 +238,26 @@ mod test {
   }
 
   #[test]
-  fn keeps_entries() {
-    if !has_fast_file_stat() {
-      return;
-    }
-    let temp_dir = tempfile::tempdir().unwrap();
-    let paths = ["a", "b", "c"].map(|name| temp_dir.path().join(name));
-    for path in &paths {
-      std::fs::write(path, "text").unwrap();
-    }
-    let new_stats = |entries: FileStatEntries| {
-      let mut stats = new_stats();
-      stats.start_time += Duration::from_secs(100);
-      stats.read_entries = entries;
-      stats
-    };
-    let find_hashes = |entries: &FileStatEntries| {
-      let stats = new_stats(entries.clone());
-      paths.iter().map(|path| stats.find(path).content_hash).collect::<Vec<_>>()
-    };
-    let add_all = |stats: &FileStats<RealEnvironment>, paths: &[PathBuf]| paths.iter().for_each(|path| stats.add_found(stats.find(path)));
-
-    let stats = new_stats(Default::default());
-    stats.set_content_hash(&paths[0], 5); // the stats from before reading it aren't known
-    add_all(&stats, &paths);
-    stats.set_content_hash(&paths[1], 1);
-    stats.set_content_hash(&paths[2], 2);
-    let entries = stats.entries(false);
-    assert_eq!(find_hashes(&entries), vec![None, Some(1), Some(2)]);
-
-    // partial run
-    let stats = new_stats(entries);
-    add_all(&stats, &paths[..1]);
-    stats.set_content_hash(&paths[0], 3);
-    let entries = stats.entries(true);
-    assert_eq!(find_hashes(&entries), vec![Some(3), Some(1), Some(2)]);
-
-    // a full run only keeps what it saw
-    let stats = new_stats(entries);
-    add_all(&stats, &paths[1..]);
-    assert_eq!(find_hashes(&stats.entries(false)), vec![None, Some(1), Some(2)]);
-  }
-
-  #[test]
-  fn finds_entries_after_moving_directory() {
+  fn stat_hash_is_same_after_moving_directory() {
     if !has_fast_file_stat() {
       return;
     }
     let temp_dir = tempfile::tempdir().unwrap();
     let dirs = ["a", "b"].map(|name| temp_dir.path().join(name));
-    let new_stats = |dir: &Path, entries: FileStatEntries| {
-      let mut stats = new_stats();
-      stats.start_time += Duration::from_secs(100);
-      stats.base_path = dir.to_path_buf();
-      stats.read_entries = entries;
-      stats
-    };
+    let mut stats = new_stats();
+    stats.start_time += Duration::from_secs(100);
     std::fs::create_dir(&dirs[0]).unwrap();
     std::fs::write(dirs[0].join("file"), "text").unwrap();
-    let stats = new_stats(&dirs[0], Default::default());
-    stats.add_found(stats.find(&dirs[0].join("file")));
-    stats.set_content_hash(&dirs[0].join("file"), 1);
+    let stat_hash = stats.get_stat_hash(&dirs[0].join("file"));
+    assert!(stat_hash.is_some());
 
     std::fs::rename(&dirs[0], &dirs[1]).unwrap();
-    let stats = new_stats(&dirs[1], stats.entries(false));
-    assert_eq!(stats.find(&dirs[1].join("file")).content_hash, Some(1));
+    assert_eq!(stats.get_stat_hash(&dirs[1].join("file")), stat_hash);
 
     // a copy has the same relative path, but isn't the same file
     std::fs::create_dir(&dirs[0]).unwrap();
     std::fs::copy(dirs[1].join("file"), dirs[0].join("file")).unwrap();
-    let stats = new_stats(&dirs[0], stats.read_entries);
-    assert_eq!(stats.find(&dirs[0].join("file")).content_hash, None);
+    assert_ne!(stats.get_stat_hash(&dirs[0].join("file")), stat_hash);
   }
 
   fn new_stats() -> FileStats<RealEnvironment> {
@@ -388,12 +268,9 @@ mod test {
     })
     .unwrap();
     FileStats {
-      base_path: PathBuf::from("/"),
-      read_entries: Default::default(),
       start_time: SystemTime::now(),
       environment,
       found_stats: Default::default(),
-      write_entries: Default::default(),
     }
   }
 }
