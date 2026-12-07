@@ -16,6 +16,7 @@ It formats the following languages:
 - Markdown and MDX
 - HTML, Vue, and MJML
 - Handlebars
+- Svelte
 - TOML
 
 Code embedded in these files is also formatted (ex. CSS in a JavaScript template literal, code blocks in Markdown, or the scripts and styles of an HTML or Vue file).
@@ -62,7 +63,7 @@ Every language is formatted by default. To have the plugin leave the files of a 
 }
 ```
 
-The languages are `javascript`, `typescript`, `json`, `jsonc`, `json5`, `css`, `scss`, `less`, `yaml`, `markdown`, `mdx`, `graphql`, `handlebars`, `html`, `vue`, `mjml`, and `toml`. JSX is part of `javascript` and TSX is part of `typescript`. Prettier has no TOML, so it is formatted the way oxfmt formats it with every flavor.
+The languages are `javascript`, `typescript`, `json`, `jsonc`, `json5`, `css`, `scss`, `less`, `yaml`, `markdown`, `mdx`, `graphql`, `handlebars`, `html`, `vue`, `mjml`, `svelte`, and `toml`. JSX is part of `javascript` and TSX is part of `typescript`. Prettier has no TOML, so it is formatted the way oxfmt formats it with every flavor.
 
 A disabled language's files are no longer matched by this plugin, so dprint formats them with the next plugin that matches them, if any. This only decides which files are formatted: code embedded in a file of an enabled language is still formatted (ex. CSS in a JavaScript template literal when `css.enabled` is `false`).
 
@@ -108,7 +109,7 @@ With `"flavor": "oxfmt"` the plugin prints what [oxfmt](https://oxc.rs/docs/guid
 These need the file system or JavaScript packages, which a Wasm plugin has neither of:
 
 - `sortTailwindcss`, which asks the `tailwindcss` package of the project for the order of the classes.
-- Plugins of Prettier other than the three above, and so the languages that only a plugin reads (ex. Svelte and Astro).
+- Plugins of Prettier other than the three above, and so the languages that only a plugin reads (ex. Astro).
 
 ## Using with other plugins
 
