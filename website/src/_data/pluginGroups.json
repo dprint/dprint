@@ -39,21 +39,27 @@
     "kind": "wrapper",
     "plugins": [
       { "slug": "prettier", "info": "dprint-plugin-prettier", "name": "Prettier", "ext": "multi-language" },
-      { "slug": "biome", "info": "dprint-plugin-biome", "playground": true, "name": "Biome", "ext": "JS · TS · JSON" },
-      { "slug": "oxc", "info": "dprint-plugin-oxc", "playground": true, "name": "Oxc", "ext": "JS · TS · JSON · CSS · GraphQL · YAML · TOML · Markdown" },
+      { "slug": "biome", "info": "dprint-plugin-biome", "playground": true, "name": "Biome", "ext": "JS · TS · JSON · CSS · GraphQL" },
+      {
+        "slug": "oxc",
+        "info": "dprint-plugin-oxc",
+        "playground": true,
+        "name": "Oxc",
+        "ext": "JS · TS · JSON · CSS · GraphQL · YAML · TOML · Markdown · HTML · Vue"
+      },
       {
         "slug": "bun",
         "info": "dprint-plugin-bun",
         "playground": true,
         "name": "Bun",
-        "ext": "JS · TS · JSON · CSS · GraphQL · YAML · TOML · Markdown · HTML · Vue"
+        "ext": "JS · TS · JSON · CSS · GraphQL · YAML · TOML · Markdown · HTML · Vue · Svelte · Handlebars"
       },
       {
         "slug": "tidy",
         "info": "dprint-plugin-tidy",
         "playground": true,
         "name": "tidy",
-        "ext": "HTML · Vue · CSS · JSON · YAML · TOML · XML · GraphQL · INI · Dockerfile · Markdown · JS · TS"
+        "ext": "HTML · Vue · Handlebars · CSS · JSON · YAML · TOML · XML · GraphQL · INI · Dockerfile · Markdown · JS · TS"
       },
       { "slug": "ruff", "info": "dprint-plugin-ruff", "playground": true, "name": "Ruff", "ext": "Python" },
       { "slug": "mago", "info": "dprint-plugin-mago", "playground": true, "name": "Mago", "ext": "PHP" },

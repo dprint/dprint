@@ -13,8 +13,10 @@ Wrapper plugin that formats files via [Oxc](https://oxc.rs). It formats the lang
 - YAML
 - TOML
 - Markdown
+- HTML and XHTML (including Angular templates named `*.component.html`)
+- Vue
 
-Code embedded in these files is also formatted (ex. CSS or GraphQL in a JavaScript template literal).
+Code embedded in these files is also formatted (ex. CSS or GraphQL in a JavaScript template literal, or code blocks in Markdown).
 
 ## Install and Setup
 
@@ -41,6 +43,23 @@ This will update your config file to have an entry for the plugin. Then optional
 
 The configuration is shared between the languages. For example, `quoteStyle` applies to JavaScript, CSS, YAML, and so on.
 
+### Disabling languages
+
+Every language is formatted by default. To have the plugin leave the files of a language alone, set its `<language>.enabled` option to `false`:
+
+```json
+{
+  "oxc": {
+    "markdown.enabled": false,
+    "yaml.enabled": false
+  }
+}
+```
+
+The languages are `javascript`, `typescript`, `json`, `jsonc`, `json5`, `graphql`, `css`, `scss`, `less`, `yaml`, `markdown`, `toml`, `html`, and `vue`. JSX is part of `javascript`, TSX is part of `typescript`, and Angular templates are part of `html`.
+
+A disabled language's files are no longer matched by this plugin, so dprint formats them with the next plugin that matches them, if any. This only decides which files are formatted: code embedded in a file of an enabled language is still formatted (ex. CSS in a JavaScript template literal when `css.enabled` is `false`).
+
 ## Using with other plugins
 
 This plugin formats many kinds of files, so it may match the same files as another plugin in your config file. The order of the `"plugins"` array defines the precedence, so list a plugin before this one to have it format the files they both match:
@@ -55,4 +74,4 @@ This plugin formats many kinds of files, so it may match the same files as anoth
 }
 ```
 
-For more fine grained control, see [associations](/config/#associations).
+For more fine grained control, see [associations](/config/#associations) or see [disabling languages](#disabling-languages).

@@ -4,7 +4,7 @@ description: Documentation on the markup_fmt code formatting plugin for dprint.
 layout: layouts/plugin.njk
 ---
 
-Plugin that formats HTML, Vue, Svelte, Astro, Angular, Jinja, Twig, Nunjucks, Vento, Mustache, and XML files via [markup_fmt](https://github.com/g-plane/markup_fmt).
+Plugin that formats HTML, Vue, Svelte, Astro, Angular, Jinja, Twig, Nunjucks, Vento, Mustache, Handlebars, and XML files via [markup_fmt](https://github.com/g-plane/markup_fmt).
 
 ## Install and Setup
 
