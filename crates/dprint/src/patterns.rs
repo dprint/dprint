@@ -245,18 +245,16 @@ impl FileNamePatterns {
       return false;
     }
     if let Some(extensions) = name.strip_prefix("*.") {
-      let extensions = match extensions.strip_prefix('{').and_then(|e| e.strip_suffix('}')) {
-        Some(group) => group.split(',').collect::<Vec<_>>(),
-        None => vec![extensions],
+      let (extensions, is_group) = match extensions.strip_prefix('{').and_then(|e| e.strip_suffix('}')) {
+        Some(group) => (group, true),
+        None => (extensions, false),
       };
-      // an extension with a dot would be a suffix instead
-      if extensions
-        .iter()
-        .any(|extension| extension.is_empty() || !is_literal_name(extension) || extension.contains('.'))
-      {
+      // a comma outside a group is part of the extension, and an extension
+      // with a dot would be a suffix instead
+      if !is_group && extensions.contains(',') || extensions.split(',').any(|extension| !is_literal_name(extension) || extension.contains('.')) {
         return false;
       }
-      self.extensions.extend(extensions.into_iter().map(ToOwned::to_owned));
+      self.extensions.extend(extensions.split(',').map(ToOwned::to_owned));
       true
     } else if let Some(prefix) = name.strip_suffix('*') {
       if prefix.is_empty() || !is_literal_name(prefix) {
@@ -693,6 +691,7 @@ mod test {
       &["!**/*.cfg", "**/yes.cfg"],
       &[
         "**/*.tar.gz",
+        "**/*.a,b",
         "**/*.{a.b,c}",
         "**/*.[ch]",
         "**/?.md",
@@ -700,8 +699,9 @@ mod test {
         "#x",
         "**/*.{}",
         "**/*.",
-        "**",
       ],
+      // matches every path, so it's on its own
+      &["**"],
       &["src/*.cfg", "./*.ini", "**/dir/*.cfg", "**/dir/"],
     ];
     let paths = [
@@ -725,6 +725,8 @@ mod test {
       "/base/x/.npmrc",
       "/base/.yarnrc",
       "/base/a.tar.gz",
+      "/base/x.a,b",
+      "/base/x.a",
       "/base/a.a.b",
       "/base/a.c",
       "/base/a.h",
