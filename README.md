@@ -48,6 +48,7 @@ Repos:
 - [dprint-plugin-buildifier](https://github.com/dprint/dprint-plugin-buildifier) - buildifier (Bazel/Starlark) wrapper plugin.
 - [dprint-plugin-wat](https://github.com/dprint/dprint-plugin-wat) - wat_formatter (WebAssembly Text Format) wrapper plugin.
 - [dprint-plugin-ruff](https://github.com/dprint/dprint-plugin-ruff) - Ruff (Python) wrapper plugin.
+- [dprint-plugin-rustfmt](https://github.com/dprint/dprint-plugin-rustfmt) - rustfmt (Rust) wrapper plugin.
 - [dprint-plugin-exec](https://github.com/dprint/dprint-plugin-exec) - Formats code with any CLI executable.
 - [Malva](https://github.com/g-plane/malva) - CSS, SCSS, Sass, and Less formatter
 - [markup_fmt](https://github.com/g-plane/markup_fmt) - HTML, Vue, Svelte, Astro, Angular, Jinja, Twig, Nunjucks, Vento, Mustache, Handlebars and XML formatter.

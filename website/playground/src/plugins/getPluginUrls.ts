@@ -45,6 +45,7 @@ export function getPluginShortNameFromPluginUrl(url: string) {
     case "tidy":
     case "mago":
     case "ruff":
+    case "rustfmt":
     case "roslyn":
     case "csharpier":
     case "clang-format":
@@ -100,6 +101,8 @@ export function getLanguageFromPluginUrl(url: string) {
     case "ruff":
       // todo: specify python here eventually (probably need to upgrade the code editor)
       return "plaintext";
+    case "rustfmt":
+      return "rust";
     case "roslyn":
       return "csharp";
     case "csharpier":

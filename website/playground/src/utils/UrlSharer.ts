@@ -13,6 +13,7 @@ export const knownPlugins = new Set([
   "ini",
   "mago",
   "ruff",
+  "rustfmt",
   "roslyn",
   "csharpier",
   "clang-format",
