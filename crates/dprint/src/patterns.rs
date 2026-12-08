@@ -683,26 +683,37 @@ mod test {
   #[test]
   fn ordered_patterns_matcher_matches_file_names_like_the_glob_matcher() {
     let base = CanonicalizedPathBuf::new_for_testing("/base");
-    let pattern_sets: &[&[&str]] = &[
-      &["**/*.{cfg,ini}"],
-      &["*.cfg", "**/Dockerfile.*", "**/Containerfile"],
-      &["Dockerfile", "**/.npmrc", "*rc"],
-      &["**/*.{cfg,ini}", "!**/no.cfg"],
-      &["!**/*.cfg", "**/yes.cfg"],
-      &[
-        "**/*.tar.gz",
-        "**/*.a,b",
-        "**/*.{a.b,c}",
-        "**/*.[ch]",
-        "**/?.md",
-        "**/\\*.md",
-        "#x",
-        "**/*.{}",
-        "**/*.",
-      ],
-      // matches every path, so it's on its own
-      &["**"],
-      &["src/*.cfg", "./*.ini", "**/dir/*.cfg", "**/dir/"],
+    // whether the patterns are all matched by their file names, or all by the glob matcher
+    #[derive(PartialEq)]
+    enum Expected {
+      FileNames,
+      Glob,
+    }
+    use Expected::*;
+    // each pattern that's matched by file name is on its own, so another pattern can't hide a wrong result
+    let pattern_sets: &[(&[&str], Expected)] = &[
+      (&["**/*.{cfg,ini}"], FileNames),
+      (&["*.cfg"], FileNames),
+      (&["**/Dockerfile.*"], FileNames),
+      (&["**/Containerfile"], FileNames),
+      (&["Dockerfile"], FileNames),
+      (&["**/.npmrc"], FileNames),
+      (&["*rc"], Glob),
+      (&["**/*.{cfg,ini}", "**/Dockerfile.*", "Containerfile"], FileNames),
+      // with a negated pattern, they all go to the glob matcher
+      (&["**/*.{cfg,ini}", "!**/no.cfg"], Glob),
+      (&["!**/*.cfg", "**/yes.cfg"], Glob),
+      (&["**/*.tar.gz"], Glob),
+      (&["**/*.a,b"], Glob),
+      (&["**/*.{a.b,c}"], Glob),
+      (&["**/*.[ch]"], Glob),
+      (&["**/?.md"], Glob),
+      (&["**/\\*.md"], Glob),
+      (&["#x"], Glob),
+      (&["**/*.{}"], Glob),
+      (&["**/*."], Glob),
+      (&["**"], Glob),
+      (&["src/*.cfg", "./*.ini", "**/dir/*.cfg", "**/dir/"], Glob),
     ];
     let paths = [
       "/base/a.cfg",
@@ -720,6 +731,7 @@ mod test {
       "/base/sub/Dockerfile.dev",
       "/base/dockerfile.dev",
       "/base/Containerfile",
+      "/base/sub/Containerfile",
       "/base/Containerfile.dev",
       "/base/.npmrc",
       "/base/x/.npmrc",
@@ -742,9 +754,15 @@ mod test {
       "/other/a.cfg",
       "/other/Dockerfile.dev",
     ];
-    for patterns in pattern_sets {
+    for (patterns, expected) in pattern_sets {
       let patterns = patterns.iter().map(|p| p.to_string()).collect::<Vec<_>>();
       let matcher = OrderedPatternsMatcher::new(&patterns, (&base).into()).unwrap();
+      let file_names = &matcher.file_names;
+      let has_file_names = !file_names.extensions.is_empty() || !file_names.names.is_empty() || !file_names.prefixes.is_empty();
+      match expected {
+        FileNames => assert!(has_file_names && matcher.matcher.is_none(), "{patterns:?}"),
+        Glob => assert!(!has_file_names && matcher.matcher.is_some(), "{patterns:?}"),
+      }
       // the matcher as it was: every pattern in the glob matcher
       let reference = GlobMatcher::new(
         GlobPatterns {
