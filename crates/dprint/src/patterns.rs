@@ -146,43 +146,162 @@ impl<TEnvironment: Environment> FileMatcher<TEnvironment> {
 /// Matches paths against a list of patterns evaluated in order, like `includes`
 /// and `excludes`, where the last matching pattern wins. This is used for plugin
 /// `associations` and the `files` of plugin configuration `overrides`.
+///
+/// A path is matched for every file, so when no pattern is negated, the
+/// patterns that only look at the file's name (ex. `**/*.{ini,cfg}` or
+/// `**/Dockerfile.*`) are matched against the name directly instead of with
+/// the glob matcher, which costs a few hundred nanoseconds a path even for a
+/// single extension.
 pub struct OrderedPatternsMatcher {
-  matcher: GlobMatcher,
+  file_names: FileNamePatterns,
+  /// The patterns that aren't in `file_names`, if any.
+  matcher: Option<GlobMatcher>,
+  has_negated: bool,
 }
 
 impl OrderedPatternsMatcher {
   pub fn new(patterns: &[String], config_bases: ConfigPatternBases) -> Result<Self, GlobMatcherError> {
-    let matcher = GlobMatcher::new(
-      GlobPatterns {
-        config_includes_from_plugins: false,
-        shebangs: Vec::new(),
-        arg_includes: None,
-        config_includes: None,
-        arg_excludes: None,
-        // use an order aware exclude matcher with the patterns inverted, so a
-        // matching pattern opts the path out of being excluded and a matching
-        // negated pattern excludes it
-        config_excludes: process_config_patterns(patterns)
-          .map(|pattern| new_config_glob_pattern(pattern, config_bases).invert())
-          .collect(),
-      },
-      &GlobMatcherOptions {
-        case_sensitive: true,
-        base_dir: config_bases.floating.clone(),
-      },
-    )?;
-    Ok(Self { matcher })
+    let patterns = process_config_patterns(patterns).collect::<Vec<_>>();
+    let has_negated = patterns.iter().any(|pattern| is_negated_glob(pattern));
+    let mut file_names = FileNamePatterns::default();
+    let mut glob_patterns = Vec::new();
+    for pattern in patterns {
+      // with a negated pattern, which pattern matches last decides, so they all go to the glob matcher
+      if has_negated || !file_names.add(&pattern) {
+        glob_patterns.push(pattern);
+      }
+    }
+    file_names.sort();
+    let matcher = if glob_patterns.is_empty() {
+      None
+    } else {
+      Some(GlobMatcher::new(
+        GlobPatterns {
+          config_includes_from_plugins: false,
+          shebangs: Vec::new(),
+          arg_includes: None,
+          config_includes: None,
+          arg_excludes: None,
+          // use an order aware exclude matcher with the patterns inverted, so a
+          // matching pattern opts the path out of being excluded and a matching
+          // negated pattern excludes it
+          config_excludes: glob_patterns
+            .into_iter()
+            .map(|pattern| new_config_glob_pattern(pattern, config_bases).invert())
+            .collect(),
+        },
+        &GlobMatcherOptions {
+          case_sensitive: true,
+          base_dir: config_bases.floating.clone(),
+        },
+      )?)
+    };
+    Ok(Self {
+      file_names,
+      matcher,
+      has_negated,
+    })
   }
 
   /// Gets if the last pattern that matches the path isn't negated.
   pub fn matches(&self, path: impl AsRef<Path>) -> bool {
-    self.matcher.exclude_detail(path) == ExcludeMatchDetail::OptedOutExclude
+    let path = path.as_ref();
+    self.file_names.matches(path)
+      || self
+        .matcher
+        .as_ref()
+        .is_some_and(|matcher| matcher.exclude_detail(path) == ExcludeMatchDetail::OptedOutExclude)
   }
 
   /// Gets if the last pattern that matches the path is negated.
   pub fn is_excluded(&self, path: impl AsRef<Path>) -> bool {
-    self.matcher.exclude_detail(path) == ExcludeMatchDetail::Excluded
+    // only a negated pattern excludes a path
+    self.has_negated
+      && self
+        .matcher
+        .as_ref()
+        .is_some_and(|matcher| matcher.exclude_detail(path) == ExcludeMatchDetail::Excluded)
   }
+}
+
+/// Patterns that match a file by its name at any depth, matched by comparing
+/// the bytes of the name instead of with a glob matcher.
+#[derive(Default)]
+struct FileNamePatterns {
+  /// From `**/*.ext` and `**/*.{ext1,ext2}`, sorted for a binary search.
+  extensions: Vec<String>,
+  /// From `**/name`, sorted for a binary search.
+  names: Vec<String>,
+  /// From `**/prefix*`.
+  prefixes: Vec<String>,
+}
+
+impl FileNamePatterns {
+  /// Adds the pattern when it only looks at a file's name, returning whether it did.
+  fn add(&mut self, pattern: &str) -> bool {
+    // `**/name` and `name` (without a slash) both match at any depth
+    let name = pattern.strip_prefix("**/").unwrap_or(pattern);
+    if name.contains('/') {
+      return false;
+    }
+    if let Some(extensions) = name.strip_prefix("*.") {
+      let extensions = match extensions.strip_prefix('{').and_then(|e| e.strip_suffix('}')) {
+        Some(group) => group.split(',').collect::<Vec<_>>(),
+        None => vec![extensions],
+      };
+      // an extension with a dot would be a suffix instead
+      if extensions
+        .iter()
+        .any(|extension| extension.is_empty() || !is_literal_name(extension) || extension.contains('.'))
+      {
+        return false;
+      }
+      self.extensions.extend(extensions.into_iter().map(ToOwned::to_owned));
+      true
+    } else if let Some(prefix) = name.strip_suffix('*') {
+      if prefix.is_empty() || !is_literal_name(prefix) {
+        return false;
+      }
+      self.prefixes.push(prefix.to_string());
+      true
+    } else if is_literal_name(name) && name != "." && name != ".." {
+      self.names.push(name.to_string());
+      true
+    } else {
+      false
+    }
+  }
+
+  fn sort(&mut self) {
+    self.extensions.sort();
+    self.extensions.dedup();
+    self.names.sort();
+    self.names.dedup();
+  }
+
+  fn matches(&self, path: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+      return false;
+    };
+    // the encoded bytes are UTF-8 for valid unicode, which the patterns are
+    let name = name.as_encoded_bytes();
+    if !self.extensions.is_empty()
+      && let Some(dot_index) = name.iter().rposition(|&b| b == b'.')
+    {
+      let extension = &name[dot_index + 1..];
+      if self.extensions.binary_search_by(|e| e.as_bytes().cmp(extension)).is_ok() {
+        return true;
+      }
+    }
+    self.names.binary_search_by(|n| n.as_bytes().cmp(name)).is_ok() || self.prefixes.iter().any(|prefix| name.starts_with(prefix.as_bytes()))
+  }
+}
+
+/// Whether the text of a file name pattern only matches itself. Text that a
+/// gitignore line treats specially (ex. a leading `#` or trailing whitespace)
+/// is left to the glob matcher.
+fn is_literal_name(text: &str) -> bool {
+  !text.is_empty() && !text.starts_with('#') && !text.starts_with('!') && text.trim() == text && !text.contains(['*', '?', '[', ']', '{', '}', '\\', '/'])
 }
 
 pub fn get_all_file_patterns(config: &ResolvedConfig, args: &FilePatternArgs, cwd: &CanonicalizedPathBuf, environment: &impl Environment) -> GlobPatterns {
@@ -562,6 +681,93 @@ mod test {
   use crate::environment::TestEnvironment;
 
   use super::*;
+
+  #[test]
+  fn ordered_patterns_matcher_matches_file_names_like_the_glob_matcher() {
+    let base = CanonicalizedPathBuf::new_for_testing("/base");
+    let pattern_sets: &[&[&str]] = &[
+      &["**/*.{cfg,ini}"],
+      &["*.cfg", "**/Dockerfile.*", "**/Containerfile"],
+      &["Dockerfile", "**/.npmrc", "*rc"],
+      &["**/*.{cfg,ini}", "!**/no.cfg"],
+      &["!**/*.cfg", "**/yes.cfg"],
+      &[
+        "**/*.tar.gz",
+        "**/*.{a.b,c}",
+        "**/*.[ch]",
+        "**/?.md",
+        "**/\\*.md",
+        "#x",
+        "**/*.{}",
+        "**/*.",
+        "**",
+      ],
+      &["src/*.cfg", "./*.ini", "**/dir/*.cfg", "**/dir/"],
+    ];
+    let paths = [
+      "/base/a.cfg",
+      "/base/sub/a.ini",
+      "/base/.cfg",
+      "/base/a.b.cfg",
+      "/base/cfg",
+      "/base/A.CFG",
+      "/base/a.cfgx",
+      "/base/no.cfg",
+      "/base/yes.cfg",
+      "/base/Dockerfile",
+      "/base/Dockerfile.",
+      "/base/Dockerfile.dev",
+      "/base/sub/Dockerfile.dev",
+      "/base/dockerfile.dev",
+      "/base/Containerfile",
+      "/base/Containerfile.dev",
+      "/base/.npmrc",
+      "/base/x/.npmrc",
+      "/base/.yarnrc",
+      "/base/a.tar.gz",
+      "/base/a.a.b",
+      "/base/a.c",
+      "/base/a.h",
+      "/base/x.md",
+      "/base/*.md",
+      "/base/#x",
+      "/base/a.",
+      "/base/src/a.cfg",
+      "/base/src/sub/a.cfg",
+      "/base/a.ini",
+      "/base/x/dir/a.cfg",
+      "/base/dir",
+      "/other/a.cfg",
+      "/other/Dockerfile.dev",
+    ];
+    for patterns in pattern_sets {
+      let patterns = patterns.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+      let matcher = OrderedPatternsMatcher::new(&patterns, (&base).into()).unwrap();
+      // the matcher as it was: every pattern in the glob matcher
+      let reference = GlobMatcher::new(
+        GlobPatterns {
+          config_includes_from_plugins: false,
+          shebangs: Vec::new(),
+          arg_includes: None,
+          config_includes: None,
+          arg_excludes: None,
+          config_excludes: process_config_patterns(&patterns)
+            .map(|pattern| new_config_glob_pattern(pattern, (&base).into()).invert())
+            .collect(),
+        },
+        &GlobMatcherOptions {
+          case_sensitive: true,
+          base_dir: base.clone(),
+        },
+      )
+      .unwrap();
+      for path in paths {
+        let expected = reference.exclude_detail(path);
+        assert_eq!(matcher.matches(path), expected == ExcludeMatchDetail::OptedOutExclude, "{patterns:?} {path}");
+        assert_eq!(matcher.is_excluded(path), expected == ExcludeMatchDetail::Excluded, "{patterns:?} {path}");
+      }
+    }
+  }
 
   #[test]
   fn should_get_if_in_node_modules() {
