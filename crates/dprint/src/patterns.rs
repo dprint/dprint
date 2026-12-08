@@ -228,7 +228,7 @@ impl OrderedPatternsMatcher {
 /// the bytes of the name instead of with a glob matcher.
 #[derive(Default)]
 struct FileNamePatterns {
-  /// From `**/*.ext` and `**/*.{ext1,ext2}`, sorted for a binary search.
+  /// From `**/*.ext`, `**/*.{ext1,ext2}` and `**/*{.ext1,.ext2}`, sorted for a binary search.
   extensions: Vec<String>,
   /// From `**/name`, sorted for a binary search.
   names: Vec<String>,
@@ -255,6 +255,17 @@ impl FileNamePatterns {
         return false;
       }
       self.extensions.extend(extensions.split(',').map(ToOwned::to_owned));
+      true
+    } else if let Some(group) = name.strip_prefix("*{").and_then(|group| group.strip_suffix('}')) {
+      // `*{.ext1,.ext2}` matches the same files as `*.{ext1,ext2}`, but each
+      // item needs its dot or it would be a suffix instead (ex. `*{.cfg,rc}`)
+      let Some(extensions) = group.split(',').map(|extension| extension.strip_prefix('.')).collect::<Option<Vec<_>>>() else {
+        return false;
+      };
+      if extensions.iter().any(|extension| !is_literal_name(extension) || extension.contains('.')) {
+        return false;
+      }
+      self.extensions.extend(extensions.into_iter().map(ToOwned::to_owned));
       true
     } else if let Some(prefix) = name.strip_suffix('*') {
       if prefix.is_empty() || !is_literal_name(prefix) {
@@ -693,6 +704,8 @@ mod test {
     // each pattern that's matched by file name is on its own, so another pattern can't hide a wrong result
     let pattern_sets: &[(&[&str], Expected)] = &[
       (&["**/*.{cfg,ini}"], FileNames),
+      (&["**/*{.cfg,.ini}"], FileNames),
+      (&["*{.cfg}"], FileNames),
       (&["*.cfg"], FileNames),
       (&["**/Dockerfile.*"], FileNames),
       (&["**/Containerfile"], FileNames),
@@ -706,6 +719,11 @@ mod test {
       (&["**/*.tar.gz"], Glob),
       (&["**/*.a,b"], Glob),
       (&["**/*.{a.b,c}"], Glob),
+      (&["**/*{.a.b,.c}"], Glob),
+      // an item without a dot is a suffix
+      (&["**/*{.cfg,rc}"], Glob),
+      (&["**/*{.cfg,}"], Glob),
+      (&["**/*{.cfg,.ini}*"], Glob),
       (&["**/*.[ch]"], Glob),
       (&["**/?.md"], Glob),
       (&["**/\\*.md"], Glob),
@@ -736,6 +754,8 @@ mod test {
       "/base/.npmrc",
       "/base/x/.npmrc",
       "/base/.yarnrc",
+      "/base/arc",
+      "/base/a.cfg.bak",
       "/base/a.tar.gz",
       "/base/x.a,b",
       "/base/x.a",
