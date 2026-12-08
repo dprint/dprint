@@ -1,6 +1,10 @@
 {
   "indentWidth": 2,
   "lineWidth": 160,
+  "rustfmt": {
+    "edition": "2024",
+    "imports_granularity": "item"
+  },
   "malva": {
     "blockSelectorLinebreak": "always"
   },
@@ -20,6 +24,7 @@
     "npm:dprint-plugin-malva@0.16.2",
     "npm:dprint-plugin-markup@0.28.0",
     "npm:dprint-plugin-yaml@0.6.0",
-    "npm:@dprint/dockerfile@0.11.0"
+    "npm:@dprint/dockerfile@0.11.0",
+    "npm:@dprint/rustfmt@0.7.1"
   ]
 }
