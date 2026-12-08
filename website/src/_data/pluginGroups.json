@@ -62,6 +62,7 @@
         "ext": "HTML · Vue · Handlebars · CSS · JSON · YAML · TOML · XML · GraphQL · INI · Dockerfile · Markdown · JS · TS"
       },
       { "slug": "ruff", "info": "dprint-plugin-ruff", "playground": true, "name": "Ruff", "ext": "Python" },
+      { "slug": "rustfmt", "info": "dprint-plugin-rustfmt", "playground": true, "name": "rustfmt", "ext": "Rust" },
       { "slug": "mago", "info": "dprint-plugin-mago", "playground": true, "name": "Mago", "ext": "PHP" },
       { "slug": "roslyn", "info": "dprint-plugin-roslyn", "playground": true, "name": "Roslyn", "ext": "C# · VB" },
       { "slug": "csharpier", "info": "dprint-plugin-csharpier", "playground": true, "name": "CSharpier", "ext": "C# · XML" },
@@ -93,7 +94,7 @@
     "id": "everything-else",
     "kind": "",
     "plugins": [
-      { "slug": "exec", "info": "dprint-plugin-exec", "name": "Exec", "ext": "Wrap any other CLI formatter — rustfmt, yapf, java …", "process": true }
+      { "slug": "exec", "info": "dprint-plugin-exec", "name": "Exec", "ext": "Wrap any other CLI formatter — yapf, java …", "process": true }
     ]
   }
 ]
