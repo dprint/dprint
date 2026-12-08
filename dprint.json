@@ -1,13 +1,6 @@
 {
   "indentWidth": 2,
   "lineWidth": 160,
-  "exec": {
-    "cwd": "${configDir}",
-    "commands": [{
-      "command": "rustfmt --edition 2024 --config imports_granularity=item",
-      "exts": ["rs"]
-    }]
-  },
   "malva": {
     "blockSelectorLinebreak": "always"
   },
@@ -20,14 +13,13 @@
     "**/*-lock.json"
   ],
   "plugins": [
-    "npm:@dprint/typescript@0.99.1",
-    "npm:@dprint/json@0.26.0",
-    "npm:@dprint/markdown@0.29.0",
-    "npm:@dprint/toml@0.10.0",
-    "npm:@dprint/exec@0.9.0/plugin.json@d4f708dc00798b51013ca4e7c26a86656bfb31e7255cdcde28a487f86813e34d",
-    "npm:dprint-plugin-malva@0.16.0",
-    "npm:dprint-plugin-markup@0.27.6",
+    "npm:@dprint/typescript@0.104.1",
+    "npm:@dprint/json@0.28.3",
+    "npm:@dprint/markdown@0.31.0",
+    "npm:@dprint/toml@0.11.3",
+    "npm:dprint-plugin-malva@0.16.2",
+    "npm:dprint-plugin-markup@0.28.0",
     "npm:dprint-plugin-yaml@0.6.0",
-    "npm:@dprint/dockerfile@0.8.0"
+    "npm:@dprint/dockerfile@0.11.0"
   ]
 }
