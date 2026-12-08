@@ -16,6 +16,7 @@ export const knownPlugins = new Set([
   "rustfmt",
   "roslyn",
   "csharpier",
+  "fantomas",
   "clang-format",
   "cedar",
   "sql",

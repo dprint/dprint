@@ -48,6 +48,7 @@ export function getPluginShortNameFromPluginUrl(url: string) {
     case "rustfmt":
     case "roslyn":
     case "csharpier":
+    case "fantomas":
     case "clang-format":
     case "cedar":
     case "sql":
@@ -107,6 +108,8 @@ export function getLanguageFromPluginUrl(url: string) {
       return "csharp";
     case "csharpier":
       return "csharp";
+    case "fantomas":
+      return "fsharp";
     case "clang-format":
       return "cpp";
     case "cedar":

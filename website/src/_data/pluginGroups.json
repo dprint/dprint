@@ -66,6 +66,7 @@
       { "slug": "mago", "info": "dprint-plugin-mago", "playground": true, "name": "Mago", "ext": "PHP" },
       { "slug": "roslyn", "info": "dprint-plugin-roslyn", "playground": true, "name": "Roslyn", "ext": "C# · VB" },
       { "slug": "csharpier", "info": "dprint-plugin-csharpier", "playground": true, "name": "CSharpier", "ext": "C# · XML" },
+      { "slug": "fantomas", "info": "dprint-plugin-fantomas", "playground": true, "name": "Fantomas", "ext": "F#" },
       { "slug": "clang-format", "info": "dprint-plugin-clang-format", "playground": true, "name": "clang-format", "ext": "C · C++ · Objective-C" },
       { "slug": "cedar", "info": "dprint-plugin-cedar", "playground": true, "name": "Cedar", "ext": "Cedar" },
       { "slug": "typstyle", "info": "dprint-plugin-typstyle", "playground": true, "name": "Typstyle", "ext": "Typst" },
