@@ -105,8 +105,20 @@ impl PathSource {
     }
   }
 
+  /// Whether this is the executable of a process plugin on the file system,
+  /// which is run in place instead of being set up from a plugin file.
+  pub fn is_local_executable(&self) -> bool {
+    match self {
+      PathSource::Local(local) => is_executable_path(local.path.as_ref()),
+      PathSource::Remote(_) | PathSource::Npm(_) => false,
+    }
+  }
+
   pub fn plugin_kind(&self) -> Option<PluginKind> {
     fn plugin_kind_from_path(path: &std::path::Path) -> Option<PluginKind> {
+      if is_executable_path(path) {
+        return Some(PluginKind::Process);
+      }
       let ext = path.extension()?.to_str()?;
       plugin_kind_from_ext(ext)
     }
@@ -148,6 +160,16 @@ impl fmt::Display for PathSource {
   }
 }
 
+/// Gets whether a local plugin path is an executable, which is one without
+/// an extension (ex. `/nix/store/<hash>-dprint-plugin-exec/bin/dprint-plugin-exec`)
+/// or with an `.exe` extension.
+fn is_executable_path(path: &std::path::Path) -> bool {
+  match path.extension() {
+    Some(ext) => ext.eq_ignore_ascii_case("exe"),
+    None => path.file_name().is_some(),
+  }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LocalPathSource {
   pub path: CanonicalizedPathBuf,
@@ -183,6 +205,23 @@ mod tests {
     assert_eq!(PathSource::new_npm(specifier, None).display(), "npm:config");
     let source = PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/project/.config/dprint.json"));
     assert_eq!(source.display(), std::path::Path::new("/project/.config/dprint.json").display().to_string());
+  }
+
+  #[test]
+  fn should_get_plugin_kind_of_local_executable() {
+    let get = |path: &str| {
+      let source = PathSource::new_local(CanonicalizedPathBuf::new_for_testing(path));
+      (source.plugin_kind(), source.is_local_executable())
+    };
+    assert_eq!(get("/bin/dprint-plugin-exec"), (Some(PluginKind::Process), true));
+    assert_eq!(get("/bin/dprint-plugin-exec.exe"), (Some(PluginKind::Process), true));
+    assert_eq!(get("/bin/dprint-plugin-exec.EXE"), (Some(PluginKind::Process), true));
+    assert_eq!(get("/plugins/plugin.json"), (Some(PluginKind::Process), false));
+    assert_eq!(get("/plugins/plugin.wasm"), (Some(PluginKind::Wasm), false));
+    assert_eq!(get("/plugins/plugin.zip"), (None, false));
+    // a remote one is never an executable
+    let source = PathSource::new_remote_from_str("https://example.com/dprint-plugin-exec");
+    assert_eq!((source.plugin_kind(), source.is_local_executable()), (None, false));
   }
 
   #[test]

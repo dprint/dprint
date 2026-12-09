@@ -37,10 +37,13 @@ pub struct ChecksumPathOrUrl {
 pub fn parse_checksum_path_or_url(text: &str) -> ChecksumPathOrUrl {
   if let Some(index) = text.rfind('@') {
     let path_or_url = text[..index].to_string();
-    if path_or_url.ends_with(".wasm") || path_or_url.ends_with(".json") {
+    let checksum = &text[index + 1..];
+    // the executable of a process plugin might not have an extension, so then
+    // only a sha-256 checksum is split off (ex. not the version in `/a/b@1.0.0/c`)
+    if path_or_url.ends_with(".wasm") || path_or_url.ends_with(".json") || path_or_url.ends_with(".exe") || is_sha256_checksum(checksum) {
       return ChecksumPathOrUrl {
         path_or_url,
-        checksum: Some(text[index + 1..].to_string()),
+        checksum: Some(checksum.to_string()),
       };
     }
   }
@@ -49,6 +52,10 @@ pub fn parse_checksum_path_or_url(text: &str) -> ChecksumPathOrUrl {
     path_or_url: text.to_string(),
     checksum: None,
   }
+}
+
+fn is_sha256_checksum(text: &str) -> bool {
+  text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[cfg(test)]
@@ -90,6 +97,28 @@ mod test {
       ChecksumPathOrUrl {
         path_or_url: "./test/test.json".to_string(),
         checksum: Some("ca9a97de84cbb2cd60534eb72c0455f3ca8704743917569ace70499136cf5c9c".to_string()),
+      }
+    );
+  }
+
+  #[test]
+  pub fn parses_checksum_of_executable_path() {
+    let checksum = "ca9a97de84cbb2cd60534eb72c0455f3ca8704743917569ace70499136cf5c9c";
+    for path in ["/bin/dprint-plugin-exec", "C:\\bin\\dprint-plugin-exec.exe", "./bin/plugin.exe"] {
+      assert_eq!(
+        parse_checksum_path_or_url(&format!("{}@{}", path, checksum)),
+        ChecksumPathOrUrl {
+          path_or_url: path.to_string(),
+          checksum: Some(checksum.to_string()),
+        }
+      );
+    }
+    // something else after an @ in a path without an extension isn't a checksum
+    assert_eq!(
+      parse_checksum_path_or_url("/nix/store/abc-plugin@1.0.0/bin/plugin"),
+      ChecksumPathOrUrl {
+        path_or_url: "/nix/store/abc-plugin@1.0.0/bin/plugin".to_string(),
+        checksum: None,
       }
     );
   }
