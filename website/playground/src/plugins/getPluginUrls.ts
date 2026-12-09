@@ -63,6 +63,7 @@ export function getPluginShortNameFromPluginUrl(url: string) {
     case "zig":
     case "gleam":
     case "rubyfmt":
+    case "texfmt":
     case "terraform":
     case "buildifier":
     case "wat":
@@ -139,6 +140,7 @@ export function getLanguageFromPluginUrl(url: string) {
     case "zig":
     case "gleam":
     case "wat":
+    case "texfmt":
       return "plaintext";
     case "jupyter":
       return "json";

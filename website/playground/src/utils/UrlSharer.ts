@@ -30,6 +30,7 @@ export const knownPlugins = new Set([
   "zig",
   "gleam",
   "rubyfmt",
+  "texfmt",
   "terraform",
   "buildifier",
   "wat",
