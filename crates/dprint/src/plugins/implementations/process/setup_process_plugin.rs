@@ -365,6 +365,9 @@ pub fn get_process_plugin_platform(environment: &impl Environment) -> String {
 /// linked against glibc) is at its standard path for the CPU architecture. It's
 /// not on NixOS without nix-ld or on musl distributions, so process plugins
 /// built against glibc can't run there.
+///
+/// NixOS puts a stub there by default (`environment.stub-ld`), which only says
+/// that it can't run the executable, so that isn't considered to be one.
 fn has_glibc_dynamic_loader(environment: &impl Environment) -> bool {
   let loader_path = match environment.cpu_arch().as_str() {
     "x86_64" => "/lib64/ld-linux-x86-64.so.2",
@@ -376,7 +379,11 @@ fn has_glibc_dynamic_loader(environment: &impl Environment) -> bool {
     // unknown, so assume it's there
     _ => return true,
   };
-  environment.path_is_file(loader_path)
+  match environment.canonicalize(loader_path) {
+    // it's a symlink to the stub's file in the Nix store (ex. `/nix/store/<hash>-stub-ld`)
+    Ok(path) => !path.to_string_lossy().ends_with("-stub-ld") && environment.path_is_file(&path),
+    Err(_) => false,
+  }
 }
 
 fn get_linux_path<'a>(plugin_file: &'a ProcessPluginFile, arch: &str) -> Option<&'a ProcessPluginPath> {
@@ -443,6 +450,20 @@ mod test {
     environment.remove_file("/lib64/ld-linux-x86-64.so.2").unwrap();
     assert_eq!(get_os_path(&plugin_file, &environment).unwrap().reference, "./musl.zip");
     assert_eq!(get_process_plugin_platform(&environment), "linux-no-glibc");
+
+    // NixOS's stub isn't a dynamic loader, but nix-ld is
+    for (canonical_path, expected) in [
+      ("/nix/store/abc-stub-ld", "./musl.zip"),
+      ("/nix/store/def-nix-ld/libexec/nix-ld", "./glibc.zip"),
+    ] {
+      let environment = crate::environment::TestEnvironment::new();
+      environment.set_os("linux");
+      environment.set_cpu_arch("x86_64");
+      environment.mk_dir_all(Path::new(canonical_path).parent().unwrap()).unwrap();
+      environment.write_file(canonical_path, "").unwrap();
+      environment.add_canonical_symlink("/lib64/ld-linux-x86-64.so.2", canonical_path);
+      assert_eq!(get_os_path(&plugin_file, &environment).unwrap().reference, expected);
+    }
 
     // musl systems keep using the musl build regardless
     environment.set_os("linux-musl");
