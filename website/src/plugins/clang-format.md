@@ -1,12 +1,12 @@
 ---
-title: clang-format Plugin (C/C++/Objective-C)
+title: clang-format Plugin (C/C++/Objective-C/Protobuf)
 description: Documentation on the clang-format code formatting plugin for dprint.
 layout: layouts/plugin.njk
 ---
 
-Wrapper plugin that formats C, C++, and Objective-C code via a Wasm build of [clang-format](https://clang.llvm.org/docs/ClangFormat.html).
+Wrapper plugin that formats C, C++, Objective-C, Protocol Buffers, and protobuf text format code via a Wasm build of [clang-format](https://clang.llvm.org/docs/ClangFormat.html).
 
-Formats .c, .cc, .cpp, .cxx, .h, .hh, .hpp, .hxx, .m, and .mm files.
+Formats .c, .cc, .cpp, .cxx, .h, .hh, .hpp, .hxx, .m, .mm, .proto, .txtpb, .textproto, .textpb, and .asciipb files.
 
 ## Install and Setup
 
