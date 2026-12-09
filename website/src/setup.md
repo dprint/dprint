@@ -88,6 +88,17 @@ See [global configuration](/global-config)
 
 By default, dprint stores information in the current system user's cache directory (`~/.cache/dprint` on Linux, `~/Library/Caches/dprint` on Mac, and `%LOCALAPPDATA%/dprint` on Windows) such as cached plugins and incremental formatting information (the incremental formatting information is stored in the nearest `node_modules/.cache/dprint` folder instead when there is one and `DPRINT_NODE_MODULES_CACHE` isn't `0`, see [incremental formatting](/cli#incremental-formatting)). If you would like to store the cache in a custom location, then specify a `DPRINT_CACHE_DIR` environment variable. Note that this directory may be periodically deleted by the CLI, so if you set it please make sure it's set correctly and you're ok with the custom directory being deleted.
 
+## Nix and NixOS
+
+dprint is in nixpkgs (ex. `nix shell nixpkgs#dprint`). Some things to know when using it with Nix:
+
+- **Sandboxed builds**: Nix builds (ex. a `checkPhase` or `nix flake check`) set `HOME` to a directory that doesn't exist and can't be created, so set `DPRINT_CACHE_DIR` to the absolute path of a writable directory (ex. `export DPRINT_CACHE_DIR="$TMPDIR/dprint"`) or use nixpkgs' `writableTmpDirAsHomeHook`. Builds also don't have network access, so reference plugins by their paths in the Nix store instead of by npm specifier or URL.
+- **Wasm plugins**: nixpkgs packages many Wasm plugins as `dprint-plugins.<name>`, where the plugin is at `plugin.wasm` in the output (ex. `--plugins ${pkgs.dprint-plugins.dprint-plugin-json}/plugin.wasm`). A Wasm plugin's path needs to end with `.wasm`.
+- **Process plugins**: A process plugin's executable can be referenced by its path (ex. one built with Nix). See [Using a Process Plugin Executable](/config#using-a-process-plugin-executable).
+- **Downloaded process plugins on NixOS**: Executables linked against glibc can't run on NixOS without [nix-ld](https://github.com/nix-community/nix-ld). When glibc's dynamic loader isn't at its standard path, dprint uses a process plugin's statically linked musl build instead, if it has one.
+
+To only use what Nix provides, also set `DPRINT_AUTO_INSTALL=0` (see [Automatic Installation](#automatic-installation)).
+
 ## Automatic Installation
 
 By default, dprint downloads and sets up any plugin in the configuration file that isn't in the cache yet and downloads any remote configuration file it extends. Set the `DPRINT_AUTO_INSTALL` environment variable to change this:
