@@ -78,6 +78,7 @@
       { "slug": "stylua", "info": "dprint-plugin-stylua", "playground": true, "name": "StyLua", "ext": "Lua · Luau" },
       { "slug": "zig", "info": "dprint-plugin-zig", "playground": true, "name": "Zig", "ext": "Zig · ZON" },
       { "slug": "gleam", "info": "dprint-plugin-gleam", "playground": true, "name": "Gleam", "ext": "Gleam" },
+      { "slug": "rubyfmt", "info": "dprint-plugin-rubyfmt", "playground": true, "name": "rubyfmt", "ext": "Ruby" },
       { "slug": "terraform", "info": "dprint-plugin-terraform", "playground": true, "name": "Terraform", "ext": "Terraform · OpenTofu · HCL" },
       { "slug": "buildifier", "info": "dprint-plugin-buildifier", "playground": true, "name": "buildifier", "ext": "Bazel · Starlark" },
       { "slug": "wat", "info": "dprint-plugin-wat", "playground": true, "name": "WebAssembly Text", "ext": ".wat" },
