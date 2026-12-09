@@ -7,6 +7,7 @@ use serde::Serialize;
 use dprint_core::plugins::FileMatchingInfo;
 
 use super::implementations::WASM_CACHE_VERSION;
+use super::implementations::get_process_plugin_platform;
 use crate::environment::Environment;
 use crate::plugins::ReceivedPluginInfo;
 use crate::utils::FastInsecureHasher;
@@ -134,8 +135,8 @@ impl PluginCacheMeta {
 /// `clear-cache`.
 pub fn current_signature(environment: &impl Environment) -> String {
   // `wasm_cache_key` already covers cpu arch, rustc version and wasmtime's
-  // precompile compatibility (cpu features etc.); `os` distinguishes
-  // musl/glibc/etc for process plugins. Process plugins technically don't care
+  // precompile compatibility (cpu features etc.); the process plugin platform
+  // distinguishes musl/glibc/etc for process plugins. Process plugins technically don't care
   // about the wasm bits, but folding everything in keeps the key kind-agnostic
   // (so we can hash before resolving an npm plugin's kind) at the cost of a
   // rare, cheap re-extract on a dprint upgrade and, in a cache directory shared
@@ -145,7 +146,7 @@ pub fn current_signature(environment: &impl Environment) -> String {
     PLUGIN_CACHE_SCHEMA_VERSION,
     WASM_CACHE_VERSION,
     environment.wasm_cache_key(),
-    environment.os(),
+    get_process_plugin_platform(environment),
   )
 }
 

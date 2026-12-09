@@ -311,23 +311,11 @@ pub fn get_os_path<'a>(plugin_file: &'a ProcessPluginFile, environment: &impl En
   let arch = environment.cpu_arch();
   let os = environment.os();
   let path = match os.as_str() {
-    "linux" => match arch.as_str() {
-      "x86_64" => plugin_file.linux_x86_64.as_ref(),
-      "aarch64" => plugin_file.linux_aarch64.as_ref().or(plugin_file.linux_x86_64.as_ref()),
-      "riscv64" => plugin_file.linux_riscv64.as_ref(),
-      "loongarch64" => plugin_file.linux_loongarch64.as_ref(),
-      "powerpc64" => plugin_file.linux_powerpc64.as_ref(),
-      "s390x" => plugin_file.linux_s390x.as_ref(),
-      _ => None,
-    },
-    "linux-musl" => match arch.as_str() {
-      "x86_64" => plugin_file.linux_x86_64_musl.as_ref(),
-      "aarch64" => plugin_file.linux_aarch64_musl.as_ref().or(plugin_file.linux_x86_64_musl.as_ref()),
-      "riscv64" => plugin_file.linux_riscv64_musl.as_ref(),
-      "loongarch64" => plugin_file.linux_loongarch64_musl.as_ref(),
-      "powerpc64" => plugin_file.linux_powerpc64_musl.as_ref(),
-      _ => None,
-    },
+    // without glibc's dynamic loader (ex. NixOS without nix-ld), a glibc build
+    // can't run, so prefer the statically linked musl build
+    "linux" if !environment.has_glibc_dynamic_loader() => get_linux_musl_path(plugin_file, &arch).or_else(|| get_linux_path(plugin_file, &arch)),
+    "linux" => get_linux_path(plugin_file, &arch),
+    "linux-musl" => get_linux_musl_path(plugin_file, &arch),
     // android (Termux) uses bionic libc, so it's neither linux nor linux-musl
     "android" => match arch.as_str() {
       "x86_64" => plugin_file.android_x86_64.as_ref(),
@@ -361,6 +349,41 @@ pub fn get_os_path<'a>(plugin_file: &'a ProcessPluginFile, environment: &impl En
   }
 }
 
+/// Gets the platform that's used to pick the build of a process plugin in its
+/// manifest, which differs from the operating system on Linux without glibc's
+/// dynamic loader (see `get_os_path`).
+pub fn get_process_plugin_platform(environment: &impl Environment) -> String {
+  let os = environment.os();
+  if os == "linux" && !environment.has_glibc_dynamic_loader() {
+    "linux-no-glibc".to_string()
+  } else {
+    os
+  }
+}
+
+fn get_linux_path<'a>(plugin_file: &'a ProcessPluginFile, arch: &str) -> Option<&'a ProcessPluginPath> {
+  match arch {
+    "x86_64" => plugin_file.linux_x86_64.as_ref(),
+    "aarch64" => plugin_file.linux_aarch64.as_ref().or(plugin_file.linux_x86_64.as_ref()),
+    "riscv64" => plugin_file.linux_riscv64.as_ref(),
+    "loongarch64" => plugin_file.linux_loongarch64.as_ref(),
+    "powerpc64" => plugin_file.linux_powerpc64.as_ref(),
+    "s390x" => plugin_file.linux_s390x.as_ref(),
+    _ => None,
+  }
+}
+
+fn get_linux_musl_path<'a>(plugin_file: &'a ProcessPluginFile, arch: &str) -> Option<&'a ProcessPluginPath> {
+  match arch {
+    "x86_64" => plugin_file.linux_x86_64_musl.as_ref(),
+    "aarch64" => plugin_file.linux_aarch64_musl.as_ref().or(plugin_file.linux_x86_64_musl.as_ref()),
+    "riscv64" => plugin_file.linux_riscv64_musl.as_ref(),
+    "loongarch64" => plugin_file.linux_loongarch64_musl.as_ref(),
+    "powerpc64" => plugin_file.linux_powerpc64_musl.as_ref(),
+    _ => None,
+  }
+}
+
 #[cfg(test)]
 mod test {
   use super::*;
@@ -376,5 +399,54 @@ mod test {
         .to_string(),
       "Unsupported plugin kind: other\nOnly process plugins are supported by this version of dprint. Please upgrade your CLI.",
     );
+  }
+
+  #[test]
+  fn prefers_musl_build_without_glibc_dynamic_loader() {
+    let plugin_file = parse_process_plugin_file(
+      r#"{
+        "schemaVersion": 2,
+        "name": "test-plugin",
+        "version": "0.1.0",
+        "linux-x86_64": { "reference": "./glibc.zip", "checksum": "a" },
+        "linux-x86_64-musl": { "reference": "./musl.zip", "checksum": "b" }
+      }"#
+        .as_bytes(),
+    )
+    .unwrap();
+    let environment = crate::environment::TestEnvironment::new();
+    environment.set_os("linux");
+    environment.set_cpu_arch("x86_64");
+    assert_eq!(get_os_path(&plugin_file, &environment).unwrap().reference, "./glibc.zip");
+    assert_eq!(get_process_plugin_platform(&environment), "linux");
+
+    environment.set_has_glibc_dynamic_loader(false);
+    assert_eq!(get_os_path(&plugin_file, &environment).unwrap().reference, "./musl.zip");
+    assert_eq!(get_process_plugin_platform(&environment), "linux-no-glibc");
+
+    // musl systems keep using the musl build regardless
+    environment.set_os("linux-musl");
+    assert_eq!(get_os_path(&plugin_file, &environment).unwrap().reference, "./musl.zip");
+  }
+
+  #[test]
+  fn falls_back_to_glibc_build_without_glibc_dynamic_loader() {
+    let plugin_file = parse_process_plugin_file(
+      r#"{
+        "schemaVersion": 2,
+        "name": "test-plugin",
+        "version": "0.1.0",
+        "linux-x86_64": { "reference": "./glibc.zip", "checksum": "a" }
+      }"#
+        .as_bytes(),
+    )
+    .unwrap();
+    let environment = crate::environment::TestEnvironment::new();
+    environment.set_os("linux");
+    environment.set_cpu_arch("x86_64");
+    environment.set_has_glibc_dynamic_loader(false);
+    // it may still run (ex. it's statically linked), and otherwise the error
+    // when starting it explains the missing dynamic loader
+    assert_eq!(get_os_path(&plugin_file, &environment).unwrap().reference, "./glibc.zip");
   }
 }

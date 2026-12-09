@@ -445,6 +445,10 @@ pub trait Environment:
   fn cpu_arch(&self) -> String;
   /// Gets the operating system.
   fn os(&self) -> String;
+  /// Gets whether the glibc dynamic loader for the CPU architecture is at its
+  /// standard path. It's not on NixOS without nix-ld or on musl distributions,
+  /// so process plugins built against glibc can't run there.
+  fn has_glibc_dynamic_loader(&self) -> bool;
   fn available_parallelism(&self) -> Option<NonZeroUsize>;
   fn max_threads(&self) -> usize {
     resolve_max_threads(

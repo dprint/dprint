@@ -433,8 +433,9 @@ pub enum NpmExecutableLocation {
   /// Extracted in the npm cache from the tarball with this checksum, which was
   /// verified against the plugin.json's.
   NpmCache { tarball_checksum: String },
-  /// Installed by a package manager, which is trusted as-is.
-  NodeModules,
+  /// Run where it is, which is trusted as-is (ex. installed in node_modules by
+  /// a package manager or the path of an executable in a config file).
+  InPlace,
 }
 
 /// Information about the latest published version of an npm-distributed plugin.
@@ -1370,7 +1371,7 @@ async fn resolve_process_plugin_executable_from_node_modules(
     name: reference.plugin_name,
     version: reference.plugin_version,
     executable_path,
-    location: NpmExecutableLocation::NodeModules,
+    location: NpmExecutableLocation::InPlace,
   }))
 }
 
@@ -4204,7 +4205,7 @@ mod tests {
       assert_eq!(executable.executable_path, PathBuf::from(case.expected), "{}", case.description);
       assert_eq!(executable.name, "foo");
       assert_eq!(executable.version, "1.0.0");
-      assert!(matches!(executable.location, NpmExecutableLocation::NodeModules));
+      assert!(matches!(executable.location, NpmExecutableLocation::InPlace));
     }
   }
 
@@ -4269,7 +4270,7 @@ mod tests {
     environment.write_file("/node_modules/foo-linux/foo", "contents").unwrap();
     let executable = resolve(REFERENCE, &checksum, AutoInstallPlugins::Always).await.unwrap();
     assert_eq!(executable.executable_path, PathBuf::from("/node_modules/foo-linux/foo"));
-    assert!(matches!(executable.location, NpmExecutableLocation::NodeModules));
+    assert!(matches!(executable.location, NpmExecutableLocation::InPlace));
 
     // which is trusted to have the executable
     environment.remove_file("/node_modules/foo-linux/foo").unwrap();

@@ -91,6 +91,12 @@ Install using one of the methods below.
   asdf install dprint latest
   ```
 
+- [Nix](https://search.nixos.org/packages?query=dprint) (see [Nix and NixOS](/setup#nix-and-nixos)):
+
+  ```sh
+  nix profile install nixpkgs#dprint
+  ```
+
 - [Arch Linux](https://aur.archlinux.org/packages/dprint):
 
   Install with any AUR helper, for example:

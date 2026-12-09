@@ -698,6 +698,19 @@ impl Environment for RealEnvironment {
     }
   }
 
+  fn has_glibc_dynamic_loader(&self) -> bool {
+    static HAS_GLIBC_DYNAMIC_LOADER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !cfg!(target_os = "linux") {
+      return false;
+    }
+    *HAS_GLIBC_DYNAMIC_LOADER.get_or_init(|| match glibc_dynamic_loader_path(std::env::consts::ARCH) {
+      #[allow(clippy::disallowed_methods)]
+      Some(path) => Path::new(path).exists(),
+      // unknown, so assume it's there
+      None => true,
+    })
+  }
+
   fn available_parallelism(&self) -> Option<NonZeroUsize> {
     std::thread::available_parallelism().ok()
   }
@@ -874,11 +887,26 @@ const CACHE_DIR_ENV_VAR_NAME: &str = "DPRINT_CACHE_DIR";
 
 static CACHE_DIR: Lazy<io::Result<CanonicalizedPathBuf>> = Lazy::new(|| {
   #[allow(clippy::disallowed_methods)]
-  let cache_dir = get_cache_dir_internal(|var_name| std::env::var(var_name).ok(), dirs::cache_dir)?;
+  let get_env_var = |var_name: &str| std::env::var(var_name).ok();
+  let cache_dir = get_cache_dir_internal(get_env_var, dirs::cache_dir)?;
   #[allow(clippy::disallowed_methods)]
-  std::fs::create_dir_all(&cache_dir)?;
+  std::fs::create_dir_all(&cache_dir).map_err(|err| create_cache_dir_error(&cache_dir, err, get_env_var))?;
   canonicalize_path(cache_dir)
 });
+
+/// Gets the standard path of glibc's dynamic loader (the ELF interpreter of
+/// executables linked against glibc) for a CPU architecture.
+fn glibc_dynamic_loader_path(arch: &str) -> Option<&'static str> {
+  match arch {
+    "x86_64" => Some("/lib64/ld-linux-x86-64.so.2"),
+    "aarch64" => Some("/lib/ld-linux-aarch64.so.1"),
+    "riscv64" => Some("/lib/ld-linux-riscv64-lp64d.so.1"),
+    "loongarch64" => Some("/lib64/ld-linux-loongarch-lp64d.so.1"),
+    "powerpc64" => Some("/lib64/ld64.so.2"),
+    "s390x" => Some("/lib/ld64.so.1"),
+    _ => None,
+  }
+}
 
 fn get_cache_dir_internal(get_env_var: impl Fn(&str) -> Option<String>, get_user_cache_dir: impl FnOnce() -> Option<PathBuf>) -> io::Result<PathBuf> {
   if let Some(dir_path) = get_env_var(CACHE_DIR_ENV_VAR_NAME)
@@ -900,6 +928,22 @@ fn get_cache_dir_internal(get_env_var: impl Fn(&str) -> Option<String>, get_user
     Some(dir) => Ok(dir.join("dprint").join("cache")),
     None => Err(io::Error::new(io::ErrorKind::NotFound, "Expected to find cache directory.")),
   }
+}
+
+/// Adds the path of the cache directory to an error creating it and, when it's
+/// the default one, a hint to set `DPRINT_CACHE_DIR` (ex. a Nix build sets
+/// `HOME` to a directory that doesn't exist and can't be created).
+fn create_cache_dir_error(cache_dir: &Path, err: io::Error, get_env_var: impl Fn(&str) -> Option<String>) -> io::Error {
+  let is_env_var_set = get_env_var(CACHE_DIR_ENV_VAR_NAME).is_some_and(|dir_path| !dir_path.trim().is_empty());
+  let hint = if is_env_var_set {
+    String::new()
+  } else {
+    format!(
+      "\n\nSet the {} environment variable to the absolute path of a writable directory to use it instead.",
+      CACHE_DIR_ENV_VAR_NAME
+    )
+  };
+  io::Error::new(err.kind(), format!("{}: {}{}", cache_dir.display(), err, hint))
 }
 
 /// Gets whether the directory is the root of an automounter's file system
@@ -1325,6 +1369,23 @@ mod test {
     }
     // which is the one of this process with its environment variables
     assert_eq!(get_user_cache_dir_with_env(|var_name| std::env::var(var_name).ok()), dirs::cache_dir());
+  }
+
+  #[test]
+  fn should_hint_cache_dir_env_var_when_creating_default_cache_dir_fails() {
+    let err = || io::Error::new(io::ErrorKind::ReadOnlyFilesystem, "Read-only file system (os error 30)");
+    let cache_dir = Path::new("/homeless-shelter/.cache/dprint/cache");
+    assert_eq!(
+      create_cache_dir_error(cache_dir, err(), |_| None).to_string(),
+      concat!(
+        "/homeless-shelter/.cache/dprint/cache: Read-only file system (os error 30)\n\n",
+        "Set the DPRINT_CACHE_DIR environment variable to the absolute path of a writable directory to use it instead."
+      )
+    );
+    // no hint when it's already set
+    let result = create_cache_dir_error(cache_dir, err(), |_| Some("/homeless-shelter/.cache/dprint/cache".to_string()));
+    assert_eq!(result.kind(), io::ErrorKind::ReadOnlyFilesystem);
+    assert_eq!(result.to_string(), "/homeless-shelter/.cache/dprint/cache: Read-only file system (os error 30)");
   }
 
   #[test]

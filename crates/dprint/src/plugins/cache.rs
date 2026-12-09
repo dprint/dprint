@@ -742,6 +742,12 @@ where
   }
 
   async fn get_plugin(&self, source_reference: &PluginSourceReference) -> Result<PluginCacheItem, PluginCacheError> {
+    if let PathSource::Local(local) = &source_reference.path_source
+      && source_reference.path_source.is_local_executable()
+    {
+      return self.get_local_executable_plugin(source_reference, local.path.as_ref()).await;
+    }
+
     let (cache_key, hash, _setup_guard) = match self.lookup_or_lock(&source_reference.path_source).await? {
       CacheLookup::Hit(item) => return Ok(item),
       CacheLookup::Miss { cache_key, hash, guard } => (cache_key, hash, guard),
@@ -775,6 +781,51 @@ where
         file_bytes,
         resolved_source,
         primary_stamp,
+      })
+      .await
+  }
+
+  /// Gets a process plugin that's referenced by the path of its executable,
+  /// which is run in place. It's already on the file system, so a checksum is
+  /// only verified when one is provided (ex. a path in the Nix store changes
+  /// whenever it's rebuilt).
+  async fn get_local_executable_plugin(&self, source_reference: &PluginSourceReference, executable_path: &Path) -> Result<PluginCacheItem, PluginCacheError> {
+    let (cache_key, hash, _setup_guard) = match self
+      .lookup_or_lock_with_executable(&source_reference.path_source, Some(executable_path))
+      .await?
+    {
+      CacheLookup::Hit(item) => return Ok(item),
+      CacheLookup::Miss { cache_key, hash, guard } => (cache_key, hash, guard),
+    };
+
+    self.ensure_can_set_up(source_reference)?;
+
+    // stamp it *before* reading it, so a change during the read is caught next run
+    let primary_stamp = self.stamp_for(executable_path);
+    if let Some(checksum) = &source_reference.checksum {
+      let file_bytes = self.environment.read_file_bytes(executable_path)?;
+      if let Err(err) = verify_sha256_checksum(&file_bytes, checksum) {
+        return Err(PluginCacheErrorKind::InvalidChecksum(err).into_box());
+      }
+    }
+
+    let name = executable_path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+    self
+      .setup_and_store(SetupAndStoreOptions {
+        hash: &hash,
+        cache_key: &cache_key,
+        resolved_source: &source_reference.path_source,
+        file_bytes: Vec::new(),
+        plugin_kind: PluginKind::Process,
+        pre_resolved_executable: Some(npm_resolution::PreResolvedProcessPluginExecutable {
+          name,
+          // not known until it runs
+          version: String::new(),
+          executable_path: executable_path.to_path_buf(),
+          location: NpmExecutableLocation::InPlace,
+        }),
+        // the executable is the plugin's own file, so there's nothing else to stamp
+        local_stamps: primary_stamp.map(|stamp| vec![stamp]),
       })
       .await
   }
@@ -899,7 +950,7 @@ where
           npm_executable_sub_path = Some(sub_path.to_string_lossy().into_owned());
           npm_executable_checksum = Some(tarball_checksum.clone());
         }
-        NpmExecutableLocation::NodeModules => {
+        NpmExecutableLocation::InPlace => {
           node_modules_executable_path = Some(executable.executable_path.to_string_lossy().into_owned());
         }
       }
@@ -1026,7 +1077,7 @@ where
     let plugin_dir = source.maybe_local_path().and_then(|path| path.as_ref().parent());
     match pre_resolved_executable {
       Some(executable) => match executable.location {
-        NpmExecutableLocation::NodeModules => stamps.push(self.stamp_in_dir_for(&executable.executable_path, plugin_dir)?),
+        NpmExecutableLocation::InPlace => stamps.push(self.stamp_in_dir_for(&executable.executable_path, plugin_dir)?),
         // what's in the npm cache is checked by its checksum instead
         NpmExecutableLocation::NpmCache { .. } => {}
       },

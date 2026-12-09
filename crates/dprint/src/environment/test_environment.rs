@@ -202,6 +202,7 @@ pub struct TestEnvironment {
   path_dirs: Arc<Mutex<Vec<PathBuf>>>,
   cpu_arch: Arc<Mutex<String>>,
   os: Arc<Mutex<String>>,
+  has_glibc_dynamic_loader: Arc<Mutex<bool>>,
   max_threads_count: Arc<Mutex<usize>>,
   current_exe_path: Arc<Mutex<PathBuf>>,
   is_terminal_interactive: Arc<Mutex<bool>>,
@@ -280,6 +281,7 @@ impl TestEnvironment {
       path_dirs: Default::default(),
       cpu_arch: Arc::new(Mutex::new("x86_64".to_string())),
       os: Arc::new(Mutex::new(std::env::consts::OS.to_string())),
+      has_glibc_dynamic_loader: Arc::new(Mutex::new(true)),
       max_threads_count: Arc::new(Mutex::new(std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4))),
       current_exe_path: Arc::new(Mutex::new(PathBuf::from("/dprint"))),
       is_terminal_interactive: Arc::new(Mutex::new(true)),
@@ -568,6 +570,10 @@ impl TestEnvironment {
 
   pub fn set_os(&self, value: &str) {
     *self.os.lock() = value.to_string();
+  }
+
+  pub fn set_has_glibc_dynamic_loader(&self, value: bool) {
+    *self.has_glibc_dynamic_loader.lock() = value;
   }
 
   pub fn set_max_threads(&self, value: usize) {
@@ -1223,6 +1229,10 @@ impl Environment for TestEnvironment {
 
   fn os(&self) -> String {
     self.os.lock().clone()
+  }
+
+  fn has_glibc_dynamic_loader(&self) -> bool {
+    *self.has_glibc_dynamic_loader.lock()
   }
 
   fn available_parallelism(&self) -> Option<NonZeroUsize> {
