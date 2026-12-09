@@ -4,7 +4,10 @@
 
 set -e
 
-if ! command -v unzip >/dev/null && ! command -v 7z >/dev/null; then
+has_unzip=false
+if command -v unzip >/dev/null; then
+	has_unzip=true
+elif ! command -v 7z >/dev/null; then
 	echo "Error: either unzip or 7z is required to install dprint." 1>&2
 	exit 1
 fi
@@ -81,7 +84,7 @@ pkill -9 "dprint" || true
 
 # install
 cd "$bin_dir"
-if command -v unzip >/dev/null; then
+if [ "$has_unzip" = true ]; then
 	unzip -o "$zip"
 else
 	7z x -y "$zip"
