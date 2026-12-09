@@ -46,6 +46,7 @@ Repos:
 - [dprint-plugin-stylua](https://github.com/dprint/dprint-plugin-stylua) - StyLua (Lua/Luau) wrapper plugin.
 - [dprint-plugin-zig](https://github.com/dprint/dprint-plugin-zig) - zig fmt (Zig) wrapper plugin.
 - [dprint-plugin-gleam](https://github.com/dprint/dprint-plugin-gleam) - gleam format (Gleam) wrapper plugin.
+- [dprint-plugin-rubyfmt](https://github.com/dprint/dprint-plugin-rubyfmt) - rubyfmt (Ruby) wrapper plugin.
 - [dprint-plugin-terraform](https://github.com/dprint/dprint-plugin-terraform) - Terraform, OpenTofu and HCL formatter (tofu fmt and hclfmt).
 - [dprint-plugin-buildifier](https://github.com/dprint/dprint-plugin-buildifier) - buildifier (Bazel/Starlark) wrapper plugin.
 - [dprint-plugin-wat](https://github.com/dprint/dprint-plugin-wat) - wat_formatter (WebAssembly Text Format) wrapper plugin.

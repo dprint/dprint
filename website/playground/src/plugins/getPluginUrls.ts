@@ -62,6 +62,7 @@ export function getPluginShortNameFromPluginUrl(url: string) {
     case "stylua":
     case "zig":
     case "gleam":
+    case "rubyfmt":
     case "terraform":
     case "buildifier":
     case "wat":
@@ -124,6 +125,8 @@ export function getLanguageFromPluginUrl(url: string) {
       return "shell";
     case "stylua":
       return "lua";
+    case "rubyfmt":
+      return "ruby";
     case "terraform":
       return "hcl";
     case "buildifier":

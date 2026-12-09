@@ -29,6 +29,7 @@ export const knownPlugins = new Set([
   "stylua",
   "zig",
   "gleam",
+  "rubyfmt",
   "terraform",
   "buildifier",
   "wat",
