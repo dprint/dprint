@@ -41,24 +41,28 @@ function createTarball(name, content) {
 
 const installScript = `
   const cp = require("node:child_process");
-  const execFileSync = cp.execFileSync;
+  const execFile = cp.execFile;
+  let curlRequested = false;
 
   // Simulate an environment without curl.
-  cp.execFileSync = (file, args, options) => {
+  cp.execFile = (file, args, options, callback) => {
     if (file === "curl") {
-      throw Object.assign(new Error("curl not available"), { code: "ENOENT" });
+      curlRequested = true;
+      process.nextTick(() => callback(Object.assign(new Error("curl not available"), { code: "ENOENT" })));
+      return;
     }
-    // Capture downloader stderr so the catch block can report it once.
-    return execFileSync(file, args, { ...options, stdio: "pipe" });
+    return execFile(file, args, options, callback);
   };
 
-  try {
-    require("./install_api.cjs").runInstall();
-  } catch (error) {
-    const stderr = error.stderr?.toString().trim();
-    console.error(stderr || error.message);
+  require("./install_api.cjs").runInstall().then(() => {
+    // ensure the stub was hit so this doesn't silently test curl instead
+    if (!curlRequested) {
+      throw new Error("The installer never tried curl.");
+    }
+  }).catch(error => {
+    console.error(error.message);
     process.exitCode = 1;
-  }
+  });
 `;
 
 for (const redirect of [false, true]) {
