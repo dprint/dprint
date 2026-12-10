@@ -262,7 +262,7 @@ A process plugin's executable may be referenced by its file path, which is usefu
 }
 ```
 
-A checksum isn't required because nothing is downloaded, except in remote configuration files. Without one, editors ask again before running it when the executable changes (see `editor.allowProcessPlugins` in the [settings file](/global-config#settings-file)). Like other process plugins, it isn't set up automatically when [`DPRINT_AUTO_INSTALL`](/setup#automatic-installation) doesn't allow installing process plugins, so run `dprint install` first in that case.
+A checksum isn't required because nothing is downloaded, except in remote configuration files. Without one, editors ask again before running it when the executable changes (see `editor.allowProcessPlugins` in the [settings file](/global-config#settings-file)). When [`DPRINT_AUTO_INSTALL`](/setup#automatic-installation) doesn't allow process plugins (ex. `0` or `wasm`), a new or changed executable isn't run until you run `dprint install`, the same as for other process plugins.
 
 ## Editing Config via CLI
 
