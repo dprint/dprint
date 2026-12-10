@@ -684,6 +684,77 @@ mod test {
   }
 
   #[test]
+  fn should_not_require_checksums_for_local_manifests() {
+    let binary: &[u8] = &crate::test_helpers::PROCESS_PLUGIN_BINARY_BYTES;
+    let binary_name = crate::test_helpers::process_plugin_binary_filename();
+    let zip: &[u8] = &crate::test_helpers::PROCESS_PLUGIN_ZIP_BYTES;
+    // a manifest without checksums for what it references
+    let get_manifest_text = |reference: &str| {
+      crate::test_helpers::TestProcessPluginFileBuilder::default()
+        .zip_checksum("none")
+        .build()
+        .text()
+        .replace(",\n      \"checksum\": \"none\"", "")
+        .replace(PROCESS_ZIP_URL, reference)
+    };
+    let create_environment = |manifest_text: &str, plugin: &str| {
+      TestEnvironmentBuilder::new()
+        .write_file(format!("/plugins/{}", binary_name), binary)
+        .write_file("/plugins/plugin.zip", zip)
+        .write_file("/plugins/plugin.json", manifest_text)
+        .write_file("/file.txt_ps", "text")
+        .with_default_config(|config| {
+          config.add_plugin(plugin);
+        })
+        .build()
+    };
+
+    // a local zip or executable, and the manifest without a checksum in the config file
+    for reference in ["./plugin.zip".to_string(), format!("./{}", binary_name)] {
+      let manifest_text = get_manifest_text(&reference);
+      assert!(!manifest_text.contains("checksum"));
+      let environment = create_environment(&manifest_text, "./plugins/plugin.json");
+      run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).unwrap();
+      assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
+      environment.clear_logs();
+    }
+
+    // pinning the manifest pins what it references, even when it was set up without a checksum before
+    let manifest_text = get_manifest_text(&format!("./{}", binary_name));
+    let environment = create_environment(&manifest_text, "./plugins/plugin.json");
+    run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).unwrap();
+    environment.clear_logs();
+    let plugin = format!("./plugins/plugin.json@{}", crate::utils::get_sha256_checksum(manifest_text.as_bytes()));
+    environment.write_file("/dprint.json", &format!(r#"{{ "plugins": ["{}"] }}"#, plugin)).unwrap();
+    let err = run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).err().unwrap();
+    err.assert_exit_code(12);
+    assert!(
+      err.to_string().contains("because the manifest file has a checksum in the configuration file"),
+      "{}",
+      err.to_string()
+    );
+
+    // what's downloaded still needs one
+    let environment = create_environment(&get_manifest_text(PROCESS_ZIP_URL), "./plugins/plugin.json");
+    let err = run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).err().unwrap();
+    err.assert_exit_code(12);
+    assert!(err.to_string().contains("because it's downloaded or in an npm package"), "{}", err.to_string());
+
+    // and so does what's in an npm package, which the package manager installs
+    let environment = TestEnvironmentBuilder::new()
+      .write_file("/node_modules/foo/plugin.json", get_manifest_text("./plugin.zip"))
+      .write_file("/node_modules/foo/plugin.zip", zip)
+      .write_file("/file.txt_ps", "text")
+      .with_default_config(|config| {
+        config.add_plugin("npm:foo/plugin.json");
+      })
+      .build();
+    let err = run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).err().unwrap();
+    err.assert_exit_code(12);
+    assert!(err.to_string().contains("because it's downloaded or in an npm package"), "{}", err.to_string());
+  }
+
+  #[test]
   fn should_only_download_executable_missing_from_node_modules_explicitly() {
     let binary: &[u8] = &crate::test_helpers::PROCESS_PLUGIN_BINARY_BYTES;
     let binary_name = crate::test_helpers::process_plugin_binary_filename();

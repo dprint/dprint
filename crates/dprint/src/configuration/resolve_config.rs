@@ -197,10 +197,10 @@ pub enum ResolveConfigErrorKind {
   )]
   MissingExtendsChecksum { specifier: String },
   #[error(
-    "Expected a checksum for the process plugin executable '{plugin}' because it's in remote configuration. \
-    Specify it with an @ followed by the 64 character SHA-256 checksum of the executable (ex. {plugin}@<checksum>)."
+    "Expected a checksum for the local process plugin '{plugin}' because it's in remote configuration. \
+    Specify it with an @ followed by the 64 character SHA-256 checksum of the file (ex. {plugin}@<checksum>)."
   )]
-  MissingRemoteExecutableChecksum { plugin: String },
+  MissingRemoteLocalProcessPluginChecksum { plugin: String },
   #[error(
     "Cannot extend '{specifier}' in a configuration file from the npm registry. \
     Only relative paths to files in the package, npm specifiers, and http(s) urls are supported."
@@ -268,7 +268,7 @@ impl ResolveConfigError {
       | ResolveConfigErrorKind::CircularInherit { .. }
       | ResolveConfigErrorKind::InvalidExtendsChecksum { .. }
       | ResolveConfigErrorKind::MissingExtendsChecksum { .. }
-      | ResolveConfigErrorKind::MissingRemoteExecutableChecksum { .. }
+      | ResolveConfigErrorKind::MissingRemoteLocalProcessPluginChecksum { .. }
       | ResolveConfigErrorKind::DisallowedNpmRegistryExtends { .. }
       | ResolveConfigErrorKind::LockedPluginConfig { .. }
       | ResolveConfigErrorKind::InvalidExtendsProperty
@@ -1040,14 +1040,14 @@ async fn handle_config_file<TEnvironment: Environment>(
     plugins
   };
   // IMPORTANT: Pinning remote configuration with a checksum pins what its process
-  // plugins run, which an executable on the file system isn't without one.
+  // plugins run, which a local process plugin isn't without one.
   if is_remote
     && let Some(plugin) = plugins
       .iter()
-      .find(|plugin| plugin.path_source.is_local_executable() && plugin.checksum.is_none())
+      .find(|plugin| plugin.path_source.is_local() && plugin.plugin_kind() == Some(PluginKind::Process) && plugin.checksum.is_none())
   {
     return Err(
-      ResolveConfigErrorKind::MissingRemoteExecutableChecksum {
+      ResolveConfigErrorKind::MissingRemoteLocalProcessPluginChecksum {
         plugin: plugin.path_source.display(),
       }
       .into_box(),
@@ -3186,13 +3186,19 @@ mod tests {
   }
 
   #[test]
-  fn should_require_checksum_for_executable_in_remote_config_extended_with_checksum() {
+  fn should_require_checksum_for_local_process_plugin_in_remote_config_extended_with_checksum() {
     let environment = TestEnvironment::new();
     let file_name = if cfg!(windows) { "plugin.exe" } else { "plugin" };
     environment.mk_dir_all("/home/bin").unwrap();
     environment.write_file(format!("/home/bin/{file_name}"), "").unwrap();
-    let plugin = format!("~/bin/{file_name}");
-    for (plugin, is_ok) in [(plugin.clone(), false), (format!("{plugin}@{}", "a".repeat(64)), true)] {
+    environment.write_file("/home/bin/plugin.json", "{}").unwrap();
+    let mut cases = Vec::new();
+    // an executable or a manifest
+    for plugin in [format!("~/bin/{file_name}"), "~/bin/plugin.json".to_string()] {
+      cases.push((plugin.clone(), false));
+      cases.push((format!("{plugin}@{}", "a".repeat(64)), true));
+    }
+    for (plugin, is_ok) in cases {
       let remote_text = format!(r#"{{ "plugins": ["{plugin}"] }}"#);
       let checksum = get_sha256_checksum(remote_text.as_bytes());
       environment.add_remote_file_bytes("https://dprint.dev/remote.json", remote_text.into_bytes());
@@ -3209,7 +3215,7 @@ mod tests {
           assert_eq!(result.unwrap().plugins.len(), 1);
         } else {
           let err = format!("{:#}", result.unwrap_err());
-          assert!(err.starts_with("Expected a checksum for the process plugin executable"), "{err}");
+          assert!(err.starts_with("Expected a checksum for the local process plugin"), "{err}");
         }
       });
     }

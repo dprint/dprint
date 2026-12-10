@@ -15,8 +15,10 @@ pub use process::GetOsPathError;
 pub use process::LocalManifestExecutable;
 pub use process::ParseProcessPluginFileError;
 pub use process::get_local_manifest_executable;
+pub use process::get_local_manifest_unpinned_file;
 pub use process::get_os_path as get_process_plugin_os_path;
 pub use process::get_process_plugin_platform;
+pub use process::is_manifest_reference_pinned;
 pub use process::parse_process_plugin_file;
 
 #[cfg(test)]

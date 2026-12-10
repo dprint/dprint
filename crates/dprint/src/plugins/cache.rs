@@ -34,7 +34,9 @@ use super::implementations::SetupPluginDest;
 use super::implementations::SetupPluginError;
 use super::implementations::SetupPluginOptions;
 use super::implementations::get_local_manifest_executable;
+use super::implementations::get_local_manifest_unpinned_file;
 use super::implementations::get_process_plugin_os_path;
+use super::implementations::is_manifest_reference_pinned;
 use super::implementations::parse_process_plugin_file;
 use super::implementations::setup_plugin;
 use super::npm_resolution;
@@ -119,6 +121,10 @@ pub enum PluginCacheErrorKind {
     If it changed on purpose (ex. it was rebuilt), update its checksum in the manifest file and the manifest file's checksum in the configuration file.\n\n{err}"
   )]
   InvalidManifestExecutableChecksum { path: String, manifest: String, err: VerifyChecksumError },
+  #[error(
+    "Expected a checksum in the process plugin's manifest file {display} for the current platform because the manifest file has a checksum in the configuration file, which pins what it references."
+  )]
+  PinnedManifestMissingChecksum { display: String },
   #[error("Internal error: expected the process plugin's executable to be in the npm cache")]
   ExecutableOutsideNpmCache(#[source] std::path::StripPrefixError),
   #[error("Internal error: cache key requested for unversioned npm specifier {specifier} — this should have been mapped to a local path.")]
@@ -146,6 +152,7 @@ impl PluginCacheError {
       | PluginCacheErrorKind::InvalidChecksum(_)
       | PluginCacheErrorKind::MissingChecksum { .. }
       | PluginCacheErrorKind::InvalidManifestExecutableChecksum { .. }
+      | PluginCacheErrorKind::PinnedManifestMissingChecksum { .. }
       | PluginCacheErrorKind::ExecutableOutsideNpmCache(_)
       | PluginCacheErrorKind::UnversionedNpmCacheKey { .. } => None,
     }
@@ -182,6 +189,10 @@ struct SetupAndStoreOptions<'a> {
   local_stamps: Option<Vec<LocalStamp>>,
   /// The checksum of a process plugin's executable that's referenced by its path.
   executable_checksum: Option<String>,
+  /// Whether a process plugin's manifest may reference a file next to it
+  /// without a checksum, which is only for a manifest the config file
+  /// references (not one from npm, which the package manager installs).
+  allows_unpinned_local_files: bool,
 }
 
 /// Inputs to [`PluginCache::verify_and_store_plugin`]: the resolved bytes plus
@@ -224,10 +235,10 @@ pub struct PluginCache<TEnvironment: Environment> {
   /// The hashes of the entries this process set up, which is used to tell a
   /// plugin that was just set up from one that was already in the cache.
   set_up_hashes: Mutex<HashSet<String>>,
-  /// The checksums of the executables of process plugins referenced by their
-  /// paths, which are only read again when they change (see
-  /// `local_executable_checksum`).
-  local_executable_checksums: Mutex<HashMap<PathBuf, LocalExecutableChecksum>>,
+  /// The checksums of the files of local process plugins referenced without a
+  /// checksum, which are only read again when they change (see
+  /// `local_process_plugin_checksum`).
+  local_process_plugin_checksums: Mutex<HashMap<PathBuf, LocalProcessPluginChecksum>>,
   /// The signature folded into the hash of every entry (see `current_signature`),
   /// which is the same for the whole run, so it's only computed once.
   signature: OnceLock<String>,
@@ -245,7 +256,7 @@ where
       registry_cache: Mutex::new(HashMap::new()),
       npmrc_cache: Mutex::new(HashMap::new()),
       set_up_hashes: Mutex::new(HashSet::new()),
-      local_executable_checksums: Mutex::new(HashMap::new()),
+      local_process_plugin_checksums: Mutex::new(HashMap::new()),
       signature: OnceLock::new(),
       auto_install: AutoInstallPlugins::Always,
       environment,
@@ -298,7 +309,7 @@ where
     // concurrent process resolving the same plugin would lock on a different
     // key and we'd race between remove_entry here and setup over there.
     let _setup_guard = self.fs_locks.lock(&cache_source).await;
-    let cache_key = match self.compute_cache_key(&cache_source) {
+    let cache_key = match self.compute_cache_key(&cache_source, local_checksum(source_reference)) {
       // the registry isn't known until an `.npmrc` file may be read, so there's
       // no entry it could be found by
       Err(err) if err.as_untrusted_download().is_some() => return Ok(()),
@@ -398,48 +409,29 @@ where
     self.set_up_meta(source_reference).map(|meta| meta.info)
   }
 
-  /// Gets the SHA-256 checksum of a process plugin's executable that's
-  /// referenced by its path, which is `None` when it isn't a regular file (ex.
-  /// a device or a named pipe that would never finish being read) or can't be
-  /// read.
+  /// Gets the SHA-256 checksum of a local process plugin that's referenced
+  /// without a checksum, which an editor approves running. It's the checksum of
+  /// its executable, or of its manifest along with the file next to it that
+  /// the manifest references without a checksum. It's `None` when one of them
+  /// isn't a regular file (ex. a device or a named pipe that would never
+  /// finish being read) or can't be read.
   ///
-  /// It's only read when it changed since it was set up or last read, because
-  /// an executable may be large and editors check it whenever they resolve the
-  /// config file (see `get_unpinned_plugin_file_checksum`).
-  pub fn local_executable_checksum(&self, source_reference: &PluginSourceReference) -> Option<String> {
-    let path = source_reference.path_source.maybe_local_path()?.as_ref();
-    if !self.environment.path_is_file(path) {
-      return None;
-    }
-    // the cache entry is only used when the executable didn't change since it was set up
+  /// The files are only read again when they changed since the plugin was set
+  /// up or they were last read, because an executable may be large and editors
+  /// check it whenever they resolve the config file (see
+  /// `get_unpinned_plugin_file_checksum`).
+  pub fn local_process_plugin_checksum(&self, source_reference: &PluginSourceReference) -> Option<String> {
+    // the cache entry is only used when the files didn't change since it was set up
     if let Some(checksum) = self.set_up_meta(source_reference).and_then(|meta| meta.executable_checksum) {
       return Some(checksum);
     }
-    // stat it *before* reading it, so a change during the read is caught next time
-    let (len, modified) = self.file_size_and_mtime(path, path.parent())?;
-    let modified_ms = to_unix_millis(modified);
-    if let Some(cached) = self.local_executable_checksums.lock().get(path)
-      && cached.len == len
-      && cached.modified_ms == modified_ms
-    {
-      return Some(cached.checksum.clone());
-    }
-    let checksum = get_sha256_checksum(&self.environment.read_file_bytes(path).ok()?);
-    self.local_executable_checksums.lock().insert(
-      path.to_path_buf(),
-      LocalExecutableChecksum {
-        len,
-        modified_ms,
-        checksum: checksum.clone(),
-      },
-    );
-    Some(checksum)
+    self.compute_local_process_plugin_checksum(source_reference)
   }
 
-  /// Gets whether a process plugin referenced by the path of its executable is
-  /// set up and its executable didn't change since (ex. it wasn't rebuilt while
+  /// Gets whether a local process plugin that's referenced without a checksum
+  /// is set up and its files didn't change since (ex. it wasn't rebuilt while
   /// it ran), which means it's the one that ran.
-  pub fn is_set_up_executable_unchanged(&self, source_reference: &PluginSourceReference) -> bool {
+  pub fn is_set_up_local_plugin_unchanged(&self, source_reference: &PluginSourceReference) -> bool {
     self.set_up_meta(source_reference).is_some_and(|meta| meta.executable_checksum.is_some())
   }
 
@@ -468,7 +460,7 @@ where
     };
     // lock so that this doesn't write over what setting it up stores
     let _setup_guard = self.fs_locks.lock(&path_source).await;
-    let cache_key = self.compute_cache_key(&path_source)?;
+    let cache_key = self.compute_cache_key(&path_source, local_checksum(source_reference))?;
     let hash = entry_hash(&cache_key, self.signature());
     let Some(mut meta) = self.cached_meta(&path_source, &hash, &cache_key) else {
       return Ok(());
@@ -582,7 +574,7 @@ where
     source_reference: &PluginSourceReference,
     npm_source: &crate::utils::NpmPathSource,
   ) -> Result<PluginCacheItem, PluginCacheError> {
-    let (cache_key, hash, _setup_guard) = match self.lookup_or_lock(&source_reference.path_source).await? {
+    let (cache_key, hash, _setup_guard) = match self.lookup_or_lock(&source_reference.path_source, source_reference.checksum.as_deref()).await? {
       CacheLookup::Hit(item) => return Ok(item),
       CacheLookup::Miss { cache_key, hash, guard } => (cache_key, hash, guard),
     };
@@ -618,6 +610,7 @@ where
         pre_resolved_executable: resolved.pre_resolved_executable,
         local_stamps: None,
         executable_checksum: None,
+        allows_unpinned_local_files: false,
       })
       .await
       .map_err(|err| {
@@ -690,7 +683,7 @@ where
       path: resolved.resolved_path.clone(),
     };
     let path_source = PathSource::new_npm(resolved_specifier, base_dir.cloned());
-    if let CacheLookup::Miss { cache_key, hash, .. } = self.lookup_or_lock(&path_source).await? {
+    if let CacheLookup::Miss { cache_key, hash, .. } = self.lookup_or_lock(&path_source, None).await? {
       self
         .setup_and_store(SetupAndStoreOptions {
           hash: &hash,
@@ -701,6 +694,7 @@ where
           pre_resolved_executable: resolved.pre_resolved_executable,
           local_stamps: None,
           executable_checksum: None,
+          allows_unpinned_local_files: false,
         })
         .await
         .map_err(|err| {
@@ -737,7 +731,7 @@ where
     let file_bytes = file.content;
     let checksum = get_sha256_checksum(&file_bytes);
 
-    if let CacheLookup::Miss { cache_key, hash, .. } = self.lookup_or_lock(&source_reference.path_source).await? {
+    if let CacheLookup::Miss { cache_key, hash, .. } = self.lookup_or_lock(&source_reference.path_source, source_reference.checksum.as_deref()).await? {
       let resolved_source = PathSource::new_remote(resolved_url.into_owned());
       self
         .setup_and_store(SetupAndStoreOptions {
@@ -749,6 +743,7 @@ where
           pre_resolved_executable: None,
           local_stamps: None,
           executable_checksum: None,
+          allows_unpinned_local_files: false,
         })
         .await
         .map_err(|err| {
@@ -776,7 +771,10 @@ where
       .clone();
 
     let executable_path = pre_resolved_executable.as_ref().map(|executable| executable.executable_path.as_path());
-    let (cache_key, hash, _setup_guard) = match self.lookup_or_lock_with_executable(&source_reference.path_source, executable_path).await? {
+    let (cache_key, hash, _setup_guard) = match self
+      .lookup_or_lock_with_executable(&source_reference.path_source, source_reference.checksum.as_deref(), executable_path)
+      .await?
+    {
       CacheLookup::Hit(item) => return Ok(item),
       CacheLookup::Miss { cache_key, hash, guard } => (cache_key, hash, guard),
     };
@@ -812,6 +810,7 @@ where
         pre_resolved_executable,
         local_stamps,
         executable_checksum: None,
+        allows_unpinned_local_files: false,
       })
       .await
   }
@@ -828,7 +827,7 @@ where
       return self.get_local_manifest_plugin(source_reference, local.path.as_ref()).await;
     }
 
-    let (cache_key, hash, _setup_guard) = match self.lookup_or_lock(&source_reference.path_source).await? {
+    let (cache_key, hash, _setup_guard) = match self.lookup_or_lock(&source_reference.path_source, source_reference.checksum.as_deref()).await? {
       CacheLookup::Hit(item) => return Ok(item),
       CacheLookup::Miss { cache_key, hash, guard } => (cache_key, hash, guard),
     };
@@ -876,7 +875,10 @@ where
     let file_bytes = self.environment.read_file_bytes(manifest_path)?;
     let manifest_executable = get_local_manifest_executable(&source_reference.path_source, &file_bytes, &self.environment);
     let executable_path = manifest_executable.as_ref().map(|executable| executable.path.as_path());
-    let (cache_key, hash, _setup_guard) = match self.lookup_or_lock_with_executable(&source_reference.path_source, executable_path).await? {
+    let (cache_key, hash, _setup_guard) = match self
+      .lookup_or_lock_with_executable(&source_reference.path_source, source_reference.checksum.as_deref(), executable_path)
+      .await?
+    {
       CacheLookup::Hit(item) => return Ok(item),
       CacheLookup::Miss { cache_key, hash, guard } => (cache_key, hash, guard),
     };
@@ -902,7 +904,7 @@ where
   /// whenever it's rebuilt).
   async fn get_local_executable_plugin(&self, source_reference: &PluginSourceReference, executable_path: &Path) -> Result<PluginCacheItem, PluginCacheError> {
     let (cache_key, hash, _setup_guard) = match self
-      .lookup_or_lock_with_executable(&source_reference.path_source, Some(executable_path))
+      .lookup_or_lock_with_executable(&source_reference.path_source, source_reference.checksum.as_deref(), Some(executable_path))
       .await?
     {
       CacheLookup::Hit(item) => return Ok(item),
@@ -914,7 +916,7 @@ where
     // stamp it *before* reading it, so a change during the read is caught next run
     let primary_stamp = self.stamp_for(executable_path);
     // the checksum is stored so an editor doesn't need to read it again to know what it approves
-    let executable_checksum = get_sha256_checksum(&self.environment.read_file_bytes(executable_path)?);
+    let executable_checksum = get_file_sha256_checksum(&self.environment, executable_path)?;
     // the checksum may have been written in uppercase hex
     if let Some(checksum) = &source_reference.checksum
       && !executable_checksum.eq_ignore_ascii_case(checksum)
@@ -946,8 +948,54 @@ where
         // the executable is the plugin's own file, so there's nothing else to stamp
         local_stamps: primary_stamp.map(|stamp| vec![stamp]),
         executable_checksum: Some(executable_checksum),
+        allows_unpinned_local_files: false,
       })
       .await
+  }
+
+  /// Computes `local_process_plugin_checksum` without the cache entry.
+  fn compute_local_process_plugin_checksum(&self, source_reference: &PluginSourceReference) -> Option<String> {
+    let path = source_reference.path_source.maybe_local_path()?.as_ref();
+    let plugin_dir = path.parent();
+    // each file is stat'd *before* it's read, so a change during the read is caught next time
+    let stamp = |file: &Path| {
+      if !self.environment.path_is_file(file) {
+        return None;
+      }
+      let (len, modified) = self.file_size_and_mtime(file, plugin_dir)?;
+      Some((len, to_unix_millis(modified)))
+    };
+    let mut files = vec![(path.to_path_buf(), stamp(path)?)];
+    let mut manifest_checksum = None;
+    if !source_reference.path_source.is_local_executable() {
+      let manifest_bytes = self.environment.read_file_bytes(path).ok()?;
+      manifest_checksum = Some(get_sha256_checksum(&manifest_bytes));
+      if let Some(file) = get_local_manifest_unpinned_file(&source_reference.path_source, &manifest_bytes, &self.environment) {
+        let file_stamp = stamp(&file)?;
+        files.push((file, file_stamp));
+      }
+    }
+    if let Some(cached) = self.local_process_plugin_checksums.lock().get(path)
+      && cached.files == files
+    {
+      return Some(cached.checksum.clone());
+    }
+    let mut checksums = Vec::with_capacity(files.len());
+    for (index, (file, _)) in files.iter().enumerate() {
+      match &manifest_checksum {
+        Some(checksum) if index == 0 => checksums.push(checksum.clone()),
+        _ => checksums.push(get_file_sha256_checksum(&self.environment, file).ok()?),
+      }
+    }
+    let checksum = checksums.join(":");
+    self.local_process_plugin_checksums.lock().insert(
+      path.to_path_buf(),
+      LocalProcessPluginChecksum {
+        files,
+        checksum: checksum.clone(),
+      },
+    );
+    Some(checksum)
   }
 
   fn ensure_can_set_up(&self, source_reference: &PluginSourceReference) -> Result<(), AutoInstallError> {
@@ -977,12 +1025,22 @@ where
       .into_box()
     })?;
 
-    // check checksum only if provided (not required for Wasm plugins)
+    // check checksum only if provided (not required for Wasm plugins and local process plugins)
     if let Some(checksum) = &source_reference.checksum {
       if let Err(err) = verify_sha256_checksum(&file_bytes, checksum) {
         return Err(PluginCacheErrorKind::InvalidChecksum(err).into_box());
       }
-    } else if plugin_kind != PluginKind::Wasm {
+      // IMPORTANT: Pinning a manifest also pins what it references (ex. for remote
+      // configuration that's extended with a checksum, which needs to pin its plugins).
+      if plugin_kind == PluginKind::Process && !is_manifest_reference_pinned(&file_bytes, &self.environment) {
+        return Err(
+          PluginCacheErrorKind::PinnedManifestMissingChecksum {
+            display: source_reference.path_source.display(),
+          }
+          .into_box(),
+        );
+      }
+    } else if plugin_kind != PluginKind::Wasm && !source_reference.path_source.is_local() {
       return Err(
         PluginCacheErrorKind::MissingChecksum {
           display: source_reference.path_source.display(),
@@ -995,7 +1053,9 @@ where
     // the manifest's checksum pins the executable it references, which is run in place
     let pre_resolved_executable = match manifest_executable {
       Some(executable) => {
-        if let Err(err) = verify_sha256_checksum(&self.environment.read_file_bytes(&executable.path)?, &executable.checksum) {
+        if let Some(checksum) = &executable.checksum
+          && let Err(err) = verify_file_sha256_checksum(&self.environment, &executable.path, checksum)?
+        {
           return Err(
             PluginCacheErrorKind::InvalidManifestExecutableChecksum {
               path: executable.path.display().to_string(),
@@ -1022,6 +1082,12 @@ where
     } else {
       None
     };
+    // what an editor approves running when it's not pinned by a checksum
+    let executable_checksum = if plugin_kind == PluginKind::Process && source_reference.checksum.is_none() && resolved_source.is_local() {
+      self.compute_local_process_plugin_checksum(source_reference)
+    } else {
+      None
+    };
 
     self
       .setup_and_store(SetupAndStoreOptions {
@@ -1032,7 +1098,9 @@ where
         plugin_kind,
         pre_resolved_executable,
         local_stamps,
-        executable_checksum: None,
+        executable_checksum,
+        // the config file references it, so it's the user's own file
+        allows_unpinned_local_files: resolved_source.is_local(),
       })
       .await
   }
@@ -1041,8 +1109,8 @@ where
   /// lock and probes again (the standard double-checked pattern). Centralizes
   /// the invariant that the lock key matches the key the entry is stored under.
   /// On `Miss` the returned guard must be held for the duration of the setup.
-  async fn lookup_or_lock(&self, source: &PathSource) -> Result<CacheLookup<TEnvironment>, PluginCacheError> {
-    self.lookup_or_lock_with_executable(source, None).await
+  async fn lookup_or_lock(&self, source: &PathSource, checksum: Option<&str>) -> Result<CacheLookup<TEnvironment>, PluginCacheError> {
+    self.lookup_or_lock_with_executable(source, checksum, None).await
   }
 
   /// Like `lookup_or_lock`, but with the executable that a process plugin in
@@ -1051,9 +1119,10 @@ where
   async fn lookup_or_lock_with_executable(
     &self,
     source: &PathSource,
+    checksum: Option<&str>,
     node_modules_executable: Option<&Path>,
   ) -> Result<CacheLookup<TEnvironment>, PluginCacheError> {
-    let cache_key = self.compute_cache_key(source)?;
+    let cache_key = self.compute_cache_key(source, checksum)?;
     let hash = entry_hash(&cache_key, self.signature());
     // a hit skips the checksum on purpose; it only matters when downloading
     // (see `compute_cache_key`)
@@ -1081,6 +1150,7 @@ where
       pre_resolved_executable,
       local_stamps,
       executable_checksum,
+      allows_unpinned_local_files,
     } = options;
     self.environment.mk_dir_all(plugins_dir(&self.environment))?;
     let mut npm_executable_sub_path = None;
@@ -1111,6 +1181,7 @@ where
         file_bytes,
         plugin_kind,
         pre_resolved_executable,
+        allows_unpinned_local_files,
         dest: &dest,
       },
       &self.downloader,
@@ -1165,7 +1236,7 @@ where
   /// setting it up.
   fn set_up_meta(&self, source_reference: &PluginSourceReference) -> Option<PluginCacheMeta> {
     let path_source = self.cache_source_for_forget(&source_reference.path_source)?;
-    let cache_key = self.compute_cache_key(&path_source).ok()?;
+    let cache_key = self.compute_cache_key(&path_source, local_checksum(source_reference)).ok()?;
     let hash = entry_hash(&cache_key, self.signature());
     self.cached_meta(&path_source, &hash, &cache_key)
   }
@@ -1342,12 +1413,18 @@ where
   /// The checksum is deliberately not part of the key. It only verifies the
   /// bytes when a plugin is downloaded, and a cached entry was already verified
   /// then, so changing or removing it doesn't need to bust the cache.
-  fn compute_cache_key(&self, path_source: &PathSource) -> Result<String, PluginCacheError> {
+  fn compute_cache_key(&self, path_source: &PathSource, checksum: Option<&str>) -> Result<String, PluginCacheError> {
     Ok(match path_source {
       PathSource::Remote(remote_source) => format!("remote:{}", remote_source.url.as_str()),
       PathSource::Local(local_source) => {
         let absolute_path = self.environment.canonicalize(&local_source.path)?;
-        format!("local:{}", absolute_path.to_string_lossy())
+        match checksum {
+          // IMPORTANT: A cache hit skips the checksum, so a reference with one doesn't use
+          // what was set up for the same file without it (ex. a manifest whose entries
+          // don't have checksums, which a pinned manifest needs).
+          Some(checksum) => format!("local:{}@{}", absolute_path.to_string_lossy(), checksum.to_ascii_lowercase()),
+          None => format!("local:{}", absolute_path.to_string_lossy()),
+        }
       }
       PathSource::Npm(npm_source) => {
         // only versioned npm specifiers use the npm cache key — unversioned ones
@@ -1372,11 +1449,52 @@ where
   }
 }
 
-/// The checksum of a process plugin's executable along with its size and
-/// modification time when it was read, which tell whether it changed since.
-struct LocalExecutableChecksum {
-  len: u64,
-  modified_ms: u64,
+/// Gets the SHA-256 checksum of a file without reading it into memory, which
+/// only reads as much as the size it reports so that a file that never stops
+/// being read (ex. in `/proc`) can't hang or exhaust memory.
+fn get_file_sha256_checksum(environment: &impl Environment, path: &Path) -> std::io::Result<String> {
+  use sha2::Digest;
+  use sys_traits::FsFileMetadata;
+  use sys_traits::FsMetadataValue;
+  use sys_traits::FsOpen;
+  let file = environment.fs_open(path, &sys_traits::OpenOptions::new_read())?;
+  let len = file.fs_file_metadata()?.len();
+  let mut hasher = sha2::Sha256::new();
+  // a larger buffer than io::copy's makes this faster than reading it whole
+  let mut reader = std::io::BufReader::with_capacity(256 * 1024, std::io::Read::take(file, len));
+  std::io::copy(&mut reader, &mut hasher)?;
+  Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Verifies the SHA-256 checksum of a file like `get_file_sha256_checksum`.
+fn verify_file_sha256_checksum(environment: &impl Environment, path: &Path, checksum: &str) -> std::io::Result<Result<(), VerifyChecksumError>> {
+  let actual = get_file_sha256_checksum(environment, path)?;
+  // the checksum may have been written in uppercase hex
+  Ok(if actual.eq_ignore_ascii_case(checksum) {
+    Ok(())
+  } else {
+    Err(VerifyChecksumError {
+      actual,
+      expected: checksum.to_string(),
+    })
+  })
+}
+
+/// Gets the checksum of a plugin that's a local file, which is part of its
+/// cache key (see `PluginCache::compute_cache_key`). An npm specifier without a
+/// version that's resolved to a file in node_modules doesn't have one.
+fn local_checksum(source_reference: &PluginSourceReference) -> Option<&str> {
+  match &source_reference.path_source {
+    PathSource::Local(_) => source_reference.checksum.as_deref(),
+    PathSource::Remote(_) | PathSource::Npm(_) => None,
+  }
+}
+
+/// The checksum of a local process plugin's files along with their paths,
+/// sizes, and modification times when they were read, which tell whether they
+/// changed since (see `PluginCache::local_process_plugin_checksum`).
+struct LocalProcessPluginChecksum {
+  files: Vec<(PathBuf, (u64, u64))>,
   checksum: String,
 }
 
@@ -1466,21 +1584,55 @@ mod test {
   }
 
   #[test]
-  fn local_executable_checksum_only_reads_regular_files() {
+  fn local_process_plugin_checksum_only_reads_regular_files() {
     let environment = TestEnvironment::new();
     let path = format!("/bin/{}", crate::test_helpers::process_plugin_binary_filename());
     environment.mk_dir_all("/bin").unwrap();
     environment.write_file(&path, "a").unwrap();
     let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let plugin = PluginSourceReference::new_local(&path);
-    assert_eq!(plugin_cache.local_executable_checksum(&plugin), Some(get_sha256_checksum(b"a")));
+    assert_eq!(plugin_cache.local_process_plugin_checksum(&plugin), Some(get_sha256_checksum(b"a")));
     // it's read again when it changes
     environment.write_file(&path, "bc").unwrap();
-    assert_eq!(plugin_cache.local_executable_checksum(&plugin), Some(get_sha256_checksum(b"bc")));
+    assert_eq!(plugin_cache.local_process_plugin_checksum(&plugin), Some(get_sha256_checksum(b"bc")));
     // ex. a device like /dev/zero would never finish being read
     environment.remove_file(&path).unwrap();
     environment.mk_dir_all(&path).unwrap();
-    assert_eq!(plugin_cache.local_executable_checksum(&plugin), None);
+    assert_eq!(plugin_cache.local_process_plugin_checksum(&plugin), None);
+  }
+
+  #[test]
+  fn local_process_plugin_checksum_includes_unpinned_file_of_manifest() {
+    let environment = TestEnvironment::new();
+    let binary_name = crate::test_helpers::process_plugin_binary_filename();
+    let entry = format!(r#"{{ "reference": "./{binary_name}" }}"#);
+    let manifest = format!(
+      r#"{{ "schemaVersion": 2, "name": "p", "version": "0.1.0", "linux-x86_64": {entry}, "linux-aarch64": {entry}, "darwin-x86_64": {entry}, "darwin-aarch64": {entry}, "windows-x86_64": {entry}, "windows-aarch64": {entry} }}"#
+    );
+    environment.mk_dir_all("/plugins").unwrap();
+    environment.write_file("/plugins/plugin.json", &manifest).unwrap();
+    environment.write_file(format!("/plugins/{binary_name}"), "a").unwrap();
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
+    let plugin = PluginSourceReference::new_local("/plugins/plugin.json");
+    let manifest_checksum = get_sha256_checksum(manifest.as_bytes());
+    assert_eq!(
+      plugin_cache.local_process_plugin_checksum(&plugin),
+      Some(format!("{}:{}", manifest_checksum, get_sha256_checksum(b"a")))
+    );
+    environment.write_file(format!("/plugins/{binary_name}"), "bc").unwrap();
+    assert_eq!(
+      plugin_cache.local_process_plugin_checksum(&plugin),
+      Some(format!("{}:{}", manifest_checksum, get_sha256_checksum(b"bc")))
+    );
+  }
+
+  #[test]
+  fn file_sha256_checksum_reads_the_file() {
+    let environment = TestEnvironment::new();
+    environment.write_file("/file", "abc").unwrap();
+    assert_eq!(get_file_sha256_checksum(&environment, Path::new("/file")).unwrap(), get_sha256_checksum(b"abc"));
+    environment.write_file("/file", "").unwrap();
+    assert_eq!(get_file_sha256_checksum(&environment, Path::new("/file")).unwrap(), get_sha256_checksum(b""));
   }
 
   fn make_wasm_meta(cache_key: &str, name: &str, version: &str, environment: &TestEnvironment) -> PluginCacheMeta {
@@ -1518,7 +1670,7 @@ mod test {
 
     let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let plugin_source = PluginSourceReference::new_remote_from_str("https://plugins.dprint.dev/test.wasm");
-    let cache_key = plugin_cache.compute_cache_key(&plugin_source.path_source)?;
+    let cache_key = plugin_cache.compute_cache_key(&plugin_source.path_source, plugin_source.checksum.as_deref())?;
     let hash = entry_hash(&cache_key, &current_signature(&environment));
     let expected_file_path = wasm_artifact_path(&hash, &environment);
 
@@ -1558,7 +1710,10 @@ mod test {
     let plugin_source = PluginSourceReference::new_remote_from_str("https://plugins.dprint.dev/test.wasm");
     plugin_cache.get_plugin_cache_item(&plugin_source).await?;
     environment.take_stderr_messages();
-    let hash = entry_hash(&plugin_cache.compute_cache_key(&plugin_source.path_source)?, plugin_cache.signature());
+    let hash = entry_hash(
+      &plugin_cache.compute_cache_key(&plugin_source.path_source, plugin_source.checksum.as_deref())?,
+      plugin_cache.signature(),
+    );
     let stored_configs = || {
       read_meta(&hash, &environment)
         .unwrap()
@@ -1664,7 +1819,7 @@ mod test {
 
     let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let plugin_source = PluginSourceReference::new_local(original_file_path.clone());
-    let cache_key = plugin_cache.compute_cache_key(&plugin_source.path_source)?;
+    let cache_key = plugin_cache.compute_cache_key(&plugin_source.path_source, plugin_source.checksum.as_deref())?;
     let hash = entry_hash(&cache_key, &current_signature(&environment));
     let expected_file_path = wasm_artifact_path(&hash, &environment);
 
@@ -1750,7 +1905,7 @@ mod test {
     environment.mk_dir_all(&executable_dir).unwrap();
     environment.write_file(&executable_dir.join("bin"), "fake").unwrap();
 
-    let cache_key = plugin_cache.compute_cache_key(&plugin_source.path_source)?;
+    let cache_key = plugin_cache.compute_cache_key(&plugin_source.path_source, plugin_source.checksum.as_deref())?;
     let hash = entry_hash(&cache_key, &current_signature(&environment));
     let artifact = wasm_artifact_path(&hash, &environment);
     environment.mk_dir_all(plugins_dir(&environment)).unwrap();
@@ -1794,7 +1949,7 @@ mod test {
       checksum: None,
     };
 
-    let cache_key = plugin_cache.compute_cache_key(&local_source)?;
+    let cache_key = plugin_cache.compute_cache_key(&local_source, None)?;
     let hash = entry_hash(&cache_key, &current_signature(&environment));
     environment.mk_dir_all(plugins_dir(&environment)).unwrap();
     write_meta(&hash, &make_wasm_meta(&cache_key, "foo-plugin", "1.0.0", &environment), &environment)?;
@@ -1844,7 +1999,7 @@ mod test {
         },
         None,
       );
-      plugin_cache.compute_cache_key(&ps).unwrap()
+      plugin_cache.compute_cache_key(&ps, None).unwrap()
     };
     // same name@version, different plugin file → distinct cache keys/entries
     assert_ne!(key("plugin.wasm"), key("plugin.json"));
@@ -1866,7 +2021,7 @@ mod test {
       },
       None,
     );
-    let err = plugin_cache.compute_cache_key(&ps).unwrap_err();
+    let err = plugin_cache.compute_cache_key(&ps, None).unwrap_err();
     assert!(err.to_string().contains("unversioned npm specifier"), "got: {err}");
   }
 
@@ -1882,12 +2037,12 @@ mod test {
       },
       None,
     );
-    let default_key = plugin_cache.compute_cache_key(&ps)?;
+    let default_key = plugin_cache.compute_cache_key(&ps, None)?;
 
     // a cache pointed at a private registry resolves to a different key
     environment.set_env_var("NPM_CONFIG_REGISTRY", Some("https://private.example.com"));
     let private_cache = PluginCache::new(Downloader::for_testing(&environment));
-    let private_key = private_cache.compute_cache_key(&ps)?;
+    let private_key = private_cache.compute_cache_key(&ps, None)?;
     assert_ne!(default_key, private_key);
     Ok(())
   }

@@ -104,6 +104,9 @@ pub struct SetupPluginOptions<'a> {
   pub file_bytes: Vec<u8>,
   pub plugin_kind: PluginKind,
   pub pre_resolved_executable: Option<crate::plugins::npm_resolution::PreResolvedProcessPluginExecutable>,
+  /// Whether a process plugin's manifest may reference a file next to it
+  /// without a checksum (see `setup_process_plugin`).
+  pub allows_unpinned_local_files: bool,
   pub dest: &'a SetupPluginDest,
 }
 
@@ -117,11 +120,22 @@ pub async fn setup_plugin<TEnvironment: Environment>(
     file_bytes,
     plugin_kind,
     pre_resolved_executable,
+    allows_unpinned_local_files,
     dest,
   } = options;
   match plugin_kind {
     PluginKind::Wasm => Ok(wasm::setup_wasm_plugin(resolved_source, file_bytes, &dest.wasm_file_path, environment).await?),
-    PluginKind::Process => Ok(process::setup_process_plugin(resolved_source, &file_bytes, pre_resolved_executable, &dest.process_dir_path, downloader).await?),
+    PluginKind::Process => Ok(
+      process::setup_process_plugin(
+        resolved_source,
+        &file_bytes,
+        pre_resolved_executable,
+        allows_unpinned_local_files,
+        &dest.process_dir_path,
+        downloader,
+      )
+      .await?,
+    ),
   }
 }
 

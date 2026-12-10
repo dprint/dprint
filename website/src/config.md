@@ -235,16 +235,16 @@ Resolved npm packages are extracted under `<dprint-cache>/npm/<registry-host>/<n
 For a process plugin distributed as a JSON manifest and platform ZIP archives, download the manifest and the ZIP for your operating system and architecture while you have network access.
 
 1. Copy both files to a local directory, such as `plugins/` next to your dprint configuration.
-2. In the manifest entry for your platform, change `reference` to the ZIP's path relative to the manifest, such as `./formatter-windows-x86_64.zip`. Keep the release's ZIP checksum in that entry.
-3. Compute the SHA-256 checksum of the edited manifest and append it to the manifest path in your configuration's `plugins` array. Replace `<sha256>` with the checksum of the manifest.
+2. In the manifest entry for your platform, change `reference` to the ZIP's path relative to the manifest, such as `./formatter-windows-x86_64.zip`.
+3. Reference the manifest in your configuration's `plugins` array:
 
    ```jsonc
    {
-     "plugins": ["./plugins/plugin.json@<sha256>"]
+     "plugins": ["./plugins/plugin.json"]
    }
    ```
 
-If you edit the manifest again, update its checksum in the configuration. To format entirely offline, make sure every plugin in your configuration is available locally.
+Checksums aren't required for local files because nothing is downloaded. To pin them, keep the release's ZIP checksum in the manifest entry and append the SHA-256 checksum of the edited manifest to its path (ex. `"./plugins/plugin.json@<sha256>"`), which then also needs to be updated when the manifest is edited. A manifest with a checksum needs a checksum for what it references, and local process plugins in remote configuration need checksums. To format entirely offline, make sure every plugin in your configuration is available locally.
 
 Alternatively, extract the executable from the ZIP and [reference it directly](#using-a-process-plugin-executable), or reference it in the manifest instead of the ZIP (see below).
 
@@ -261,7 +261,7 @@ A process plugin's executable may be referenced by its file path, which is usefu
 }
 ```
 
-To use a different executable on each platform (ex. in a repository that's used on Linux and Windows), reference them in a process plugin's manifest instead of ZIP files, with their SHA-256 checksums, which pin them:
+To use a different executable on each platform (ex. in a repository that's used on Linux and Windows), reference them in a process plugin's manifest instead of ZIP files:
 
 ```jsonc
 // ./tools/plugin.json
@@ -270,14 +270,14 @@ To use a different executable on each platform (ex. in a repository that's used 
   "kind": "process",
   "name": "dprint-plugin-exec",
   "version": "0.9.1",
-  "linux-x86_64": { "reference": "./linux-x86_64/dprint-plugin-exec", "checksum": "<sha256>" },
-  "windows-x86_64": { "reference": "./windows-x86_64/dprint-plugin-exec.exe", "checksum": "<sha256>" }
+  "linux-x86_64": { "reference": "./linux-x86_64/dprint-plugin-exec" },
+  "windows-x86_64": { "reference": "./windows-x86_64/dprint-plugin-exec.exe" }
 }
 ```
 
-Then reference the manifest with its checksum (ex. `"./tools/plugin.json@<sha256>"`). The executables are run where they are.
+Then reference the manifest (ex. `"./tools/plugin.json"`). The executables are run where they are. To pin them, add their SHA-256 checksums to the manifest's entries (ex. `"checksum": "<sha256>"`) and the manifest's checksum to its path (ex. `"./tools/plugin.json@<sha256>"`).
 
-When referencing an executable directly, a checksum isn't required because nothing is downloaded, except in remote configuration files. Without one, editors ask again before running it when the executable changes (see `editor.allowProcessPlugins` in the [settings file](/global-config#settings-file)). When [`DPRINT_AUTO_INSTALL`](/setup#automatic-installation) doesn't allow process plugins (ex. `0` or `wasm`), a new or changed executable isn't run until you run `dprint install`, the same as for other process plugins.
+A checksum isn't required for a local process plugin because nothing is downloaded, except in remote configuration files. Without one, editors ask again before running it when it changes (see `editor.allowProcessPlugins` in the [settings file](/global-config#settings-file)). When [`DPRINT_AUTO_INSTALL`](/setup#automatic-installation) doesn't allow process plugins (ex. `0` or `wasm`), a new or changed local process plugin isn't run until you run `dprint install`, the same as for other process plugins.
 
 ## Editing Config via CLI
 
