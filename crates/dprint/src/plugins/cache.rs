@@ -1458,8 +1458,6 @@ fn get_file_sha256_checksum(environment: &impl Environment, path: &Path) -> std:
   use sys_traits::FsMetadataValue;
   use sys_traits::FsOpen;
   let file = environment.fs_open(path, &sys_traits::OpenOptions::new_read())?;
-  // IMPORTANT: Get the size from the opened file and not its path, which could be
-  // another file by then (ex. it was replaced with one that has more after it).
   let len = file.fs_file_metadata()?.len();
   let mut hasher = sha2::Sha256::new();
   std::io::copy(&mut std::io::Read::take(file, len), &mut hasher)?;
