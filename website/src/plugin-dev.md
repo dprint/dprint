@@ -83,4 +83,6 @@ The [plugins.dprint.dev](https://plugins.dprint.dev) info file, which `dprint in
 }
 ```
 
+It can also have a `defaultConfig` with the configuration `dprint init` adds for the plugin (ex. associations it recommends, like `{ "associations": ["**/Dockerfile.*"] }`), and `configItems` with configuration `dprint init` merges in when it finds files with certain extensions (ex. `[{ "match": { "fileExtensions": ["sh"] }, "config": { "commands": [{ "command": "shfmt", "exts": ["sh"] }] } }]`).
+
 The file extensions and names can leave out ones the plugin formats, but shouldn't have others. For a Wasm plugin, [`@dprint/automation`'s publish-schema task](https://github.com/dprint/automation#publishing-a-config-schema) checks this and that the config key is the plugin's.
