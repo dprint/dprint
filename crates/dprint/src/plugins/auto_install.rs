@@ -672,14 +672,15 @@ mod test {
     environment
       .write_file_bytes(format!("/plugins/{}", binary_name), &[binary, b"\n"].concat())
       .unwrap();
+    let expected_message = "doesn't match its checksum in the process plugin's manifest file";
     let err = run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).err().unwrap();
     err.assert_exit_code(12);
-    assert!(err.to_string().contains("Invalid checksum"), "{}", err.to_string());
+    assert!(err.to_string().contains(expected_message), "{}", err.to_string());
 
     let environment = create_environment(&get_manifest_text(&"a".repeat(64)));
     let err = run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).err().unwrap();
     err.assert_exit_code(12);
-    assert!(err.to_string().contains("Invalid checksum"), "{}", err.to_string());
+    assert!(err.to_string().contains(expected_message), "{}", err.to_string());
   }
 
   #[test]

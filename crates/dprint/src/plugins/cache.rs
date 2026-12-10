@@ -114,6 +114,11 @@ pub enum PluginCacheErrorKind {
     the checksum is or if you trust the source, you may specify: {display}@{actual}"
   )]
   MissingChecksum { display: String, actual: String },
+  #[error(
+    "The checksum of {path} doesn't match its checksum in the process plugin's manifest file {manifest}. \
+    If it changed on purpose (ex. it was rebuilt), update its checksum in the manifest file and the manifest file's checksum in the configuration file.\n\n{err}"
+  )]
+  InvalidManifestExecutableChecksum { path: String, manifest: String, err: VerifyChecksumError },
   #[error("Internal error: expected the process plugin's executable to be in the npm cache")]
   ExecutableOutsideNpmCache(#[source] std::path::StripPrefixError),
   #[error("Internal error: cache key requested for unversioned npm specifier {specifier} — this should have been mapped to a local path.")]
@@ -140,6 +145,7 @@ impl PluginCacheError {
       | PluginCacheErrorKind::UnexpectedNpmPlugin
       | PluginCacheErrorKind::InvalidChecksum(_)
       | PluginCacheErrorKind::MissingChecksum { .. }
+      | PluginCacheErrorKind::InvalidManifestExecutableChecksum { .. }
       | PluginCacheErrorKind::ExecutableOutsideNpmCache(_)
       | PluginCacheErrorKind::UnversionedNpmCacheKey { .. } => None,
     }
@@ -990,7 +996,14 @@ where
     let pre_resolved_executable = match manifest_executable {
       Some(executable) => {
         if let Err(err) = verify_sha256_checksum(&self.environment.read_file_bytes(&executable.path)?, &executable.checksum) {
-          return Err(PluginCacheErrorKind::InvalidChecksum(err).into_box());
+          return Err(
+            PluginCacheErrorKind::InvalidManifestExecutableChecksum {
+              path: executable.path.display().to_string(),
+              manifest: source_reference.path_source.display(),
+              err,
+            }
+            .into_box(),
+          );
         }
         Some(npm_resolution::PreResolvedProcessPluginExecutable {
           name: executable.name,
