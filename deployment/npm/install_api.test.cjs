@@ -1,3 +1,4 @@
+// @ts-check
 "use strict";
 
 const assert = require("node:assert/strict");
@@ -16,6 +17,10 @@ const exeName = os.platform() === "win32" ? "dprint.exe" : "dprint";
 const exeContent = Buffer.from("test executable");
 const version = "0.0.0";
 
+/**
+ * @param name {string}
+ * @param content {Buffer}
+ */
 function createTarball(name, content) {
   const header = Buffer.alloc(512);
 
@@ -96,19 +101,21 @@ for (const redirect of [false, true]) {
     );
 
     const tarball = createTarball(exeName, exeContent);
+    /** @type {string[]} */
     const requests = [];
 
     const server = http.createServer((req, res) => {
-      requests.push(req.url);
+      const url = req.url ?? "";
+      requests.push(url);
       res.setHeader("Connection", "close");
 
-      if (expectedPaths.includes(req.url)) {
+      if (expectedPaths.includes(url)) {
         if (redirect) {
           res.writeHead(302, { Location: "/download" }).end();
         } else {
           res.end(tarball);
         }
-      } else if (redirect && req.url === "/download") {
+      } else if (redirect && url === "/download") {
         res.end(tarball);
       } else {
         res.writeHead(404).end();
@@ -117,21 +124,23 @@ for (const redirect of [false, true]) {
 
     await new Promise((resolve, reject) => {
       server.once("error", reject);
-      server.listen(0, "127.0.0.1", resolve);
+      server.listen(0, "127.0.0.1", () => resolve(undefined));
     });
 
     t.after(() => new Promise(resolve => server.close(resolve)));
+    const address = /** @type {import("node:net").AddressInfo} */ (server.address());
 
     try {
       await execFileAsync(process.execPath, ["-e", installScript], {
         cwd: dir,
         env: {
           ...process.env,
-          npm_config_registry: `http://127.0.0.1:${server.address().port}`,
+          npm_config_registry: `http://127.0.0.1:${address.port}`,
         },
         timeout: 10000,
       });
-    } catch (error) {
+    } catch (err) {
+      const error = /** @type {{ signal?: string; code?: string | number; stderr?: string }} */ (err);
       const status = error.signal || error.code;
       const stderr = error.stderr?.trim();
       throw new Error(`Installer process failed (${status})${stderr ? `\n${stderr}` : ""}`);
