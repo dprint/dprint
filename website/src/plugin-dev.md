@@ -49,10 +49,10 @@ A plugin listed on [dprint.dev](/plugins/) can write the overview on its page. A
 }
 ```
 
-Markdown is awkward to write in a JSON string, so the dprint plugins keep their overview in a `deployment/overview.md` file and add it to the schema when releasing. This also puts the release's version (from the schema's `$id`, ex. `https://plugins.dprint.dev/example/dprint-plugin-example/0.1.0/schema.json`) in the plugin's own npm specifier:
+Markdown is awkward to write in a JSON string, so it's easier to keep the overview in an `overview.md` beside the schema and add it when releasing with [`@dprint/automation`'s release-schema task](https://github.com/dprint/automation#publishing-a-config-schema), which the dprint plugins use. It also sets the version in the schema's `$id` and puts it in the plugin's own npm specifier:
 
 ```shellsession
-jq --rawfile overview deployment/overview.md '(.["$id"] | split("/")[-2]) as $version | . + {"x-overview": ($overview | gsub("npm:@example/plugin@x\\.x\\.x"; "npm:@example/plugin@\($version)"))}' deployment/schema.json > schema.tmp.json && mv schema.tmp.json deployment/schema.json
+deno run -A jsr:@dprint/automation/tasks/release-schema deployment/schema.json 0.1.0 --npm @example/plugin
 ```
 
 The page shows the overview of the latest release, or the overview written on dprint.dev when the release doesn't have one. Start the headings at `##`, since the page's title is the plugin's name. To keep the page safe for visitors:
