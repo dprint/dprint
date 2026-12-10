@@ -9,12 +9,12 @@ import { highlightCode } from "./highlight.ts";
 /** The longest overview that's rendered, which is far more than a page needs. */
 export const MAX_OVERVIEW_LENGTH = 100_000;
 
-// the sites an overview can link to
+// the sites an overview can link to, which are trusted with or without a `www.`
 const trustedHosts = new Set([
   "dprint.dev",
   "plugins.dprint.dev",
   "github.com",
-  "www.npmjs.com",
+  "npmjs.com",
   // the sites of the tools that dprint's plugins wrap or are based on
   "biomejs.dev",
   "bun.com",
@@ -27,7 +27,7 @@ const trustedHosts = new Set([
   "tidy.lukeed.com",
   "toml.io",
   "typst.app",
-  "www.cedarpolicy.com",
+  "cedarpolicy.com",
 ]);
 
 const markdown = markdownIt({
@@ -124,7 +124,7 @@ export function getTrustedUrl(href: string): URL | undefined {
   if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.port !== "") {
     return undefined;
   }
-  return trustedHosts.has(url.hostname) ? url : undefined;
+  return trustedHosts.has(url.hostname.replace(/^www\./, "")) ? url : undefined;
 }
 
 // the schema comes from a plugin, so it's checked to be an object and looked

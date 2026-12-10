@@ -59,7 +59,7 @@ The page shows the overview of the latest release, or the overview written on dp
 
 - HTML is shown as text.
 - Images are shown as their alt text.
-- Links are only kept when they're relative or to a trusted site, like dprint.dev, plugins.dprint.dev, github.com, or www.npmjs.com. Other links are shown as text.
+- Links are only kept when they're relative or to a trusted site, like dprint.dev, plugins.dprint.dev, github.com, or npmjs.com. Other links are shown as text.
 
 A `"npm:@example/plugin@x.x.x"` string in a code block is replaced with the latest version, like on the rest of dprint.dev.
 
