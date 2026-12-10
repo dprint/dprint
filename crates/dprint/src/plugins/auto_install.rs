@@ -636,6 +636,54 @@ mod test {
   }
 
   #[test]
+  fn should_use_executable_referenced_by_local_manifest() {
+    let binary: &[u8] = &crate::test_helpers::PROCESS_PLUGIN_BINARY_BYTES;
+    let binary_name = crate::test_helpers::process_plugin_binary_filename();
+    let get_manifest_text = |checksum: &str| {
+      crate::test_helpers::TestProcessPluginFileBuilder::default()
+        .zip_checksum(checksum)
+        .build()
+        .text()
+        .replace(PROCESS_ZIP_URL, &format!("./{}", binary_name))
+    };
+    let create_environment = |manifest_text: &str| {
+      TestEnvironmentBuilder::new()
+        .write_file(format!("/plugins/{}", binary_name), binary)
+        .write_file("/plugins/plugin.json", manifest_text)
+        .write_file("/file.txt_ps", "text")
+        .with_default_config(|config| {
+          config.add_plugin(&format!(
+            "./plugins/plugin.json@{}",
+            crate::utils::get_sha256_checksum(manifest_text.as_bytes())
+          ));
+        })
+        .build()
+    };
+
+    let environment = create_environment(&get_manifest_text(&crate::utils::get_sha256_checksum(binary)));
+    run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).unwrap();
+    assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
+    // it's run in place, so nothing is extracted to the cache
+    assert!(!environment.path_exists(cached_file(&environment, "json").with_extension("")));
+    environment.clear_logs();
+
+    // the manifest's checksum pins it, so it isn't run once it changes
+    environment.write_file("/file.txt_ps", "text").unwrap();
+    environment
+      .write_file_bytes(format!("/plugins/{}", binary_name), &[binary, b"\n"].concat())
+      .unwrap();
+    let expected_message = "doesn't match its checksum in the process plugin's manifest file";
+    let err = run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).err().unwrap();
+    err.assert_exit_code(12);
+    assert!(err.to_string().contains(expected_message), "{}", err.to_string());
+
+    let environment = create_environment(&get_manifest_text(&"a".repeat(64)));
+    let err = run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).err().unwrap();
+    err.assert_exit_code(12);
+    assert!(err.to_string().contains(expected_message), "{}", err.to_string());
+  }
+
+  #[test]
   fn should_only_download_executable_missing_from_node_modules_explicitly() {
     let binary: &[u8] = &crate::test_helpers::PROCESS_PLUGIN_BINARY_BYTES;
     let binary_name = crate::test_helpers::process_plugin_binary_filename();

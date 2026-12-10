@@ -246,7 +246,7 @@ For a process plugin distributed as a JSON manifest and platform ZIP archives, d
 
 If you edit the manifest again, update its checksum in the configuration. To format entirely offline, make sure every plugin in your configuration is available locally.
 
-Alternatively, extract the executable from the ZIP and [reference it directly](#using-a-process-plugin-executable).
+Alternatively, extract the executable from the ZIP and [reference it directly](#using-a-process-plugin-executable), or reference it in the manifest instead of the ZIP (see below).
 
 ### Using a Process Plugin Executable
 
@@ -255,14 +255,29 @@ A process plugin's executable may be referenced by its file path, which is usefu
 ```jsonc
 {
   "plugins": [
-    "./tools/dprint-plugin-exec",
-    // optionally with its SHA-256 checksum, which is then verified
-    "./tools/dprint-plugin-exec@<sha256>"
+    // optionally with its SHA-256 checksum, which is then verified (ex. `./tools/dprint-plugin-exec@<sha256>`)
+    "./tools/dprint-plugin-exec"
   ]
 }
 ```
 
-A checksum isn't required because nothing is downloaded, except in remote configuration files. Without one, editors ask again before running it when the executable changes (see `editor.allowProcessPlugins` in the [settings file](/global-config#settings-file)). When [`DPRINT_AUTO_INSTALL`](/setup#automatic-installation) doesn't allow process plugins (ex. `0` or `wasm`), a new or changed executable isn't run until you run `dprint install`, the same as for other process plugins.
+To use a different executable on each platform (ex. in a repository that's used on Linux and Windows), reference them in a process plugin's manifest instead of ZIP files, with their SHA-256 checksums, which pin them:
+
+```jsonc
+// ./tools/plugin.json
+{
+  "schemaVersion": 2,
+  "kind": "process",
+  "name": "dprint-plugin-exec",
+  "version": "0.9.1",
+  "linux-x86_64": { "reference": "./linux-x86_64/dprint-plugin-exec", "checksum": "<sha256>" },
+  "windows-x86_64": { "reference": "./windows-x86_64/dprint-plugin-exec.exe", "checksum": "<sha256>" }
+}
+```
+
+Then reference the manifest with its checksum (ex. `"./tools/plugin.json@<sha256>"`). The executables are run where they are.
+
+When referencing an executable directly, a checksum isn't required because nothing is downloaded, except in remote configuration files. Without one, editors ask again before running it when the executable changes (see `editor.allowProcessPlugins` in the [settings file](/global-config#settings-file)). When [`DPRINT_AUTO_INSTALL`](/setup#automatic-installation) doesn't allow process plugins (ex. `0` or `wasm`), a new or changed executable isn't run until you run `dprint install`, the same as for other process plugins.
 
 ## Editing Config via CLI
 
