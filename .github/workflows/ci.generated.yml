@@ -460,6 +460,9 @@ jobs:
         run: |-
           cd website/src/assets
           ./install.ps1
+      - name: Test npm install api
+        if: 'matrix.run_tests == ''true'' && !startsWith(github.ref, ''refs/tags/'')'
+        run: node --test deployment/npm/install_api.test.cjs
   test_known_plugins:
     name: test_known_plugins
     if: '(github.event_name != ''pull_request'' || contains(github.event.pull_request.labels.*.name, ''ci:full'')) && !startsWith(github.ref, ''refs/tags/'')'

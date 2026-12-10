@@ -517,6 +517,10 @@ const installerTests = step.if(runDebugTests)(
     shell: "pwsh",
     run: ["cd website/src/assets", "./install.ps1"],
   },
+  {
+    name: "Test npm install api",
+    run: "node --test deployment/npm/install_api.test.cjs",
+  },
   // TODO: re-enable after the next release. build.ts downloads the release
   // artifacts for the given version, and the new powerpc64le zips won't exist
   // until a release includes them.
