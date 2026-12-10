@@ -64,7 +64,7 @@ pub enum SetupProcessPluginError {
     "Invalid checksum found within process plugin's manifest file for '{reference}'. This is likely a bug in the process plugin. Please report it.\n\n{err}"
   )]
   InvalidChecksum { reference: String, err: VerifyChecksumError },
-  #[error("Expected a checksum in the process plugin's manifest file for '{reference}' because it's downloaded.")]
+  #[error("Expected a checksum in the process plugin's manifest file for '{reference}' because it's downloaded or in an npm package.")]
   MissingChecksum { reference: String },
 }
 
@@ -103,6 +103,7 @@ pub async fn setup_process_plugin<TEnvironment: Environment>(
   url_or_file_path: &PathSource,
   plugin_file_bytes: &[u8],
   pre_resolved_executable: Option<crate::plugins::npm_resolution::PreResolvedProcessPluginExecutable>,
+  allows_unpinned_local_files: bool,
   dest_dir_path: &Path,
   downloader: &Downloader<TEnvironment>,
 ) -> Result<SetupPluginResult, SetupProcessPluginError> {
@@ -111,7 +112,7 @@ pub async fn setup_process_plugin<TEnvironment: Environment>(
     return start_communicator_and_collect_info(executable.executable_path, None, executable.version, executable.name, environment).await;
   }
 
-  let plugin_zip_bytes = get_plugin_zip_bytes(url_or_file_path, plugin_file_bytes, downloader).await?;
+  let plugin_zip_bytes = get_plugin_zip_bytes(url_or_file_path, plugin_file_bytes, allows_unpinned_local_files, downloader).await?;
 
   let result = setup_from_zip(
     dest_dir_path,
@@ -309,7 +310,8 @@ pub struct ProcessPluginFile {
 pub struct ProcessPluginPath {
   pub reference: String,
   /// The SHA-256 checksum of what the reference is, which is only optional for
-  /// a file next to a local manifest because nothing is downloaded.
+  /// a file next to a local manifest that the config file references because
+  /// nothing is downloaded.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub checksum: Option<String>,
 }
@@ -323,15 +325,17 @@ struct ProcessPluginZipBytes {
 async fn get_plugin_zip_bytes<TEnvironment: Environment>(
   url_or_file_path: &PathSource,
   plugin_file_bytes: &[u8],
+  allows_unpinned_local_files: bool,
   downloader: &Downloader<TEnvironment>,
 ) -> Result<ProcessPluginZipBytes, SetupProcessPluginError> {
   let environment = downloader.environment();
   let plugin_file = parse_process_plugin_file(plugin_file_bytes)?;
   let plugin_path = get_os_path(&plugin_file, environment)?;
   let plugin_zip_path = resolve_url_or_file_path_to_path_source(&plugin_path.reference, &url_or_file_path.parent(), environment)?;
-  // IMPORTANT: Only a local manifest's local file is trusted without a checksum, which
-  // is what the user put there, and not what a remote manifest says to read.
-  if plugin_path.checksum.is_none() && !(url_or_file_path.is_local() && plugin_zip_path.is_local()) {
+  // IMPORTANT: Only the local file of a local manifest that the config file references
+  // is trusted without a checksum, which is what the user put there, and not what a
+  // remote manifest says to read or what's in an npm package (ex. in node_modules).
+  if plugin_path.checksum.is_none() && !(allows_unpinned_local_files && url_or_file_path.is_local() && plugin_zip_path.is_local()) {
     return Err(SetupProcessPluginError::MissingChecksum {
       reference: plugin_path.reference.clone(),
     });

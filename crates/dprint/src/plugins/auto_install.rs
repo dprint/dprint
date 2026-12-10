@@ -719,10 +719,13 @@ mod test {
       environment.clear_logs();
     }
 
-    // pinning the manifest pins what it references
+    // pinning the manifest pins what it references, even when it was set up without a checksum before
     let manifest_text = get_manifest_text(&format!("./{}", binary_name));
+    let environment = create_environment(&manifest_text, "./plugins/plugin.json");
+    run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).unwrap();
+    environment.clear_logs();
     let plugin = format!("./plugins/plugin.json@{}", crate::utils::get_sha256_checksum(manifest_text.as_bytes()));
-    let environment = create_environment(&manifest_text, &plugin);
+    environment.write_file("/dprint.json", &format!(r#"{{ "plugins": ["{}"] }}"#, plugin)).unwrap();
     let err = run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).err().unwrap();
     err.assert_exit_code(12);
     assert!(
@@ -735,7 +738,20 @@ mod test {
     let environment = create_environment(&get_manifest_text(PROCESS_ZIP_URL), "./plugins/plugin.json");
     let err = run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).err().unwrap();
     err.assert_exit_code(12);
-    assert!(err.to_string().contains("because it's downloaded"), "{}", err.to_string());
+    assert!(err.to_string().contains("because it's downloaded or in an npm package"), "{}", err.to_string());
+
+    // and so does what's in an npm package, which the package manager installs
+    let environment = TestEnvironmentBuilder::new()
+      .write_file("/node_modules/foo/plugin.json", get_manifest_text("./plugin.zip"))
+      .write_file("/node_modules/foo/plugin.zip", zip)
+      .write_file("/file.txt_ps", "text")
+      .with_default_config(|config| {
+        config.add_plugin("npm:foo/plugin.json");
+      })
+      .build();
+    let err = run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).err().unwrap();
+    err.assert_exit_code(12);
+    assert!(err.to_string().contains("because it's downloaded or in an npm package"), "{}", err.to_string());
   }
 
   #[test]
