@@ -1892,12 +1892,12 @@ async fn get_plugins_to_update<TEnvironment: Environment>(
     }
   }
 
-  // a local Wasm file or executable is managed by the user (ex. built or
-  // installed with Nix), so it isn't replaced with its plugin's latest release
+  // a local plugin is managed by the user (ex. built or installed with Nix or
+  // installed offline), so it isn't replaced with its plugin's latest release
   let plugins = plugins
     .into_iter()
     .filter(|plugin| {
-      let is_local_file = plugin.path_source.is_local_executable() || (plugin.path_source.is_local() && plugin.plugin_kind() == Some(PluginKind::Wasm));
+      let is_local_file = plugin.path_source.is_local();
       if is_local_file {
         log_debug!(environment, "Skipping {} because it's a local file.", plugin.path_source.display());
       }
@@ -7614,15 +7614,20 @@ text",
 
   #[test]
   fn config_update_does_not_update_local_files() {
-    // ex. built or installed with Nix, so they're updated by the user
+    // ex. built or installed with Nix or installed offline, so they're updated by the user
     let executable_name = crate::test_helpers::process_plugin_binary_filename();
+    let manifest = crate::test_helpers::TestProcessPluginFile::default();
+    let manifest_reference = format!("./plugins/test-process.json@{}", manifest.checksum());
     let environment = npm_info_file_builder(&[])
+      .add_remote_process_plugin()
       .write_file("/plugins/test-plugin.wasm", crate::test_helpers::WASM_PLUGIN_0_1_0_BYTES)
       .write_file(format!("/plugins/{executable_name}"), &*crate::test_helpers::PROCESS_PLUGIN_BINARY_BYTES)
+      .write_file("/plugins/test-process.json", manifest.text())
       .with_local_config("/dprint.json", |config| {
         config
           .add_plugin("./plugins/test-plugin.wasm")
-          .add_plugin(&format!("./plugins/{executable_name}"));
+          .add_plugin(&format!("./plugins/{executable_name}"))
+          .add_plugin(&manifest_reference);
       })
       .initialize()
       .build();
@@ -7632,6 +7637,7 @@ text",
     let dprint_json = environment.read_file("/dprint.json").unwrap();
     assert!(dprint_json.contains("\"./plugins/test-plugin.wasm\""), "got: {dprint_json}");
     assert!(dprint_json.contains(&format!("\"./plugins/{executable_name}\"")), "got: {dprint_json}");
+    assert!(dprint_json.contains(&format!("\"{manifest_reference}\"")), "got: {dprint_json}");
     assert_eq!(environment.take_stderr_messages(), Vec::<String>::new());
   }
 
