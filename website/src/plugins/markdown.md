@@ -25,6 +25,20 @@ This will update your config file to have an entry for the plugin. Then optional
 }
 ```
 
+## Python-Markdown blocks
+
+For MkDocs pages that use admonitions, collapsible details, or content tabs, enable `pythonMarkdown.blocks` in your Markdown plugin configuration:
+
+```json
+{
+  "markdown": {
+    "pythonMarkdown.blocks": true
+  }
+}
+```
+
+This option is available starting in Markdown plugin 0.31.0 and is off by default. With it enabled, dprint formats the contents and keeps them inside their blocks. Fenced code uses the configured [code block formatters](#code-block-formatters).
+
 ## Code block formatters
 
 Code blocks are formatted based on the other provided plugins. For example, if you wish to format JSON, TypeScript, and JavaScript code blocks, then ensure those plugins are also specified in the list of plugins to use.
