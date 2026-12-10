@@ -151,12 +151,12 @@ pub fn current_signature(environment: &impl Environment) -> String {
 }
 
 /// Hashes a plugin's cache key (e.g. `remote:<url>`) together with the current
-/// signature into the stable, opaque filename stem used for its sidecar and
+/// signature (see `current_signature`) into the stable, opaque filename stem used for its sidecar and
 /// artifact. Folding the signature in means different arches/toolchains get
 /// distinct files and can coexist in a shared cache dir.
-pub fn entry_hash(cache_key: &str, environment: &impl Environment) -> String {
+pub fn entry_hash(cache_key: &str, signature: &str) -> String {
   let mut hasher = FastInsecureHasher::default();
-  hasher.write(current_signature(environment).as_bytes());
+  hasher.write(signature.as_bytes());
   hasher.write(&[0]);
   hasher.write(cache_key.as_bytes());
   format!("{:016x}", hasher.finish())
