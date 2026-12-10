@@ -172,6 +172,8 @@ struct SetupAndStoreOptions<'a> {
   plugin_kind: PluginKind,
   pre_resolved_executable: Option<npm_resolution::PreResolvedProcessPluginExecutable>,
   local_stamps: Option<Vec<LocalStamp>>,
+  /// The checksum of a process plugin's executable that's referenced by its path.
+  executable_checksum: Option<String>,
 }
 
 /// Inputs to [`PluginCache::verify_and_store_plugin`]: the resolved bytes plus
@@ -212,6 +214,10 @@ pub struct PluginCache<TEnvironment: Environment> {
   /// The hashes of the entries this process set up, which is used to tell a
   /// plugin that was just set up from one that was already in the cache.
   set_up_hashes: Mutex<HashSet<String>>,
+  /// The checksums of the executables of process plugins referenced by their
+  /// paths, which are only read again when they change (see
+  /// `local_executable_checksum`).
+  local_executable_checksums: Mutex<HashMap<PathBuf, LocalExecutableChecksum>>,
   /// The signature folded into the hash of every entry (see `current_signature`),
   /// which is the same for the whole run, so it's only computed once.
   signature: OnceLock<String>,
@@ -229,6 +235,7 @@ where
       registry_cache: Mutex::new(HashMap::new()),
       npmrc_cache: Mutex::new(HashMap::new()),
       set_up_hashes: Mutex::new(HashSet::new()),
+      local_executable_checksums: Mutex::new(HashMap::new()),
       signature: OnceLock::new(),
       auto_install: AutoInstallPlugins::Always,
       environment,
@@ -379,6 +386,44 @@ where
   /// setting it up (which runs a process plugin to get its information).
   pub fn get_set_up_plugin_info(&self, source_reference: &PluginSourceReference) -> Option<ReceivedPluginInfo> {
     self.set_up_meta(source_reference).map(|meta| meta.info)
+  }
+
+  /// Gets the SHA-256 checksum of a process plugin's executable that's
+  /// referenced by its path, which is `None` when it isn't a regular file (ex.
+  /// a device or a named pipe that would never finish being read) or can't be
+  /// read.
+  ///
+  /// It's only read when it changed since it was set up or last read, because
+  /// an executable may be large and editors check it whenever they resolve the
+  /// config file (see `get_unpinned_plugin_file_checksum`).
+  pub fn local_executable_checksum(&self, source_reference: &PluginSourceReference) -> Option<String> {
+    let path = source_reference.path_source.maybe_local_path()?.as_ref();
+    if !self.environment.path_is_file(path) {
+      return None;
+    }
+    // the cache entry is only used when the executable didn't change since it was set up
+    if let Some(checksum) = self.set_up_meta(source_reference).and_then(|meta| meta.executable_checksum) {
+      return Some(checksum);
+    }
+    // stat it *before* reading it, so a change during the read is caught next time
+    let (len, modified) = self.file_size_and_mtime(path, path.parent())?;
+    let modified_ms = to_unix_millis(modified);
+    if let Some(cached) = self.local_executable_checksums.lock().get(path)
+      && cached.len == len
+      && cached.modified_ms == modified_ms
+    {
+      return Some(cached.checksum.clone());
+    }
+    let checksum = get_sha256_checksum(&self.environment.read_file_bytes(path).ok()?);
+    self.local_executable_checksums.lock().insert(
+      path.to_path_buf(),
+      LocalExecutableChecksum {
+        len,
+        modified_ms,
+        checksum: checksum.clone(),
+      },
+    );
+    Some(checksum)
   }
 
   /// Gets the files the plugin matched the last time an editor resolved the
@@ -555,6 +600,7 @@ where
         plugin_kind: resolved.plugin_kind,
         pre_resolved_executable: resolved.pre_resolved_executable,
         local_stamps: None,
+        executable_checksum: None,
       })
       .await
       .map_err(|err| {
@@ -637,6 +683,7 @@ where
           plugin_kind: resolved.plugin_kind,
           pre_resolved_executable: resolved.pre_resolved_executable,
           local_stamps: None,
+          executable_checksum: None,
         })
         .await
         .map_err(|err| {
@@ -684,6 +731,7 @@ where
           plugin_kind,
           pre_resolved_executable: None,
           local_stamps: None,
+          executable_checksum: None,
         })
         .await
         .map_err(|err| {
@@ -746,6 +794,7 @@ where
         plugin_kind,
         pre_resolved_executable,
         local_stamps,
+        executable_checksum: None,
       })
       .await
   }
@@ -811,11 +860,19 @@ where
 
     // stamp it *before* reading it, so a change during the read is caught next run
     let primary_stamp = self.stamp_for(executable_path);
-    if let Some(checksum) = &source_reference.checksum {
-      let file_bytes = self.environment.read_file_bytes(executable_path)?;
-      if let Err(err) = verify_sha256_checksum(&file_bytes, checksum) {
-        return Err(PluginCacheErrorKind::InvalidChecksum(err).into_box());
-      }
+    // the checksum is stored so an editor doesn't need to read it again to know what it approves
+    let executable_checksum = get_sha256_checksum(&self.environment.read_file_bytes(executable_path)?);
+    // the checksum may have been written in uppercase hex
+    if let Some(checksum) = &source_reference.checksum
+      && !executable_checksum.eq_ignore_ascii_case(checksum)
+    {
+      return Err(
+        PluginCacheErrorKind::InvalidChecksum(VerifyChecksumError {
+          actual: executable_checksum,
+          expected: checksum.clone(),
+        })
+        .into_box(),
+      );
     }
 
     let name = executable_path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
@@ -835,6 +892,7 @@ where
         }),
         // the executable is the plugin's own file, so there's nothing else to stamp
         local_stamps: primary_stamp.map(|stamp| vec![stamp]),
+        executable_checksum: Some(executable_checksum),
       })
       .await
   }
@@ -897,6 +955,7 @@ where
         plugin_kind,
         pre_resolved_executable: None,
         local_stamps,
+        executable_checksum: None,
       })
       .await
   }
@@ -944,6 +1003,7 @@ where
       plugin_kind,
       pre_resolved_executable,
       local_stamps,
+      executable_checksum,
     } = options;
     self.environment.mk_dir_all(plugins_dir(&self.environment))?;
     let mut npm_executable_sub_path = None;
@@ -990,6 +1050,7 @@ where
       npm_executable_sub_path,
       npm_executable_checksum,
       node_modules_executable_path,
+      executable_checksum,
       local_stamps,
       config_file_matching: Vec::new(),
     };
@@ -1234,6 +1295,14 @@ where
   }
 }
 
+/// The checksum of a process plugin's executable along with its size and
+/// modification time when it was read, which tell whether it changed since.
+struct LocalExecutableChecksum {
+  len: u64,
+  modified_ms: u64,
+  checksum: String,
+}
+
 #[derive(Hash, PartialEq, Eq)]
 struct RegistryUrlKey {
   package_name: String,
@@ -1319,6 +1388,24 @@ mod test {
     assert!(!plugin_cache.is_npm_executable_usable(&meta));
   }
 
+  #[test]
+  fn local_executable_checksum_only_reads_regular_files() {
+    let environment = TestEnvironment::new();
+    let path = format!("/bin/{}", crate::test_helpers::process_plugin_binary_filename());
+    environment.mk_dir_all("/bin").unwrap();
+    environment.write_file(&path, "a").unwrap();
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
+    let plugin = PluginSourceReference::new_local(&path);
+    assert_eq!(plugin_cache.local_executable_checksum(&plugin), Some(get_sha256_checksum(b"a")));
+    // it's read again when it changes
+    environment.write_file(&path, "bc").unwrap();
+    assert_eq!(plugin_cache.local_executable_checksum(&plugin), Some(get_sha256_checksum(b"bc")));
+    // ex. a device like /dev/zero would never finish being read
+    environment.remove_file(&path).unwrap();
+    environment.mk_dir_all(&path).unwrap();
+    assert_eq!(plugin_cache.local_executable_checksum(&plugin), None);
+  }
+
   fn make_wasm_meta(cache_key: &str, name: &str, version: &str, environment: &TestEnvironment) -> PluginCacheMeta {
     PluginCacheMeta {
       source: cache_key.to_string(),
@@ -1340,6 +1427,7 @@ mod test {
       npm_executable_sub_path: None,
       npm_executable_checksum: None,
       node_modules_executable_path: None,
+      executable_checksum: None,
       local_stamps: None,
       config_file_matching: Vec::new(),
     }

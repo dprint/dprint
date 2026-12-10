@@ -523,10 +523,12 @@ pub enum ParseArgsError {
   PluginsWithInstallAdd,
   #[error("A file path can't be specified in --lines when formatting stdin (got '{path}'). Use --lines <first>-<last> instead.")]
   FilePathInStdinLines { path: String },
-  #[error("{plugin} was specified as a plugin, but it doesn't look like one. Plugins must have a .wasm or .json extension, or be an npm: specifier.")]
+  #[error(
+    "{plugin} was specified as a plugin, but it doesn't look like one. Plugins must have a .wasm or .json extension, be an npm: specifier, or be the path of a process plugin's executable."
+  )]
   InvalidPluginArg { plugin: String },
   #[error(
-    "{plugin} was specified as a plugin, but it doesn't look like one. Plugins must have a .wasm or .json extension, or be an npm: specifier.\n\nMaybe you meant to add two dashes after the plugins?\n  --plugins {plugins_before} -- [files/directories/patterns]..."
+    "{plugin} was specified as a plugin, but it doesn't look like one. Plugins must have a .wasm or .json extension, be an npm: specifier, or be the path of a process plugin's executable.\n\nMaybe you meant to add two dashes after the plugins?\n  --plugins {plugins_before} -- [files/directories/patterns]..."
   )]
   InvalidPluginArgWithHint { plugin: String, plugins_before: String },
 }
@@ -917,7 +919,31 @@ fn looks_like_plugin(plugin: &str) -> bool {
     return true;
   }
   let lower_plugin = plugin.to_lowercase();
-  lower_plugin.ends_with(".wasm") || lower_plugin.ends_with(".json") || lower_plugin.contains(".wasm@") || lower_plugin.contains(".json@")
+  [".wasm", ".json", ".exe"]
+    .iter()
+    .any(|ext| lower_plugin.ends_with(ext) || lower_plugin.contains(&format!("{ext}@")))
+    || is_executable_file(&crate::utils::parse_checksum_path_or_url(plugin).path_or_url)
+}
+
+/// Gets whether the path is an executable file without an extension, which
+/// is a process plugin's executable (ex. one in the Nix store). It must be an
+/// executable file so that a file path that was meant to be formatted (ex. a
+/// directory) is still told apart from a plugin.
+fn is_executable_file(path: &str) -> bool {
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::path::Path::new(path);
+    #[allow(clippy::disallowed_methods)]
+    let metadata = std::fs::metadata(path);
+    path.extension().is_none() && metadata.is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+  }
+  #[cfg(not(unix))]
+  {
+    // only `.exe` files are executables on Windows (see `is_executable_path`)
+    let _ = path;
+    false
+  }
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -1644,7 +1670,9 @@ mod test {
     let err = test_args(vec!["fmt", "--plugins", "test", "other.ts"]).err().unwrap();
     assert_eq!(
       err.to_string(),
-      concat!("test was specified as a plugin, but it doesn't look like one. Plugins must have a .wasm or .json extension, or be an npm: specifier.")
+      concat!(
+        "test was specified as a plugin, but it doesn't look like one. Plugins must have a .wasm or .json extension, be an npm: specifier, or be the path of a process plugin's executable."
+      )
     );
   }
 
@@ -1656,7 +1684,7 @@ mod test {
     assert_eq!(
       err.to_string(),
       concat!(
-        "other.ts was specified as a plugin, but it doesn't look like one. Plugins must have a .wasm or .json extension, or be an npm: specifier.\n\n",
+        "other.ts was specified as a plugin, but it doesn't look like one. Plugins must have a .wasm or .json extension, be an npm: specifier, or be the path of a process plugin's executable.\n\n",
         "Maybe you meant to add two dashes after the plugins?\n",
         "  --plugins https://plugins.dprint.dev/test.wasm -- [files/directories/patterns]...",
       )
@@ -1672,12 +1700,26 @@ mod test {
   }
 
   #[test]
+  fn plugins_executable_no_files() {
+    let args = test_args(vec!["fmt", "--plugins", "./bin/plugin.exe", "./bin/PLUGIN.EXE@abc"]).unwrap();
+    assert_eq!(args.plugins, vec!["./bin/plugin.exe", "./bin/PLUGIN.EXE@abc"]);
+    // an executable without an extension needs to be one so it isn't mistaken for a file path
+    let executable = crate::test_helpers::TEST_PROCESS_PLUGIN_PATH.to_string_lossy().to_string();
+    if cfg!(unix) {
+      let args = test_args(vec!["fmt", "--plugins", &executable]).unwrap();
+      assert_eq!(args.plugins, vec![executable.clone()]);
+      let directory = crate::test_helpers::TEST_PROCESS_PLUGIN_PATH.parent().unwrap().to_string_lossy().to_string();
+      assert!(test_args(vec!["fmt", "--plugins", &executable, &directory]).is_err());
+    }
+  }
+
+  #[test]
   fn plugins_npm_specifier_with_file_paths_no_dash() {
     let err = test_args(vec!["fmt", "--plugins", "npm:@dprint/json@0.25.2", "other.ts"]).err().unwrap();
     assert_eq!(
       err.to_string(),
       concat!(
-        "other.ts was specified as a plugin, but it doesn't look like one. Plugins must have a .wasm or .json extension, or be an npm: specifier.\n\n",
+        "other.ts was specified as a plugin, but it doesn't look like one. Plugins must have a .wasm or .json extension, be an npm: specifier, or be the path of a process plugin's executable.\n\n",
         "Maybe you meant to add two dashes after the plugins?\n",
         "  --plugins npm:@dprint/json@0.25.2 -- [files/directories/patterns]...",
       )

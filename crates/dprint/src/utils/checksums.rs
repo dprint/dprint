@@ -40,7 +40,14 @@ pub fn parse_checksum_path_or_url(text: &str) -> ChecksumPathOrUrl {
     let checksum = &text[index + 1..];
     // the executable of a process plugin might not have an extension, so then
     // only a sha-256 checksum is split off (ex. not the version in `/a/b@1.0.0/c`)
-    if path_or_url.ends_with(".wasm") || path_or_url.ends_with(".json") || path_or_url.ends_with(".exe") || is_sha256_checksum(checksum) {
+    let has_extension = |ext: &str| {
+      path_or_url
+        .len()
+        .checked_sub(ext.len())
+        .and_then(|start| path_or_url.get(start..))
+        .is_some_and(|end| end.eq_ignore_ascii_case(ext))
+    };
+    if has_extension(".wasm") || has_extension(".json") || has_extension(".exe") || is_sha256_checksum(checksum) {
       return ChecksumPathOrUrl {
         path_or_url,
         checksum: Some(checksum.to_string()),
@@ -113,6 +120,14 @@ mod test {
         }
       );
     }
+    // the extension is case insensitive
+    assert_eq!(
+      parse_checksum_path_or_url("./bin/PLUGIN.EXE@abc"),
+      ChecksumPathOrUrl {
+        path_or_url: "./bin/PLUGIN.EXE".to_string(),
+        checksum: Some("abc".to_string()),
+      }
+    );
     // something else after an @ in a path without an extension isn't a checksum
     assert_eq!(
       parse_checksum_path_or_url("/nix/store/abc-plugin@1.0.0/bin/plugin"),

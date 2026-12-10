@@ -1676,7 +1676,7 @@ pub fn get_process_plugin_approvals<TEnvironment: Environment>(
       // IMPORTANT: Don't set up the plugin to get its information because that runs it.
       let approval = plugin_resolver
         .get_set_up_plugin_info(plugin)
-        .map(|info| get_process_plugin_approval(config, plugin, &info.config_key, environment));
+        .map(|info| get_process_plugin_approval(config, plugin, &info.config_key, plugin_resolver, environment));
       (plugin.clone(), approval)
     })
     .collect()
@@ -1707,7 +1707,7 @@ pub fn get_unapproved_process_plugins<TEnvironment: Environment>(
   get_process_plugin_approvals(config, plugin_resolver, environment)
     .into_iter()
     .filter(|(plugin, approval)| {
-      let unpinned_file_checksum = get_unpinned_plugin_file_checksum(plugin, environment);
+      let unpinned_file_checksum = get_unpinned_plugin_file_checksum(plugin, plugin_resolver, environment);
       let may_set_up =
         || permissions.may_set_up_process_plugin(&config_file, &plugin.to_full_string(), &trusted_config_hash, unpinned_file_checksum.as_deref());
       match approval {
@@ -1764,7 +1764,7 @@ fn get_unapproved_process_plugins_of_config<TEnvironment: Environment>(
     .map(|(plugin, approval)| UnapprovedProcessPlugin {
       plugin: plugin.to_full_string(),
       registry: plugin_resolver.get_npm_registry(&plugin),
-      unpinned_file_checksum: get_unpinned_plugin_file_checksum(&plugin, environment),
+      unpinned_file_checksum: get_unpinned_plugin_file_checksum(&plugin, plugin_resolver, environment),
       approval,
     })
     .collect::<Vec<_>>();
@@ -1819,15 +1819,16 @@ fn is_allowed_before_set_up(
 /// either (ex. the commands of dprint-plugin-exec) needs to be approved again.
 /// The global configuration isn't part of it because it can't have a plugin do
 /// something else.
-fn get_process_plugin_approval(
+fn get_process_plugin_approval<TEnvironment: Environment>(
   config: &ResolvedConfig,
   plugin: &PluginSourceReference,
   config_key: &str,
-  environment: &impl Environment,
+  plugin_resolver: &PluginResolver<TEnvironment>,
+  environment: &TEnvironment,
 ) -> ProcessPluginApproval {
   // only the trusted config is used for process plugins
   let config_hash = get_process_plugin_config_hash(
-    get_unpinned_plugin_file_checksum(plugin, environment),
+    get_unpinned_plugin_file_checksum(plugin, plugin_resolver, environment),
     config.trusted_config_map.get(config_key),
   );
   ProcessPluginApproval {
@@ -1878,13 +1879,16 @@ fn get_process_plugin_config_hash(plugin_file: Option<String>, config: Option<&C
 /// pins the executables with their checksums. That's not the case for an
 /// executable in node_modules, which is trusted to be what the package manager
 /// installed for the plugin file.
-pub fn get_unpinned_plugin_file_checksum(plugin: &PluginSourceReference, environment: &impl Environment) -> Option<String> {
+pub fn get_unpinned_plugin_file_checksum<TEnvironment: Environment>(
+  plugin: &PluginSourceReference,
+  plugin_resolver: &PluginResolver<TEnvironment>,
+  environment: &TEnvironment,
+) -> Option<String> {
   let npm_source = match &plugin.path_source {
     PathSource::Npm(npm_source) => npm_source,
-    PathSource::Local(local) if plugin.checksum.is_none() && plugin.path_source.is_local_executable() => {
-      let checksum = environment.read_file_bytes(&local.path).ok().map(|bytes| get_sha256_checksum(&bytes));
+    PathSource::Local(_) if plugin.checksum.is_none() && plugin.path_source.is_local_executable() => {
       // resolving the plugin fails later when it can't be read
-      return Some(checksum.unwrap_or_else(|| "unreadable".to_string()));
+      return Some(plugin_resolver.local_executable_checksum(plugin).unwrap_or_else(|| "unreadable".to_string()));
     }
     PathSource::Local(_) | PathSource::Remote(_) => return None,
   };

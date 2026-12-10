@@ -137,7 +137,9 @@ pub async fn record_set_up_process_plugins<TEnvironment: Environment>(
     // config file), so only allow it with the configuration the user saw,
     // and with the file of an npm plugin without a version they saw (ex. it
     // wasn't updated since).
-    if grant.trusted_config_hash != trusted_config_hash || grant.unpinned_file_checksum != get_unpinned_plugin_file_checksum(&plugin, environment) {
+    if grant.trusted_config_hash != trusted_config_hash
+      || grant.unpinned_file_checksum != get_unpinned_plugin_file_checksum(&plugin, plugin_resolver, environment)
+    {
       continue;
     }
     // IMPORTANT: Don't replace what the user denied since (ex. "Always Deny" in another window).

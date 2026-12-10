@@ -597,8 +597,11 @@ mod test {
     let environment = create_environment(&executable_path);
     run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).unwrap();
     assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
-    // it's run in place, so nothing is extracted to the cache
-    assert!(!environment.path_exists(cached_file(&environment, "json").with_extension("")));
+    // it's run in place, so nothing is extracted to the cache, but its checksum is stored for editors
+    let meta_path = cached_file(&environment, "json");
+    assert!(!environment.path_exists(meta_path.with_extension("")));
+    let meta: serde_json::Value = serde_json::from_str(&environment.read_file(&meta_path).unwrap()).unwrap();
+    assert_eq!(meta["executableChecksum"], crate::utils::get_sha256_checksum(binary));
     environment.clear_logs();
 
     // it's set up again when it changes

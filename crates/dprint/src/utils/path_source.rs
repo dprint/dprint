@@ -160,13 +160,16 @@ impl fmt::Display for PathSource {
   }
 }
 
-/// Gets whether a local plugin path is an executable, which is one without
-/// an extension (ex. `/nix/store/<hash>-dprint-plugin-exec/bin/dprint-plugin-exec`)
-/// or with an `.exe` extension.
+/// Gets whether a local plugin path is an executable, which is one with an
+/// `.exe` extension or, except on Windows, without an extension (ex.
+/// `/nix/store/<hash>-dprint-plugin-exec/bin/dprint-plugin-exec`).
+///
+/// IMPORTANT: Windows runs `<path>.exe` for a path without an extension when
+/// there is one, so that wouldn't be the file that's checked and approved.
 fn is_executable_path(path: &std::path::Path) -> bool {
   match path.extension() {
     Some(ext) => ext.eq_ignore_ascii_case("exe"),
-    None => path.file_name().is_some(),
+    None => !cfg!(windows) && path.file_name().is_some(),
   }
 }
 
@@ -213,7 +216,11 @@ mod tests {
       let source = PathSource::new_local(CanonicalizedPathBuf::new_for_testing(path));
       (source.plugin_kind(), source.is_local_executable())
     };
-    assert_eq!(get("/bin/dprint-plugin-exec"), (Some(PluginKind::Process), true));
+    if cfg!(windows) {
+      assert_eq!(get("/bin/dprint-plugin-exec"), (None, false));
+    } else {
+      assert_eq!(get("/bin/dprint-plugin-exec"), (Some(PluginKind::Process), true));
+    }
     assert_eq!(get("/bin/dprint-plugin-exec.exe"), (Some(PluginKind::Process), true));
     assert_eq!(get("/bin/dprint-plugin-exec.EXE"), (Some(PluginKind::Process), true));
     assert_eq!(get("/plugins/plugin.json"), (Some(PluginKind::Process), false));

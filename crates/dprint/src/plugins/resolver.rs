@@ -245,6 +245,12 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
       .or_else(|| self.plugin_cache.get_set_up_plugin_info(plugin_reference))
   }
 
+  /// Gets the SHA-256 checksum of a process plugin's executable that's
+  /// referenced by its path (see `PluginCache::local_executable_checksum`).
+  pub fn local_executable_checksum(&self, plugin_reference: &PluginSourceReference) -> Option<String> {
+    self.plugin_cache.local_executable_checksum(plugin_reference)
+  }
+
   /// Gets the files the plugin matched the last time an editor resolved the
   /// config file with it, which doesn't set it up.
   pub fn get_last_file_matching_info(&self, plugin_reference: &PluginSourceReference, config: &str) -> Option<FileMatchingInfo> {

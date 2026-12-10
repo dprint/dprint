@@ -5001,9 +5001,9 @@ fn should_change_the_id_of_an_unpinned_npm_process_plugin_approval_when_its_file
 fn should_change_the_id_of_an_unpinned_process_plugin_executable_approval_when_it_changes() {
   let environment = TestEnvironmentBuilder::new()
     .with_local_config("/dprint.json", |c| {
-      c.add_plugin("./bin/test-process-plugin");
+      c.add_plugin(&format!("./bin/{}", crate::test_helpers::process_plugin_binary_filename()));
     })
-    .write_file("/bin/test-process-plugin", "a")
+    .write_file(format!("/bin/{}", crate::test_helpers::process_plugin_binary_filename()), "a")
     .build();
   disallow_process_plugins(&environment);
   let get_approval = |environment: &TestEnvironment| {
@@ -5023,7 +5023,9 @@ fn should_change_the_id_of_an_unpinned_process_plugin_executable_approval_when_i
   assert_eq!(approval.kind, ApprovalKind::ProcessPlugins);
   assert_eq!(get_approval(&environment).id, approval.id);
   // ex. a `git pull` replaced it after the user allowed it, so it isn't what they allowed
-  environment.write_file("/bin/test-process-plugin", "b").unwrap();
+  environment
+    .write_file(format!("/bin/{}", crate::test_helpers::process_plugin_binary_filename()), "b")
+    .unwrap();
   assert_ne!(get_approval(&environment).id, approval.id);
 }
 
