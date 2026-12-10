@@ -947,6 +947,43 @@ mod test {
   }
 
   #[test]
+  fn should_only_allow_the_process_plugin_executable_that_ran_in_editors() {
+    let binary: &[u8] = &crate::test_helpers::PROCESS_PLUGIN_BINARY_BYTES;
+    let executable_path = format!("/bin/{}", crate::test_helpers::process_plugin_binary_filename());
+    let environment = TestEnvironmentBuilder::new()
+      .write_file(&executable_path, binary)
+      .write_file("/file.txt_ps", "text_formatted_process")
+      .with_default_config(|config| {
+        config.add_plugin(&executable_path);
+      })
+      .build();
+    let get_decisions = || crate::configuration::read_editor_approvals(&environment).unwrap().process_plugin_decisions;
+    run_test_cli(vec!["check"], &environment).unwrap();
+    assert_eq!(get_decisions().len(), 1);
+    assert!(get_decisions()[0].allowed);
+
+    // ex. it was rebuilt while dprint ran, so it's not what ran
+    environment
+      .remove_file(crate::configuration::get_editor_approvals_file_path(&environment).unwrap())
+      .unwrap();
+    environment.run_in_runtime({
+      let environment = environment.clone();
+      async move {
+        let plugin_cache = crate::plugins::PluginCache::new(crate::utils::Downloader::for_testing(&environment));
+        let plugin_resolver = std::rc::Rc::new(crate::plugins::PluginResolver::new(environment.clone(), plugin_cache, Default::default()));
+        let config = crate::configuration::resolve_config_from_args(&crate::arg_parser::CliArgs::empty(), &crate::utils::Downloader::for_testing(&environment))
+          .await
+          .unwrap();
+        plugin_resolver.resolve_plugins(config.plugins.clone()).await.unwrap();
+        environment.write_file_bytes(&executable_path, &[binary, b"\n"].concat()).unwrap();
+        crate::commands::process_plugin_approval::allow_process_plugins_in_editors(&environment, &config, &plugin_resolver).await;
+        plugin_resolver.clear_and_shutdown_initialized().await;
+      }
+    });
+    assert!(get_decisions().is_empty());
+  }
+
+  #[test]
   fn should_allow_the_process_plugins_in_editors_again_after_a_while() {
     let environment = TestEnvironmentBuilder::with_initialized_remote_wasm_and_process_plugin()
       .write_file("/file.txt_ps", "text_formatted_process")

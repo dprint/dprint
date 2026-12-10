@@ -426,6 +426,13 @@ where
     Some(checksum)
   }
 
+  /// Gets whether a process plugin referenced by the path of its executable is
+  /// set up and its executable didn't change since (ex. it wasn't rebuilt while
+  /// it ran), which means it's the one that ran.
+  pub fn is_set_up_executable_unchanged(&self, source_reference: &PluginSourceReference) -> bool {
+    self.set_up_meta(source_reference).is_some_and(|meta| meta.executable_checksum.is_some())
+  }
+
   /// Gets the files the plugin matched the last time an editor resolved the
   /// config file with it when it's set up in the cache. The config is what
   /// identifies the config file (ex. its url).
