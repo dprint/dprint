@@ -85,6 +85,11 @@ pub struct PluginCacheMeta {
   /// cache hit requires it to still be where the executable resolves to.
   #[serde(skip_serializing_if = "Option::is_none", default)]
   pub node_modules_executable_path: Option<String>,
+  /// SHA-256 checksum of the executable. Only for process plugins referenced by
+  /// the path of their executable, which an editor approves running when it's
+  /// referenced without a checksum (see `PluginCache::local_executable_checksum`).
+  #[serde(skip_serializing_if = "Option::is_none", default)]
+  pub executable_checksum: Option<String>,
   /// Modification stamps for the local source file(s). Present only for local
   /// sources, where edits must invalidate the cache; absent for content-pinned
   /// remote and versioned-npm sources, whose mere presence is a cache hit.
@@ -239,6 +244,7 @@ mod test {
       npm_executable_sub_path: None,
       npm_executable_checksum: None,
       node_modules_executable_path: None,
+      executable_checksum: None,
       local_stamps: None,
       config_file_matching: Vec::new(),
     }

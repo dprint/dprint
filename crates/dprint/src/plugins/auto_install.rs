@@ -580,6 +580,62 @@ mod test {
   }
 
   #[test]
+  fn should_use_local_process_plugin_executable() {
+    let binary: &[u8] = &crate::test_helpers::PROCESS_PLUGIN_BINARY_BYTES;
+    let executable_path = format!("/bin/{}", crate::test_helpers::process_plugin_binary_filename());
+    let create_environment = |plugin: &str| {
+      TestEnvironmentBuilder::new()
+        .write_file(&executable_path, binary)
+        .write_file("/file.txt_ps", "text")
+        .with_default_config(|config| {
+          config.add_plugin(plugin);
+        })
+        .build()
+    };
+
+    // without a checksum
+    let environment = create_environment(&executable_path);
+    run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).unwrap();
+    assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
+    // it's run in place, so nothing is extracted to the cache, but its checksum is stored for editors
+    let meta_path = cached_file(&environment, "json");
+    assert!(!environment.path_exists(meta_path.with_extension("")));
+    let meta: serde_json::Value = serde_json::from_str(&environment.read_file(&meta_path).unwrap()).unwrap();
+    assert_eq!(meta["executableChecksum"], crate::utils::get_sha256_checksum(binary));
+    environment.clear_logs();
+
+    // it's set up again when it changes
+    environment.write_file("/file.txt_ps", "text").unwrap();
+    environment.write_file_bytes(&executable_path, &[binary, b"\n"].concat()).unwrap();
+    run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).unwrap();
+    assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
+    environment.clear_logs();
+
+    // with a checksum, which is verified
+    let checksum = crate::utils::get_sha256_checksum(binary);
+    let environment = create_environment(&format!("{}@{}", executable_path, checksum));
+    run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).unwrap();
+    assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
+    let environment = create_environment(&format!("{}@{}", executable_path, "a".repeat(64)));
+    let err = run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).err().unwrap();
+    err.assert_exit_code(12);
+    assert!(err.to_string().contains("Invalid checksum"), "{}", err.to_string());
+
+    // it isn't run when installing automatically isn't allowed for process plugins
+    for value in ["0", "wasm"] {
+      let environment = create_environment(&executable_path);
+      environment.set_env_var(ENV_VAR, Some(value));
+      let err = run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).err().unwrap();
+      err.assert_exit_code(12);
+      assert!(err.to_string().contains("The plugin is not installed"), "{}", err.to_string());
+      run_test_cli(vec!["install"], &environment).unwrap();
+      environment.clear_logs();
+      run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).unwrap();
+      assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
+    }
+  }
+
+  #[test]
   fn should_only_download_executable_missing_from_node_modules_explicitly() {
     let binary: &[u8] = &crate::test_helpers::PROCESS_PLUGIN_BINARY_BYTES;
     let binary_name = crate::test_helpers::process_plugin_binary_filename();

@@ -137,7 +137,9 @@ pub async fn record_set_up_process_plugins<TEnvironment: Environment>(
     // config file), so only allow it with the configuration the user saw,
     // and with the file of an npm plugin without a version they saw (ex. it
     // wasn't updated since).
-    if grant.trusted_config_hash != trusted_config_hash || grant.unpinned_file_checksum != get_unpinned_plugin_file_checksum(&plugin, environment) {
+    if grant.trusted_config_hash != trusted_config_hash
+      || grant.unpinned_file_checksum != get_unpinned_plugin_file_checksum(&plugin, plugin_resolver, environment)
+    {
       continue;
     }
     // IMPORTANT: Don't replace what the user denied since (ex. "Always Deny" in another window).
@@ -308,6 +310,10 @@ async fn try_allow_process_plugins_in_editors<TEnvironment: Environment>(
 ) -> Result<(), EditorStateError> {
   let approvals = get_process_plugin_approvals(config, plugin_resolver, environment)
     .into_iter()
+    // IMPORTANT: Only allow the executable that ran, which isn't the one there
+    // when it changed since (ex. it was rebuilt while dprint ran) because an
+    // unpinned executable is allowed by its checksum.
+    .filter(|(plugin, _)| plugin.checksum.is_some() || !plugin.path_source.is_local_executable() || plugin_resolver.is_set_up_executable_unchanged(plugin))
     .filter_map(|(_, approval)| approval)
     .collect::<Vec<_>>();
   if approvals.is_empty() {
