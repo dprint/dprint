@@ -916,8 +916,7 @@ where
     // stamp it *before* reading it, so a change during the read is caught next run
     let primary_stamp = self.stamp_for(executable_path);
     // the checksum is stored so an editor doesn't need to read it again to know what it approves
-    let len = self.environment.fs_metadata(executable_path)?.len();
-    let executable_checksum = get_file_sha256_checksum(&self.environment, executable_path, len)?;
+    let executable_checksum = get_file_sha256_checksum(&self.environment, executable_path)?;
     // the checksum may have been written in uppercase hex
     if let Some(checksum) = &source_reference.checksum
       && !executable_checksum.eq_ignore_ascii_case(checksum)
@@ -982,10 +981,10 @@ where
       return Some(cached.checksum.clone());
     }
     let mut checksums = Vec::with_capacity(files.len());
-    for (index, (file, (len, _))) in files.iter().enumerate() {
+    for (index, (file, _)) in files.iter().enumerate() {
       match &manifest_checksum {
         Some(checksum) if index == 0 => checksums.push(checksum.clone()),
-        _ => checksums.push(get_file_sha256_checksum(&self.environment, file, *len).ok()?),
+        _ => checksums.push(get_file_sha256_checksum(&self.environment, file).ok()?),
       }
     }
     let checksum = checksums.join(":");
@@ -1453,10 +1452,15 @@ where
 /// Gets the SHA-256 checksum of a file without reading it into memory, which
 /// only reads as much as the size it reports so that a file that never stops
 /// being read (ex. in `/proc`) can't hang or exhaust memory.
-fn get_file_sha256_checksum(environment: &impl Environment, path: &Path, len: u64) -> std::io::Result<String> {
+fn get_file_sha256_checksum(environment: &impl Environment, path: &Path) -> std::io::Result<String> {
   use sha2::Digest;
+  use sys_traits::FsFileMetadata;
+  use sys_traits::FsMetadataValue;
   use sys_traits::FsOpen;
   let file = environment.fs_open(path, &sys_traits::OpenOptions::new_read())?;
+  // IMPORTANT: Get the size from the opened file and not its path, which could be
+  // another file by then (ex. it was replaced with one that has more after it).
+  let len = file.fs_file_metadata()?.len();
   let mut hasher = sha2::Sha256::new();
   std::io::copy(&mut std::io::Read::take(file, len), &mut hasher)?;
   Ok(format!("{:x}", hasher.finalize()))
@@ -1464,7 +1468,7 @@ fn get_file_sha256_checksum(environment: &impl Environment, path: &Path, len: u6
 
 /// Verifies the SHA-256 checksum of a file like `get_file_sha256_checksum`.
 fn verify_file_sha256_checksum(environment: &impl Environment, path: &Path, checksum: &str) -> std::io::Result<Result<(), VerifyChecksumError>> {
-  let actual = get_file_sha256_checksum(environment, path, environment.fs_metadata(path)?.len())?;
+  let actual = get_file_sha256_checksum(environment, path)?;
   // the checksum may have been written in uppercase hex
   Ok(if actual.eq_ignore_ascii_case(checksum) {
     Ok(())
@@ -1623,19 +1627,12 @@ mod test {
   }
 
   #[test]
-  fn file_sha256_checksum_only_reads_the_reported_size() {
-    // ex. a file in /proc reports a size of 0, but never stops being read
+  fn file_sha256_checksum_reads_the_file() {
     let environment = TestEnvironment::new();
     environment.write_file("/file", "abc").unwrap();
-    assert_eq!(
-      get_file_sha256_checksum(&environment, Path::new("/file"), 1).unwrap(),
-      get_sha256_checksum(b"a")
-    );
-    assert_eq!(get_file_sha256_checksum(&environment, Path::new("/file"), 0).unwrap(), get_sha256_checksum(b""));
-    assert_eq!(
-      get_file_sha256_checksum(&environment, Path::new("/file"), 3).unwrap(),
-      get_sha256_checksum(b"abc")
-    );
+    assert_eq!(get_file_sha256_checksum(&environment, Path::new("/file")).unwrap(), get_sha256_checksum(b"abc"));
+    environment.write_file("/file", "").unwrap();
+    assert_eq!(get_file_sha256_checksum(&environment, Path::new("/file")).unwrap(), get_sha256_checksum(b""));
   }
 
   fn make_wasm_meta(cache_key: &str, name: &str, version: &str, environment: &TestEnvironment) -> PluginCacheMeta {
