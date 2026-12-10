@@ -6,6 +6,7 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use dprint_core::plugins::FileMatchingInfo;
@@ -211,6 +212,9 @@ pub struct PluginCache<TEnvironment: Environment> {
   /// The hashes of the entries this process set up, which is used to tell a
   /// plugin that was just set up from one that was already in the cache.
   set_up_hashes: Mutex<HashSet<String>>,
+  /// The signature folded into the hash of every entry (see `current_signature`),
+  /// which is the same for the whole run, so it's only computed once.
+  signature: OnceLock<String>,
   auto_install: AutoInstallPlugins,
 }
 
@@ -225,6 +229,7 @@ where
       registry_cache: Mutex::new(HashMap::new()),
       npmrc_cache: Mutex::new(HashMap::new()),
       set_up_hashes: Mutex::new(HashSet::new()),
+      signature: OnceLock::new(),
       auto_install: AutoInstallPlugins::Always,
       environment,
       downloader,
@@ -233,6 +238,10 @@ where
 
   pub fn downloader(&self) -> &Downloader<TEnvironment> {
     &self.downloader
+  }
+
+  fn signature(&self) -> &str {
+    self.signature.get_or_init(|| current_signature(&self.environment))
   }
 
   pub fn with_auto_install(mut self, auto_install: AutoInstallPlugins) -> Self {
@@ -278,7 +287,7 @@ where
       Err(err) if err.as_untrusted_download().is_some() => return Ok(()),
       result => result?,
     };
-    let hash = entry_hash(&cache_key, &self.environment);
+    let hash = entry_hash(&cache_key, self.signature());
     // also remove the per-platform npm package a process plugin's executable is
     // run from, so that setting the plugin up again gets a fresh copy of it,
     // which it can't when it may not be downloaded
@@ -398,7 +407,7 @@ where
     // lock so that this doesn't write over what setting it up stores
     let _setup_guard = self.fs_locks.lock(&path_source).await;
     let cache_key = self.compute_cache_key(&path_source)?;
-    let hash = entry_hash(&cache_key, &self.environment);
+    let hash = entry_hash(&cache_key, self.signature());
     let Some(mut meta) = self.cached_meta(&path_source, &hash, &cache_key) else {
       return Ok(());
     };
@@ -858,7 +867,7 @@ where
     node_modules_executable: Option<&Path>,
   ) -> Result<CacheLookup<TEnvironment>, PluginCacheError> {
     let cache_key = self.compute_cache_key(source)?;
-    let hash = entry_hash(&cache_key, &self.environment);
+    let hash = entry_hash(&cache_key, self.signature());
     // a hit skips the checksum on purpose; it only matters when downloading
     // (see `compute_cache_key`)
     if let Some(item) = self.cached_item(source, &hash, &cache_key, node_modules_executable) {
@@ -922,7 +931,7 @@ where
 
     let meta = PluginCacheMeta {
       source: cache_key.to_string(),
-      signature: current_signature(&self.environment),
+      signature: self.signature().to_string(),
       plugin_kind,
       created_time: self.environment.get_time_secs(),
       info: setup_result.plugin_info.clone(),
@@ -968,7 +977,7 @@ where
   fn set_up_meta(&self, source_reference: &PluginSourceReference) -> Option<PluginCacheMeta> {
     let path_source = self.cache_source_for_forget(&source_reference.path_source)?;
     let cache_key = self.compute_cache_key(&path_source).ok()?;
-    let hash = entry_hash(&cache_key, &self.environment);
+    let hash = entry_hash(&cache_key, self.signature());
     self.cached_meta(&path_source, &hash, &cache_key)
   }
 
@@ -1294,7 +1303,7 @@ mod test {
     let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let plugin_source = PluginSourceReference::new_remote_from_str("https://plugins.dprint.dev/test.wasm");
     let cache_key = plugin_cache.compute_cache_key(&plugin_source.path_source)?;
-    let hash = entry_hash(&cache_key, &environment);
+    let hash = entry_hash(&cache_key, &current_signature(&environment));
     let expected_file_path = wasm_artifact_path(&hash, &environment);
 
     let file_path = plugin_cache.get_plugin_cache_item(&plugin_source).await?.file_path;
@@ -1333,7 +1342,7 @@ mod test {
     let plugin_source = PluginSourceReference::new_remote_from_str("https://plugins.dprint.dev/test.wasm");
     plugin_cache.get_plugin_cache_item(&plugin_source).await?;
     environment.take_stderr_messages();
-    let hash = entry_hash(&plugin_cache.compute_cache_key(&plugin_source.path_source)?, &environment);
+    let hash = entry_hash(&plugin_cache.compute_cache_key(&plugin_source.path_source)?, plugin_cache.signature());
     let stored_configs = || {
       read_meta(&hash, &environment)
         .unwrap()
@@ -1440,7 +1449,7 @@ mod test {
     let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
     let plugin_source = PluginSourceReference::new_local(original_file_path.clone());
     let cache_key = plugin_cache.compute_cache_key(&plugin_source.path_source)?;
-    let hash = entry_hash(&cache_key, &environment);
+    let hash = entry_hash(&cache_key, &current_signature(&environment));
     let expected_file_path = wasm_artifact_path(&hash, &environment);
 
     let file_path = plugin_cache.get_plugin_cache_item(&plugin_source).await?.file_path;
@@ -1526,7 +1535,7 @@ mod test {
     environment.write_file(&executable_dir.join("bin"), "fake").unwrap();
 
     let cache_key = plugin_cache.compute_cache_key(&plugin_source.path_source)?;
-    let hash = entry_hash(&cache_key, &environment);
+    let hash = entry_hash(&cache_key, &current_signature(&environment));
     let artifact = wasm_artifact_path(&hash, &environment);
     environment.mk_dir_all(plugins_dir(&environment)).unwrap();
     environment.write_file(&artifact, "compiled").unwrap();
@@ -1570,7 +1579,7 @@ mod test {
     };
 
     let cache_key = plugin_cache.compute_cache_key(&local_source)?;
-    let hash = entry_hash(&cache_key, &environment);
+    let hash = entry_hash(&cache_key, &current_signature(&environment));
     environment.mk_dir_all(plugins_dir(&environment)).unwrap();
     write_meta(&hash, &make_wasm_meta(&cache_key, "foo-plugin", "1.0.0", &environment), &environment)?;
     assert!(read_meta(&hash, &environment).is_some());
