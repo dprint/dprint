@@ -1,0 +1,149 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const { execFile } = require("node:child_process");
+const { createHash } = require("node:crypto");
+const fs = require("node:fs");
+const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
+const { test } = require("node:test");
+const { promisify } = require("node:util");
+const { gzipSync } = require("node:zlib");
+
+const execFileAsync = promisify(execFile);
+const exeName = os.platform() === "win32" ? "dprint.exe" : "dprint";
+const exeContent = Buffer.from("test executable");
+const version = "0.0.0";
+
+function createTarball(name, content) {
+  const header = Buffer.alloc(512);
+
+  header.write("package/" + name);
+  header.write("0000755\0", 100);
+  header.write(content.length.toString(8).padStart(11, "0") + "\0", 124);
+  header.fill(32, 148, 156);
+  header.write("0", 156);
+  header.write("ustar\0", 257);
+  header.write("00", 263);
+
+  const checksum = header.reduce((sum, byte) => sum + byte, 0);
+  header.write(checksum.toString(8).padStart(6, "0") + "\0 ", 148);
+
+  const padding = (512 - content.length % 512) % 512;
+
+  return gzipSync(Buffer.concat([
+    header,
+    content,
+    Buffer.alloc(padding + 1024),
+  ]));
+}
+
+const installScript = `
+  const cp = require("node:child_process");
+  const execFileSync = cp.execFileSync;
+
+  // Simulate an environment without curl.
+  cp.execFileSync = (file, args, options) => {
+    if (file === "curl") {
+      throw Object.assign(new Error("curl not available"), { code: "ENOENT" });
+    }
+    // Capture downloader stderr so the catch block can report it once.
+    return execFileSync(file, args, { ...options, stdio: "pipe" });
+  };
+
+  try {
+    require("./install_api.cjs").runInstall();
+  } catch (error) {
+    const stderr = error.stderr?.toString().trim();
+    console.error(stderr || error.message);
+    process.exitCode = 1;
+  }
+`;
+
+for (const redirect of [false, true]) {
+  test(`downloads over HTTP without curl${redirect ? " with redirect" : ""}`, async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dprint-install-test-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    fs.copyFileSync(
+      path.join(__dirname, "install_api.cjs"),
+      path.join(dir, "install_api.cjs"),
+    );
+
+    fs.writeFileSync(
+      path.join(dir, "package.json"),
+      JSON.stringify({ version }),
+    );
+
+    const hash = createHash("sha256").update(exeContent).digest("hex");
+    const target = `${os.platform()}-${os.arch()}`;
+    const targets = os.platform() === "linux"
+      ? [`${target}-glibc`, `${target}-musl`]
+      : [target];
+
+    fs.writeFileSync(
+      path.join(dir, "hashes.json"),
+      JSON.stringify(Object.fromEntries(targets.map(target => [target, hash]))),
+    );
+
+    const expectedPaths = targets.map(
+      target => `/@dprint/${target}/-/${target}-${version}.tgz`,
+    );
+
+    const tarball = createTarball(exeName, exeContent);
+    const requests = [];
+
+    const server = http.createServer((req, res) => {
+      requests.push(req.url);
+      res.setHeader("Connection", "close");
+
+      if (expectedPaths.includes(req.url)) {
+        if (redirect) {
+          res.writeHead(302, { Location: "/download" }).end();
+        } else {
+          res.end(tarball);
+        }
+      } else if (redirect && req.url === "/download") {
+        res.end(tarball);
+      } else {
+        res.writeHead(404).end();
+      }
+    });
+
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+
+    t.after(() => new Promise(resolve => server.close(resolve)));
+
+    try {
+      await execFileAsync(process.execPath, ["-e", installScript], {
+        cwd: dir,
+        env: {
+          ...process.env,
+          npm_config_registry: `http://127.0.0.1:${server.address().port}`,
+        },
+        timeout: 10000,
+      });
+    } catch (error) {
+      const status = error.signal || error.code;
+      const stderr = error.stderr?.trim();
+      throw new Error(`Installer process failed (${status})${stderr ? `\n${stderr}` : ""}`);
+    }
+
+    assert.deepEqual(fs.readFileSync(path.join(dir, exeName)), exeContent);
+
+    assert.ok(
+      expectedPaths.includes(requests[0]),
+      `Unexpected tarball path: ${requests[0]}`,
+    );
+
+    if (redirect) {
+      assert.deepEqual(requests, [requests[0], "/download"]);
+    } else {
+      assert.deepEqual(requests, [requests[0]]);
+    }
+  });
+}
