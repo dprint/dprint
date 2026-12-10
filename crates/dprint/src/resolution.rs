@@ -1873,8 +1873,8 @@ fn get_process_plugin_config_hash(plugin_file: Option<String>, config: Option<&C
 
 /// Gets the checksum of the plugin file when the config file doesn't pin it,
 /// which is an npm plugin without a version that's resolved from node_modules
-/// (ex. updating the package changes it) or the executable of a process plugin
-/// that's referenced without a checksum (ex. rebuilding it changes it). Every
+/// (ex. updating the package changes it) or a local process plugin that's
+/// referenced without a checksum (ex. rebuilding it changes it). Every
 /// other process plugin needs a checksum in the config file, and the plugin file
 /// pins the executables with their checksums. That's not the case for an
 /// executable in node_modules, which is trusted to be what the package manager
@@ -1886,9 +1886,13 @@ pub fn get_unpinned_plugin_file_checksum<TEnvironment: Environment>(
 ) -> Option<String> {
   let npm_source = match &plugin.path_source {
     PathSource::Npm(npm_source) => npm_source,
-    PathSource::Local(_) if plugin.checksum.is_none() && plugin.path_source.is_local_executable() => {
+    PathSource::Local(_) if plugin.checksum.is_none() && plugin.plugin_kind() == Some(PluginKind::Process) => {
       // resolving the plugin fails later when it can't be read
-      return Some(plugin_resolver.local_executable_checksum(plugin).unwrap_or_else(|| "unreadable".to_string()));
+      return Some(
+        plugin_resolver
+          .local_process_plugin_checksum(plugin)
+          .unwrap_or_else(|| "unreadable".to_string()),
+      );
     }
     PathSource::Local(_) | PathSource::Remote(_) => return None,
   };

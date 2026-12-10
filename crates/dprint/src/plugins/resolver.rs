@@ -245,16 +245,16 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
       .or_else(|| self.plugin_cache.get_set_up_plugin_info(plugin_reference))
   }
 
-  /// Gets the SHA-256 checksum of a process plugin's executable that's
-  /// referenced by its path (see `PluginCache::local_executable_checksum`).
-  pub fn local_executable_checksum(&self, plugin_reference: &PluginSourceReference) -> Option<String> {
-    self.plugin_cache.local_executable_checksum(plugin_reference)
+  /// Gets the SHA-256 checksum of a local process plugin that's referenced
+  /// without a checksum (see `PluginCache::local_process_plugin_checksum`).
+  pub fn local_process_plugin_checksum(&self, plugin_reference: &PluginSourceReference) -> Option<String> {
+    self.plugin_cache.local_process_plugin_checksum(plugin_reference)
   }
 
-  /// Gets whether a process plugin referenced by the path of its executable is
-  /// the one that ran (see `PluginCache::is_set_up_executable_unchanged`).
-  pub fn is_set_up_executable_unchanged(&self, plugin_reference: &PluginSourceReference) -> bool {
-    self.plugin_cache.is_set_up_executable_unchanged(plugin_reference)
+  /// Gets whether a local process plugin that's referenced without a checksum
+  /// is the one that ran (see `PluginCache::is_set_up_local_plugin_unchanged`).
+  pub fn is_set_up_local_plugin_unchanged(&self, plugin_reference: &PluginSourceReference) -> bool {
+    self.plugin_cache.is_set_up_local_plugin_unchanged(plugin_reference)
   }
 
   /// Gets the files the plugin matched the last time an editor resolved the

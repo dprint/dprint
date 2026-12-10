@@ -149,6 +149,8 @@ pub enum NpmResolutionErrorKind {
   },
   #[error("npm reference in plugin '{plugin_name}' must include a version: {specifier}")]
   MissingNpmReferenceVersion { plugin_name: String, specifier: String },
+  #[error("npm reference in plugin '{plugin_name}' must have a checksum: {specifier}")]
+  MissingNpmReferenceChecksum { plugin_name: String, specifier: String },
   #[error(transparent)]
   InvalidDependencyChecksum(Box<InvalidDependencyChecksumError>),
   #[error("npm package {name}@{version} for {plugin_name} did not contain the executable at the path given by the plugin.json reference ({path}).")]
@@ -246,6 +248,7 @@ impl NpmResolutionError {
       | NpmResolutionErrorKind::NodeModulesMissing(_)
       | NpmResolutionErrorKind::MissingParentDir
       | NpmResolutionErrorKind::MissingNpmReferenceVersion { .. }
+      | NpmResolutionErrorKind::MissingNpmReferenceChecksum { .. }
       | NpmResolutionErrorKind::InvalidDependencyChecksum(_)
       | NpmResolutionErrorKind::MissingDependencyExecutable { .. }
       | NpmResolutionErrorKind::MissingNodeModulesDependencyExecutable { .. }
@@ -299,6 +302,7 @@ impl NpmResolutionError {
       | NpmResolutionErrorKind::NodeModulesMissing(_)
       | NpmResolutionErrorKind::MissingParentDir
       | NpmResolutionErrorKind::MissingNpmReferenceVersion { .. }
+      | NpmResolutionErrorKind::MissingNpmReferenceChecksum { .. }
       | NpmResolutionErrorKind::InvalidDependencyChecksum(_)
       | NpmResolutionErrorKind::MissingDependencyExecutable { .. }
       | NpmResolutionErrorKind::MissingNodeModulesDependencyExecutable { .. }
@@ -1404,9 +1408,18 @@ impl NpmExecutableReference {
       return Ok(None);
     }
 
+    let Some(checksum) = os_path.checksum.clone() else {
+      return Err(
+        NpmResolutionErrorKind::MissingNpmReferenceChecksum {
+          plugin_name: plugin_file.name.clone(),
+          specifier: os_path.reference.clone(),
+        }
+        .into_box(),
+      );
+    };
     Ok(Some(NpmExecutableReference {
       specifier: crate::utils::parse_npm_specifier(&os_path.reference)?.specifier,
-      checksum: os_path.checksum.clone(),
+      checksum,
       plugin_name: plugin_file.name,
       plugin_version: plugin_file.version,
     }))

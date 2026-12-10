@@ -64,6 +64,8 @@ pub enum SetupProcessPluginError {
     "Invalid checksum found within process plugin's manifest file for '{reference}'. This is likely a bug in the process plugin. Please report it.\n\n{err}"
   )]
   InvalidChecksum { reference: String, err: VerifyChecksumError },
+  #[error("Expected a checksum in the process plugin's manifest file for '{reference}' because it's downloaded.")]
+  MissingChecksum { reference: String },
 }
 
 impl SetupProcessPluginError {
@@ -76,7 +78,8 @@ impl SetupProcessPluginError {
       | Self::Io(_)
       | Self::Communicator(_)
       | Self::MissingExecutable(_)
-      | Self::InvalidChecksum { .. } => None,
+      | Self::InvalidChecksum { .. }
+      | Self::MissingChecksum { .. } => None,
     }
   }
 }
@@ -204,8 +207,8 @@ pub struct LocalManifestExecutable {
   pub name: String,
   pub version: String,
   pub path: PathBuf,
-  /// The checksum of the executable in the manifest.
-  pub checksum: String,
+  /// The checksum of the executable in the manifest, which is optional.
+  pub checksum: Option<String>,
 }
 
 /// Gets the executable that a local manifest references for the current
@@ -227,6 +230,32 @@ pub fn get_local_manifest_executable(manifest_source: &PathSource, manifest_byte
     name: plugin_file.name,
     version: plugin_file.version,
   })
+}
+
+/// Gets the file next to a local manifest that the manifest references for the
+/// current platform without a checksum (ex. an executable it builds), which
+/// is `None` when there isn't one or the manifest is invalid.
+pub fn get_local_manifest_unpinned_file(manifest_source: &PathSource, manifest_bytes: &[u8], environment: &impl Environment) -> Option<PathBuf> {
+  if !manifest_source.is_local() {
+    return None;
+  }
+  let plugin_file = parse_process_plugin_file(manifest_bytes).ok()?;
+  let plugin_path = get_os_path(&plugin_file, environment).ok()?;
+  if plugin_path.checksum.is_some() {
+    return None;
+  }
+  let reference = resolve_url_or_file_path_to_path_source(&plugin_path.reference, &manifest_source.parent(), environment).ok()?;
+  Some(reference.maybe_local_path()?.as_ref().to_path_buf())
+}
+
+/// Gets whether the manifest has a checksum for what it references for the
+/// current platform, which is `true` when the manifest is invalid (setting it
+/// up reports that).
+pub fn is_manifest_reference_pinned(manifest_bytes: &[u8], environment: &impl Environment) -> bool {
+  let Ok(plugin_file) = parse_process_plugin_file(manifest_bytes) else {
+    return true;
+  };
+  get_os_path(&plugin_file, environment).map_or(true, |plugin_path| plugin_path.checksum.is_some())
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -279,7 +308,10 @@ pub struct ProcessPluginFile {
 #[serde(rename_all = "camelCase")]
 pub struct ProcessPluginPath {
   pub reference: String,
-  pub checksum: String,
+  /// The SHA-256 checksum of what the reference is, which is only optional for
+  /// a file next to a local manifest because nothing is downloaded.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub checksum: Option<String>,
 }
 
 struct ProcessPluginZipBytes {
@@ -297,8 +329,17 @@ async fn get_plugin_zip_bytes<TEnvironment: Environment>(
   let plugin_file = parse_process_plugin_file(plugin_file_bytes)?;
   let plugin_path = get_os_path(&plugin_file, environment)?;
   let plugin_zip_path = resolve_url_or_file_path_to_path_source(&plugin_path.reference, &url_or_file_path.parent(), environment)?;
+  // IMPORTANT: Only a local manifest's local file is trusted without a checksum, which
+  // is what the user put there, and not what a remote manifest says to read.
+  if plugin_path.checksum.is_none() && !(url_or_file_path.is_local() && plugin_zip_path.is_local()) {
+    return Err(SetupProcessPluginError::MissingChecksum {
+      reference: plugin_path.reference.clone(),
+    });
+  }
   let plugin_zip_bytes = fetch_file_or_url_bytes(&plugin_zip_path, downloader).await?;
-  if let Err(err) = verify_sha256_checksum(&plugin_zip_bytes, &plugin_path.checksum) {
+  if let Some(checksum) = &plugin_path.checksum
+    && let Err(err) = verify_sha256_checksum(&plugin_zip_bytes, checksum)
+  {
     return Err(SetupProcessPluginError::InvalidChecksum {
       reference: plugin_path.reference.clone(),
       err,

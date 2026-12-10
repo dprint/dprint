@@ -310,10 +310,10 @@ async fn try_allow_process_plugins_in_editors<TEnvironment: Environment>(
 ) -> Result<(), EditorStateError> {
   let approvals = get_process_plugin_approvals(config, plugin_resolver, environment)
     .into_iter()
-    // IMPORTANT: Only allow the executable that ran, which isn't the one there
-    // when it changed since (ex. it was rebuilt while dprint ran) because an
-    // unpinned executable is allowed by its checksum.
-    .filter(|(plugin, _)| plugin.checksum.is_some() || !plugin.path_source.is_local_executable() || plugin_resolver.is_set_up_executable_unchanged(plugin))
+    // IMPORTANT: Only allow the local plugin that ran, which isn't the one there
+    // when it changed since (ex. it was rebuilt while dprint ran) because a
+    // local plugin without a checksum is allowed by the checksum of its files.
+    .filter(|(plugin, _)| plugin.checksum.is_some() || !plugin.path_source.is_local() || plugin_resolver.is_set_up_local_plugin_unchanged(plugin))
     .filter_map(|(_, approval)| approval)
     .collect::<Vec<_>>();
   if approvals.is_empty() {
