@@ -157,8 +157,6 @@ dprint config update
 
 To update configuration files in descendant directories, run `dprint config update --recursive`.
 
-Plugins that are local files (ex. a Wasm file, a process plugin's executable, or a process plugin [installed offline](#installing-a-process-plugin-offline)) aren't updated because they're managed outside of dprint (ex. built or installed with Nix).
-
 This also updates the npm specifiers with a version in the configuration file's [`extends`](#extending-a-different-configuration-file) (ex. `npm:my-dprint-config@1.0.0` to `npm:my-dprint-config@1.1.0`), computing the new checksum when the specifier has one. Updating an npm specifier with a checksum asks for confirmation first unless `--yes` is provided, since configuration extended with a checksum is trusted to configure process plugins.
 
 To preview the updates that would be made without modifying any files, run `dprint config update --dry-run`.
