@@ -1460,7 +1460,9 @@ fn get_file_sha256_checksum(environment: &impl Environment, path: &Path) -> std:
   let file = environment.fs_open(path, &sys_traits::OpenOptions::new_read())?;
   let len = file.fs_file_metadata()?.len();
   let mut hasher = sha2::Sha256::new();
-  std::io::copy(&mut std::io::Read::take(file, len), &mut hasher)?;
+  // a larger buffer than io::copy's makes this faster than reading it whole
+  let mut reader = std::io::BufReader::with_capacity(256 * 1024, std::io::Read::take(file, len));
+  std::io::copy(&mut reader, &mut hasher)?;
   Ok(format!("{:x}", hasher.finalize()))
 }
 
