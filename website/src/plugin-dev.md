@@ -53,6 +53,28 @@ The page shows the overview of the latest release, or the overview written on dp
 
 - HTML is shown as text.
 - Images are shown as their alt text.
-- Links are only kept when they're to dprint.dev, plugins.dprint.dev, github.com, or www.npmjs.com, or are relative. Other links are shown as text.
+- Links are only kept when they're relative or to a trusted site, like dprint.dev, plugins.dprint.dev, github.com, or www.npmjs.com. Other links are shown as text.
 
 A `"npm:@example/plugin@x.x.x"` string in a code block is replaced with the latest version, like on the rest of dprint.dev.
+
+## Your plugin's details on plugins.dprint.dev
+
+The [plugins.dprint.dev](https://plugins.dprint.dev) info file, which `dprint init`, `dprint add`, and this site use, lists what a plugin formats and how to find it. A plugin can say these itself with an `x-plugin` property at the root of the `schema.json` of a release, which replaces what's listed for it:
+
+```json
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "x-plugin": {
+    "displayName": "example",
+    "description": "Example code formatter.",
+    "keywords": ["example"],
+    "configKey": "example",
+    "fileExtensions": ["ex"],
+    "fileNames": [],
+    "configExcludes": ["**/node_modules"]
+  },
+  "properties": {}
+}
+```
+
+The file extensions and names can leave out ones the plugin formats, but shouldn't have others. For a Wasm plugin, [`@dprint/automation`'s publish-schema task](https://github.com/dprint/automation#publishing-a-config-schema) checks this and that the config key is the plugin's.

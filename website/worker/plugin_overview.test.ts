@@ -86,6 +86,8 @@ Deno.test("gets the url of a trusted link", () => {
   strictEqual(getTrustedUrl("/config/")?.href, "https://dprint.dev/config/");
   strictEqual(getTrustedUrl("../typescript/")?.href, "https://dprint.dev/typescript/");
   strictEqual(getTrustedUrl("https://github.com/a")?.href, "https://github.com/a");
+  strictEqual(getTrustedUrl("https://biomejs.dev/")?.href, "https://biomejs.dev/");
+  strictEqual(getTrustedUrl("https://evil.biomejs.dev/"), undefined);
   strictEqual(getTrustedUrl("https://user@github.com/a"), undefined);
   strictEqual(getTrustedUrl("https://github.com:8080/a"), undefined);
   strictEqual(getTrustedUrl("https://github.com.example.com/a"), undefined);

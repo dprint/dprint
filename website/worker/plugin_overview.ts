@@ -10,7 +10,25 @@ import { highlightCode } from "./highlight.ts";
 export const MAX_OVERVIEW_LENGTH = 100_000;
 
 // the sites an overview can link to
-const trustedHosts = new Set(["dprint.dev", "plugins.dprint.dev", "github.com", "www.npmjs.com"]);
+const trustedHosts = new Set([
+  "dprint.dev",
+  "plugins.dprint.dev",
+  "github.com",
+  "www.npmjs.com",
+  // the sites of the tools that dprint's plugins wrap or are based on
+  "biomejs.dev",
+  "bun.com",
+  "clang.llvm.org",
+  "docs.astral.sh",
+  "docs.docker.com",
+  "kdl.dev",
+  "oxc.rs",
+  "prettier.io",
+  "tidy.lukeed.com",
+  "toml.io",
+  "typst.app",
+  "www.cedarpolicy.com",
+]);
 
 const markdown = markdownIt({
   // the overview comes from a plugin, so it can't have html
@@ -93,7 +111,7 @@ export function renderPluginOverviewHtml(overview: string) {
 /**
  * Gets the url of a link in an overview when it's to a trusted site, which is
  * a page on dprint.dev (ex. `/config/` or `#options`), plugins.dprint.dev,
- * GitHub, or npm.
+ * GitHub, npm, or the site of a tool that one of dprint's plugins wraps.
  */
 export function getTrustedUrl(href: string): URL | undefined {
   let url: URL;
