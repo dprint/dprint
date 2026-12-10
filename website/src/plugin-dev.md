@@ -49,10 +49,40 @@ A plugin listed on [dprint.dev](/plugins/) can write the overview on its page. A
 }
 ```
 
+Markdown is awkward to write in a JSON string, so it's easier to keep the overview in an `overview.md` beside the schema and add it when releasing with [`@dprint/automation`'s release-schema task](https://github.com/dprint/automation#publishing-a-config-schema), which the dprint plugins use. It also sets the version in the schema's `$id` and puts it in the plugin's own npm specifier:
+
+```shellsession
+deno run -A jsr:@dprint/automation@0.16.0/tasks/release-schema deployment/schema.json 0.1.0 --npm @example/plugin
+```
+
 The page shows the overview of the latest release, or the overview written on dprint.dev when the release doesn't have one. Start the headings at `##`, since the page's title is the plugin's name. To keep the page safe for visitors:
 
 - HTML is shown as text.
 - Images are shown as their alt text.
-- Links are only kept when they're to dprint.dev, plugins.dprint.dev, github.com, or www.npmjs.com, or are relative. Other links are shown as text.
+- Links are only kept when they're relative or to a trusted site, like dprint.dev, plugins.dprint.dev, github.com, or npmjs.com. Other links are shown as text.
 
 A `"npm:@example/plugin@x.x.x"` string in a code block is replaced with the latest version, like on the rest of dprint.dev.
+
+## Your plugin's details on plugins.dprint.dev
+
+The [plugins.dprint.dev](https://plugins.dprint.dev) info file, which `dprint init`, `dprint add`, and this site use, lists what a plugin formats and how to find it. A plugin can say these itself with an `x-plugin` property at the root of the `schema.json` of a release, which replaces what's listed for it:
+
+```json
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "x-plugin": {
+    "displayName": "example",
+    "description": "Example code formatter.",
+    "keywords": ["example"],
+    "configKey": "example",
+    "fileExtensions": ["ex"],
+    "fileNames": [],
+    "configExcludes": ["**/node_modules"]
+  },
+  "properties": {}
+}
+```
+
+It can also have a `defaultConfig` with the configuration `dprint init` adds for the plugin (ex. associations it recommends, like `{ "associations": ["**/Dockerfile.*"] }`), and `configItems` with configuration `dprint init` merges in when it finds files with certain extensions (ex. `[{ "match": { "fileExtensions": ["sh"] }, "config": { "commands": [{ "command": "shfmt", "exts": ["sh"] }] } }]`).
+
+The file extensions and names can leave out ones the plugin formats, but shouldn't have others. For a Wasm plugin, [`@dprint/automation`'s publish-schema task](https://github.com/dprint/automation#publishing-a-config-schema) checks this and that the config key is the plugin's.

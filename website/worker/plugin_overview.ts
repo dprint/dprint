@@ -9,8 +9,26 @@ import { highlightCode } from "./highlight.ts";
 /** The longest overview that's rendered, which is far more than a page needs. */
 export const MAX_OVERVIEW_LENGTH = 100_000;
 
-// the sites an overview can link to
-const trustedHosts = new Set(["dprint.dev", "plugins.dprint.dev", "github.com", "www.npmjs.com"]);
+// the sites an overview can link to, which are trusted with or without a `www.`
+const trustedHosts = new Set([
+  "dprint.dev",
+  "plugins.dprint.dev",
+  "github.com",
+  "npmjs.com",
+  // the sites of the tools that dprint's plugins wrap or are based on
+  "biomejs.dev",
+  "bun.com",
+  "clang.llvm.org",
+  "docs.astral.sh",
+  "docs.docker.com",
+  "kdl.dev",
+  "oxc.rs",
+  "prettier.io",
+  "tidy.lukeed.com",
+  "toml.io",
+  "typst.app",
+  "cedarpolicy.com",
+]);
 
 const markdown = markdownIt({
   // the overview comes from a plugin, so it can't have html
@@ -93,7 +111,7 @@ export function renderPluginOverviewHtml(overview: string) {
 /**
  * Gets the url of a link in an overview when it's to a trusted site, which is
  * a page on dprint.dev (ex. `/config/` or `#options`), plugins.dprint.dev,
- * GitHub, or npm.
+ * GitHub, npm, or the site of a tool that one of dprint's plugins wraps.
  */
 export function getTrustedUrl(href: string): URL | undefined {
   let url: URL;
@@ -106,7 +124,7 @@ export function getTrustedUrl(href: string): URL | undefined {
   if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.port !== "") {
     return undefined;
   }
-  return trustedHosts.has(url.hostname) ? url : undefined;
+  return trustedHosts.has(url.hostname.replace(/^www\./, "")) ? url : undefined;
 }
 
 // the schema comes from a plugin, so it's checked to be an object and looked
