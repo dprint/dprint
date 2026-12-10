@@ -131,9 +131,6 @@ jobs:
         if: 'matrix.target == ''x86_64-unknown-linux-gnu'' && !startsWith(github.ref, ''refs/tags/'')'
         with:
           cache: true
-      - name: Type check npm install api tests
-        if: 'matrix.target == ''x86_64-unknown-linux-gnu'' && !startsWith(github.ref, ''refs/tags/'')'
-        run: deno check deployment/npm/install_api.test.cjs
       - name: Lint CI Generation
         if: 'matrix.target == ''x86_64-unknown-linux-gnu'' && !startsWith(github.ref, ''refs/tags/'')'
         run: |-

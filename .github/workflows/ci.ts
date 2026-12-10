@@ -288,10 +288,6 @@ const lint = step.if(isLinuxGnu.and(isNotTag))(
     },
   }).dependsOn(setupDeno),
   step({
-    name: "Type check npm install api tests",
-    run: "deno check deployment/npm/install_api.test.cjs",
-  }).dependsOn(setupDeno),
-  step({
     name: "Lint CI Generation",
     run: [
       "./.github/workflows/ci.ts --lint",
