@@ -2,6 +2,8 @@
 // Lume, except for the plugin configuration pages, which it renders from the
 // plugin's schema.json on plugins.dprint.dev, and it replaces the plugin
 // version placeholders in the pages it runs for with the latest versions.
+// A plugin's overview page shows the overview in its schema.json instead of
+// the static one when it has one.
 import {
   type ConfigRoute,
   type ConfigTable,
@@ -14,6 +16,7 @@ import {
   parseConfigRoute,
 } from "./config_routes.ts";
 import { ConfigTooLargeError, escapeHtml, getConfigSections, renderConfigErrorHtml, renderConfigHtml } from "./config_schema.ts";
+import { getPluginOverview, MAX_OVERVIEW_LENGTH, renderPluginOverviewHtml } from "./plugin_overview.ts";
 import { getPluginSearchText, type PageVersion, renderPluginDetailsHtml, renderPluginSummaryHtml } from "./plugin_page.ts";
 import {
   getPlaceholderReplacement,
@@ -33,7 +36,7 @@ interface Env {
   PLUGINS?: Fetcher;
 }
 
-// bump this to stop using any configuration html that was cached by a previous deploy
+// bump this to stop using any configuration or overview html that was cached by a previous deploy
 const RENDER_VERSION = 3;
 // how long the latest versions of plugins are used for
 const LATEST_RELEASE_CACHE_MS = 5 * 60 * 1_000;
@@ -57,7 +60,7 @@ const MAX_LATEST_INFO_BYTES = 100_000;
 const MAX_PLUGIN_INFO_BYTES = 1_000_000;
 const PLUGIN_INFO_URL = "https://plugins.dprint.dev/info.json";
 
-const configHtmlMemoryCache = new Map<string, ConfigHtmlResult & { expiresAt: number }>();
+const renderedHtmlMemoryCache = new Map<string, RenderedHtmlResult & { expiresAt: number }>();
 const latestReleaseMemoryCache = new Map<string, { release: LatestPluginRelease; expiresAt: number }>();
 let pluginInfoMemoryCache: { info: PluginInfo; expiresAt: number } | undefined;
 
@@ -69,7 +72,7 @@ export default {
     }
     const route = parseConfigRoute(url.pathname);
     if (route == null) {
-      return await servePage(request, url, env);
+      return await servePage(request, url, env, ctx);
     }
     if (!route.hasTrailingSlash) {
       // the rest of the site uses trailing slashes
@@ -104,7 +107,7 @@ async function handleConfigPage(request: Request, url: URL, route: ConfigRoute, 
     return env.ASSETS.fetch(request);
   }
 
-  const results = new Map<ConfigTable, ConfigHtmlResult>();
+  const results = new Map<ConfigTable, RenderedHtmlResult>();
   for (const table of page.tables) {
     results.set(table, await getTableConfigHtml(table, route, env, ctx));
   }
@@ -151,9 +154,10 @@ function redirect(status: number, location: string) {
 /**
  * Serves a static file. A page has its plugin version placeholders (ex.
  * `"npm:@dprint/typescript@x.x.x"`) replaced with the latest versions, and a
- * plugin's page has its info filled in.
+ * plugin's page has its info filled in and its overview replaced with the one
+ * in the plugin's schema.json, when it has one.
  */
-async function servePage(request: Request, url: URL, env: Env) {
+async function servePage(request: Request, url: URL, env: Env, ctx: ExecutionContext) {
   const isPage = request.method === "GET" && isPagePath(url.pathname);
   if (!isPage) {
     return env.ASSETS.fetch(request);
@@ -167,7 +171,8 @@ async function servePage(request: Request, url: URL, env: Env) {
   if (response.status !== 200 || !response.headers.get("content-type")?.startsWith("text/html")) {
     return response;
   }
-  return rewritePage(response, await getPluginInfo(env), env);
+  // the overview is replaced first so the version placeholders in it are replaced too
+  return rewritePage(replacePluginOverview(response, env, ctx), await getPluginInfo(env), env);
 }
 
 // a page's path ends with a slash or doesn't have an extension (ex. `/plugins/typescript/`)
@@ -202,6 +207,71 @@ function rewritePage(response: Response, info: PluginInfo | undefined, env: Env)
       },
     })
     .transform(new Response(response.body, { status: response.status, headers }));
+}
+
+// replaces the content of a plugin's overview page with the overview in the
+// latest release's schema.json, keeping the static content when it doesn't have one
+function replacePluginOverview(response: Response, env: Env, ctx: ExecutionContext) {
+  return new HTMLRewriter()
+    .on("[data-plugin-overview]", {
+      async element(element) {
+        // it's empty when the plugin doesn't have a configuration page
+        const plugin = element.getAttribute("data-plugin-overview") ?? "";
+        if (plugin === "") {
+          return;
+        } else if (!isValidPlugin(plugin)) {
+          console.error(`Invalid data-plugin-overview attribute: ${plugin}`);
+          return;
+        }
+        const configKey = element.getAttribute("data-config-key") || undefined;
+        const html = await getOverviewHtml({ plugin, configKey }, env, ctx);
+        if (html != null) {
+          element.setInnerContent(html, { html: true });
+        }
+      },
+    })
+    .transform(response);
+}
+
+/** Gets the html of the overview in a plugin's latest schema.json, or undefined when it doesn't have one. */
+async function getOverviewHtml(table: ConfigTable, env: Env, ctx: ExecutionContext) {
+  const tag = await getLatestTag(table.plugin, env);
+  if (tag == null) {
+    return undefined;
+  }
+  const result = await getRenderedHtml(
+    `overview/${table.plugin}/${tag}/${table.configKey ?? ""}`,
+    ctx,
+    () => fetchAndRenderOverviewHtml(table, tag, env),
+  );
+  return result.html === "" ? undefined : result.html;
+}
+
+// the html is empty when the release doesn't have an overview
+async function fetchAndRenderOverviewHtml(table: ConfigTable, tag: string, env: Env): Promise<RenderedHtmlResult> {
+  const schemaUrl = getSchemaUrl(table.plugin, tag);
+  try {
+    const response = await fetchFromPluginsSite(schemaUrl, env);
+    if (response.status === 404) {
+      await response.body?.cancel();
+      return { html: "", status: 404, isCacheable: true };
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`Failed fetching ${schemaUrl}: ${response.status}`);
+    }
+    const overview = getPluginOverview(await readJsonWithSizeLimit(response, MAX_SCHEMA_BYTES), table.configKey);
+    if (overview != null && overview.length > MAX_OVERVIEW_LENGTH) {
+      console.error(`The overview in ${schemaUrl} is too large to display.`);
+      return { html: "", status: 200, isCacheable: true };
+    }
+    return { html: overview == null ? "" : renderPluginOverviewHtml(overview), status: 200, isCacheable: true };
+  } catch (err) {
+    console.error(err);
+    // cached like a release without an overview when the schema is too large,
+    // because a release's schema doesn't change. otherwise it's probably temporary
+    return { html: "", status: 502, isCacheable: err instanceof ResponseTooLargeError };
+  }
 }
 
 /**
@@ -329,7 +399,7 @@ function getConfigTable(element: RewriterElement): ConfigTable | undefined {
   return { plugin, configKey: element.getAttribute("data-config-key") ?? undefined };
 }
 
-interface ConfigHtmlResult {
+interface RenderedHtmlResult {
   html: string;
   status: number;
   /** Set when the html can be cached, which is when it's not a temporary failure. */
@@ -342,15 +412,31 @@ async function getConfigHtml(
   pagePath: string,
   env: Env,
   ctx: ExecutionContext,
-): Promise<ConfigHtmlResult> {
-  const cacheKey = `v${RENDER_VERSION}/${table.plugin}/${tag}/${table.configKey ?? ""}`;
-  const memoryResult = configHtmlMemoryCache.get(cacheKey);
+): Promise<RenderedHtmlResult> {
+  return await getRenderedHtml(
+    `config/${table.plugin}/${tag}/${table.configKey ?? ""}`,
+    ctx,
+    () => fetchAndRenderConfigHtml(table, tag, pagePath, env),
+  );
+}
+
+/**
+ * Gets html rendered from a plugin release's schema.json, which is cached
+ * because a release's schema doesn't change.
+ */
+async function getRenderedHtml(
+  key: string,
+  ctx: ExecutionContext,
+  render: () => Promise<RenderedHtmlResult>,
+): Promise<RenderedHtmlResult> {
+  const cacheKey = `v${RENDER_VERSION}/${key}`;
+  const memoryResult = renderedHtmlMemoryCache.get(cacheKey);
   if (memoryResult != null && memoryResult.expiresAt > Date.now()) {
     return memoryResult;
   }
   // the cache api is per data center, so this saves the other isolates there
   // from fetching and rendering the schema
-  const cacheRequest = new Request(`https://dprint.dev/__worker-cache/config-html/${cacheKey}`);
+  const cacheRequest = new Request(`https://dprint.dev/__worker-cache/${cacheKey}`);
   const cachedResponse = await getDefaultCache().match(cacheRequest);
   if (cachedResponse != null) {
     const result = {
@@ -358,19 +444,19 @@ async function getConfigHtml(
       status: Number(cachedResponse.headers.get(STATUS_HEADER) ?? 200),
       isCacheable: true,
     };
-    setConfigHtmlMemoryCacheEntry(cacheKey, result);
+    setRenderedHtmlMemoryCacheEntry(cacheKey, result);
     return result;
   }
 
-  const result = await fetchAndRenderConfigHtml(table, tag, pagePath, env);
+  const result = await render();
   if (result.isCacheable) {
-    setConfigHtmlMemoryCacheEntry(cacheKey, result);
+    setRenderedHtmlMemoryCacheEntry(cacheKey, result);
     ctx.waitUntil(
       getDefaultCache().put(
         cacheRequest,
         new Response(result.html, {
           headers: {
-            "cache-control": `public, max-age=${getConfigHtmlCacheSeconds(result)}`,
+            "cache-control": `public, max-age=${getRenderedHtmlCacheSeconds(result)}`,
             [STATUS_HEADER]: result.status.toString(),
           },
         }),
@@ -385,7 +471,7 @@ async function fetchAndRenderConfigHtml(
   tag: string,
   pagePath: string,
   env: Env,
-): Promise<ConfigHtmlResult> {
+): Promise<RenderedHtmlResult> {
   const schemaUrl = getSchemaUrl(table.plugin, tag);
   try {
     const response = await fetchFromPluginsSite(schemaUrl, env);
@@ -434,26 +520,26 @@ async function fetchAndRenderConfigHtml(
   }
 }
 
-function setConfigHtmlMemoryCacheEntry(cacheKey: string, result: ConfigHtmlResult) {
-  setMemoryCacheEntry(configHtmlMemoryCache, cacheKey, {
+function setRenderedHtmlMemoryCacheEntry(cacheKey: string, result: RenderedHtmlResult) {
+  setMemoryCacheEntry(renderedHtmlMemoryCache, cacheKey, {
     ...result,
-    expiresAt: Date.now() + getConfigHtmlCacheSeconds(result) * 1_000,
+    expiresAt: Date.now() + getRenderedHtmlCacheSeconds(result) * 1_000,
   });
   // also limits the cache by the size of its html, removing the oldest entries
   let htmlLength = 0;
-  for (const entry of configHtmlMemoryCache.values()) {
+  for (const entry of renderedHtmlMemoryCache.values()) {
     htmlLength += entry.html.length;
   }
-  for (const [key, entry] of configHtmlMemoryCache) {
+  for (const [key, entry] of renderedHtmlMemoryCache) {
     if (htmlLength <= MAX_MEMORY_CACHE_HTML_LENGTH || key === cacheKey) {
       break;
     }
-    configHtmlMemoryCache.delete(key);
+    renderedHtmlMemoryCache.delete(key);
     htmlLength -= entry.html.length;
   }
 }
 
-function getConfigHtmlCacheSeconds(result: ConfigHtmlResult) {
+function getRenderedHtmlCacheSeconds(result: RenderedHtmlResult) {
   return result.status === 200 ? RENDERED_CACHE_SECONDS : MISSING_CACHE_SECONDS;
 }
 

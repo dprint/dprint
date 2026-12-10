@@ -1474,7 +1474,8 @@
   "workspace": {
     "dependencies": [
       "npm:highlight.js@11.11.1",
-      "npm:markdown-it-anchor@8.6.7"
+      "npm:markdown-it-anchor@8.6.7",
+      "npm:markdown-it@14.1.0"
     ],
     "members": {
       "playground": {
