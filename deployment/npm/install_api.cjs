@@ -177,14 +177,14 @@ function downloadBufferWithCurl(url) {
 }
 
 /**
- * Node has no synchronous https client, so spawn a child node process that
+ * Node has no synchronous HTTP client, so spawn a child node process that
  * streams the response to stdout. Does not support proxies.
  * @param url {string}
  * @returns {Buffer}
  */
 function downloadBufferWithNode(url) {
-  const script = "const https=require('https');"
-    + "function f(u){https.get(u,r=>{"
+  const script = "const http=require('http'),https=require('https');"
+    + "function f(u){const client=new URL(u).protocol==='http:'?http:https;client.get(u,r=>{"
     + "const s=r.statusCode;"
     + "if((s===301||s===302||s===303||s===307||s===308)&&r.headers.location){f(new URL(r.headers.location,u).toString());return;}"
     + "if(s!==200){console.error('[dprint] Unexpected status code '+s+' downloading '+u);process.exit(1);}"
