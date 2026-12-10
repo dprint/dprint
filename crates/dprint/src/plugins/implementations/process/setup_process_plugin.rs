@@ -313,9 +313,13 @@ pub fn get_os_path<'a>(plugin_file: &'a ProcessPluginFile, environment: &impl En
   let path = match os.as_str() {
     // without glibc's dynamic loader (ex. NixOS without nix-ld), a glibc build
     // can't run, so prefer the statically linked musl build
-    "linux" if !has_glibc_dynamic_loader(environment) => get_linux_musl_path(plugin_file, &arch).or_else(|| get_linux_path(plugin_file, &arch)),
-    "linux" => get_linux_path(plugin_file, &arch),
-    "linux-musl" => get_linux_musl_path(plugin_file, &arch),
+    "linux" if !has_glibc_dynamic_loader(environment) => with_x86_64_fallback(&arch, |arch| get_linux_musl_path(plugin_file, arch))
+      .or_else(|| with_x86_64_fallback(&arch, |arch| get_linux_path(plugin_file, arch))),
+    // a statically linked musl build can run anywhere, so use it when there's no glibc build
+    "linux" => with_x86_64_fallback(&arch, |arch| {
+      get_linux_path(plugin_file, arch).or_else(|| get_linux_musl_path(plugin_file, arch))
+    }),
+    "linux-musl" => with_x86_64_fallback(&arch, |arch| get_linux_musl_path(plugin_file, arch)),
     // android (Termux) uses bionic libc, so it's neither linux nor linux-musl
     "android" => match arch.as_str() {
       "x86_64" => plugin_file.android_x86_64.as_ref(),
@@ -386,10 +390,16 @@ fn has_glibc_dynamic_loader(environment: &impl Environment) -> bool {
   }
 }
 
+/// Gets the build for the CPU architecture or, on aarch64, the x86_64 build,
+/// which may run emulated.
+fn with_x86_64_fallback<'a>(arch: &str, get_path: impl Fn(&str) -> Option<&'a ProcessPluginPath>) -> Option<&'a ProcessPluginPath> {
+  get_path(arch).or_else(|| if arch == "aarch64" { get_path("x86_64") } else { None })
+}
+
 fn get_linux_path<'a>(plugin_file: &'a ProcessPluginFile, arch: &str) -> Option<&'a ProcessPluginPath> {
   match arch {
     "x86_64" => plugin_file.linux_x86_64.as_ref(),
-    "aarch64" => plugin_file.linux_aarch64.as_ref().or(plugin_file.linux_x86_64.as_ref()),
+    "aarch64" => plugin_file.linux_aarch64.as_ref(),
     "riscv64" => plugin_file.linux_riscv64.as_ref(),
     "loongarch64" => plugin_file.linux_loongarch64.as_ref(),
     "powerpc64" => plugin_file.linux_powerpc64.as_ref(),
@@ -401,7 +411,7 @@ fn get_linux_path<'a>(plugin_file: &'a ProcessPluginFile, arch: &str) -> Option<
 fn get_linux_musl_path<'a>(plugin_file: &'a ProcessPluginFile, arch: &str) -> Option<&'a ProcessPluginPath> {
   match arch {
     "x86_64" => plugin_file.linux_x86_64_musl.as_ref(),
-    "aarch64" => plugin_file.linux_aarch64_musl.as_ref().or(plugin_file.linux_x86_64_musl.as_ref()),
+    "aarch64" => plugin_file.linux_aarch64_musl.as_ref(),
     "riscv64" => plugin_file.linux_riscv64_musl.as_ref(),
     "loongarch64" => plugin_file.linux_loongarch64_musl.as_ref(),
     "powerpc64" => plugin_file.linux_powerpc64_musl.as_ref(),
@@ -468,6 +478,70 @@ mod test {
     // musl systems keep using the musl build regardless
     environment.set_os("linux-musl");
     assert_eq!(get_os_path(&plugin_file, &environment).unwrap().reference, "./musl.zip");
+  }
+
+  #[test]
+  fn falls_back_to_musl_build_with_glibc_dynamic_loader() {
+    let plugin_file = parse_process_plugin_file(
+      r#"{
+        "schemaVersion": 2,
+        "name": "test-plugin",
+        "version": "0.1.0",
+        "linux-x86_64-musl": { "reference": "./musl.zip", "checksum": "b" }
+      }"#
+        .as_bytes(),
+    )
+    .unwrap();
+    let environment = crate::environment::TestEnvironment::new();
+    environment.set_os("linux");
+    environment.set_cpu_arch("x86_64");
+    environment.mk_dir_all("/lib64").unwrap();
+    environment.write_file("/lib64/ld-linux-x86-64.so.2", "").unwrap();
+    assert_eq!(get_os_path(&plugin_file, &environment).unwrap().reference, "./musl.zip");
+  }
+
+  #[test]
+  fn prefers_native_build_over_x86_64_build_on_aarch64() {
+    let plugin_file = parse_process_plugin_file(
+      r#"{
+        "schemaVersion": 2,
+        "name": "test-plugin",
+        "version": "0.1.0",
+        "linux-x86_64": { "reference": "./x86_64-glibc.zip", "checksum": "a" },
+        "linux-x86_64-musl": { "reference": "./x86_64-musl.zip", "checksum": "b" },
+        "linux-aarch64-musl": { "reference": "./aarch64-musl.zip", "checksum": "c" }
+      }"#
+        .as_bytes(),
+    )
+    .unwrap();
+    let environment = crate::environment::TestEnvironment::new();
+    environment.set_os("linux");
+    environment.set_cpu_arch("aarch64");
+    environment.mk_dir_all("/lib").unwrap();
+    environment.write_file("/lib/ld-linux-aarch64.so.1", "").unwrap();
+    assert_eq!(get_os_path(&plugin_file, &environment).unwrap().reference, "./aarch64-musl.zip");
+    environment.remove_file("/lib/ld-linux-aarch64.so.1").unwrap();
+    assert_eq!(get_os_path(&plugin_file, &environment).unwrap().reference, "./aarch64-musl.zip");
+    environment.set_os("linux-musl");
+    assert_eq!(get_os_path(&plugin_file, &environment).unwrap().reference, "./aarch64-musl.zip");
+
+    // the x86_64 build when there isn't one for aarch64, which is musl without glibc's dynamic loader
+    let plugin_file = parse_process_plugin_file(
+      r#"{
+        "schemaVersion": 2,
+        "name": "test-plugin",
+        "version": "0.1.0",
+        "linux-x86_64": { "reference": "./x86_64-glibc.zip", "checksum": "a" },
+        "linux-x86_64-musl": { "reference": "./x86_64-musl.zip", "checksum": "b" }
+      }"#
+        .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(get_os_path(&plugin_file, &environment).unwrap().reference, "./x86_64-musl.zip");
+    environment.set_os("linux");
+    assert_eq!(get_os_path(&plugin_file, &environment).unwrap().reference, "./x86_64-musl.zip");
+    environment.write_file("/lib/ld-linux-aarch64.so.1", "").unwrap();
+    assert_eq!(get_os_path(&plugin_file, &environment).unwrap().reference, "./x86_64-glibc.zip");
   }
 
   #[test]
