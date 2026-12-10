@@ -9,7 +9,7 @@ let cachedIsMusl = undefined;
 
 module.exports = {
   replaceBinEntry,
-  runInstall() {
+  async runInstall() {
     const dprintFileName = os.platform() === "win32" ? "dprint.exe" : "dprint";
     const targetExecutablePath = path.join(
       __dirname,
@@ -27,7 +27,7 @@ module.exports = {
       // the @dprint/<target> optional dependency isn't installed (for example
       // the user ran `npm install --omit=optional`), so download the binary
       // directly from the registry like esbuild does
-      downloadExecutable(target, dprintFileName, targetExecutablePath);
+      await downloadExecutable(target, dprintFileName, targetExecutablePath);
       if (os.platform() !== "win32") {
         // chmod +x
         chmodX(targetExecutablePath);
@@ -92,7 +92,7 @@ function resolveSourceExecutablePath(target, dprintFileName) {
  * @param dprintFileName {string}
  * @param destinationPath {string}
  */
-function downloadExecutable(target, dprintFileName, destinationPath) {
+async function downloadExecutable(target, dprintFileName, destinationPath) {
   const version = require("./package.json").version;
   const registry = (process.env.npm_config_registry || "https://registry.npmjs.org")
     .replace(/\/+$/, "");
@@ -100,7 +100,7 @@ function downloadExecutable(target, dprintFileName, destinationPath) {
   // https://registry.npmjs.org/@dprint/win32-x64/-/win32-x64-1.0.0.tgz)
   const tarballUrl = registry + "/@dprint/" + target + "/-/" + target + "-" + version + ".tgz";
   console.error("[dprint] Optional dependency @dprint/" + target + " was not installed. Downloading from " + tarballUrl);
-  const tarballBuffer = downloadBufferSync(tarballUrl);
+  const tarballBuffer = await downloadBuffer(tarballUrl);
   // files inside an npm tarball live under the "package/" directory
   const executableBuffer = extractFileFromTarGzip(tarballBuffer, "package/" + dprintFileName);
   verifyExecutableHash(target, executableBuffer);
@@ -135,20 +135,20 @@ function verifyExecutableHash(target, buffer) {
 }
 
 /**
- * Downloads a url to a buffer synchronously. Prefer curl since it transparently
- * supports proxies (http_proxy/https_proxy/no_proxy and npm's proxy config),
- * redirects and TLS, then fall back to node for environments without curl.
+ * Downloads a url to a buffer. Prefer curl since it transparently supports
+ * proxies (http_proxy/https_proxy/no_proxy and npm's proxy config), redirects
+ * and TLS, then fall back to node for environments without curl.
  * @param url {string}
- * @returns {Buffer}
+ * @returns {Promise<Buffer>}
  */
-function downloadBufferSync(url) {
-  const fromCurl = downloadBufferWithCurl(url);
-  return fromCurl != null ? fromCurl : downloadBufferWithNode(url);
+async function downloadBuffer(url) {
+  const fromCurl = await downloadBufferWithCurl(url);
+  return fromCurl != null ? fromCurl : await downloadBufferWithNode(url);
 }
 
 /**
  * @param url {string}
- * @returns {Buffer | undefined} undefined when curl isn't available
+ * @returns {Promise<Buffer | undefined>} undefined when curl isn't available
  */
 function downloadBufferWithCurl(url) {
   // -f: fail on http errors, -s: silent, -S: still show errors, -L: follow redirects
@@ -165,37 +165,62 @@ function downloadBufferWithCurl(url) {
     args.push("--noproxy", noProxy);
   }
   args.push("-o", "-", url);
-  try {
-    return require("child_process").execFileSync("curl", args, { maxBuffer: 512 * 1024 * 1024 });
-  } catch (err) {
-    if (err && err.code === "ENOENT") {
-      // curl isn't installed, fall back to node
-      return undefined;
-    }
-    throw err;
-  }
+  return new Promise((resolve, reject) => {
+    require("child_process").execFile(
+      "curl",
+      args,
+      { encoding: "buffer", maxBuffer: 512 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err == null) {
+          resolve(stdout);
+        } else if (/** @type {NodeJS.ErrnoException} */ (err).code === "ENOENT") {
+          // curl isn't installed, fall back to node
+          resolve(undefined);
+        } else {
+          const curlMessage = stderr && stderr.toString().trim();
+          reject(new Error("Failed downloading " + url + (curlMessage ? ": " + curlMessage : ": " + err.message)));
+        }
+      },
+    );
+  });
 }
 
 /**
- * Node has no synchronous HTTP client, so spawn a child node process that
- * streams the response to stdout. Does not support proxies.
+ * Downloads with node's http client, following redirects. Does not support
+ * proxies.
  * @param url {string}
- * @returns {Buffer}
+ * @param redirectCount {number}
+ * @returns {Promise<Buffer>}
  */
-function downloadBufferWithNode(url) {
-  const script = "const http=require('http'),https=require('https');"
-    + "function f(u){const client=new URL(u).protocol==='http:'?http:https;client.get(u,r=>{"
-    + "const s=r.statusCode;"
-    + "if((s===301||s===302||s===303||s===307||s===308)&&r.headers.location){f(new URL(r.headers.location,u).toString());return;}"
-    + "if(s!==200){console.error('[dprint] Unexpected status code '+s+' downloading '+u);process.exit(1);}"
-    + "r.pipe(process.stdout);"
-    + "}).on('error',e=>{console.error(String(e&&e.message||e));process.exit(1);});}"
-    + "f(process.argv[1]);";
-  return require("child_process").execFileSync(
-    process.execPath,
-    ["-e", script, url],
-    { maxBuffer: 512 * 1024 * 1024 },
-  );
+function downloadBufferWithNode(url, redirectCount = 0) {
+  const client = new URL(url).protocol === "http:" ? require("http") : require("https");
+  return new Promise((resolve, reject) => {
+    client.get(url, response => {
+      const status = response.statusCode;
+      const isRedirect = status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+      if (isRedirect && response.headers.location) {
+        // drain the body so the socket is released
+        response.resume();
+        if (redirectCount >= 10) {
+          reject(new Error("Too many redirects downloading " + url));
+          return;
+        }
+        const redirectUrl = new URL(response.headers.location, url).toString();
+        resolve(downloadBufferWithNode(redirectUrl, redirectCount + 1));
+        return;
+      }
+      if (status !== 200) {
+        response.resume();
+        reject(new Error("Unexpected status code " + status + " downloading " + url));
+        return;
+      }
+      /** @type {Buffer[]} */
+      const chunks = [];
+      response.on("data", chunk => chunks.push(chunk));
+      response.on("end", () => resolve(Buffer.concat(chunks)));
+      response.on("error", reject);
+    }).on("error", reject);
+  });
 }
 
 /**

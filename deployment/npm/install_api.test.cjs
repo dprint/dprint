@@ -1,3 +1,4 @@
+// @ts-check
 "use strict";
 
 const assert = require("node:assert/strict");
@@ -16,6 +17,10 @@ const exeName = os.platform() === "win32" ? "dprint.exe" : "dprint";
 const exeContent = Buffer.from("test executable");
 const version = "0.0.0";
 
+/**
+ * @param name {string}
+ * @param content {Buffer}
+ */
 function createTarball(name, content) {
   const header = Buffer.alloc(512);
 
@@ -41,24 +46,28 @@ function createTarball(name, content) {
 
 const installScript = `
   const cp = require("node:child_process");
-  const execFileSync = cp.execFileSync;
+  const execFile = cp.execFile;
+  let curlRequested = false;
 
   // Simulate an environment without curl.
-  cp.execFileSync = (file, args, options) => {
+  cp.execFile = (file, args, options, callback) => {
     if (file === "curl") {
-      throw Object.assign(new Error("curl not available"), { code: "ENOENT" });
+      curlRequested = true;
+      process.nextTick(() => callback(Object.assign(new Error("curl not available"), { code: "ENOENT" })));
+      return;
     }
-    // Capture downloader stderr so the catch block can report it once.
-    return execFileSync(file, args, { ...options, stdio: "pipe" });
+    return execFile(file, args, options, callback);
   };
 
-  try {
-    require("./install_api.cjs").runInstall();
-  } catch (error) {
-    const stderr = error.stderr?.toString().trim();
-    console.error(stderr || error.message);
+  require("./install_api.cjs").runInstall().then(() => {
+    // ensure the stub was hit so this doesn't silently test curl instead
+    if (!curlRequested) {
+      throw new Error("The installer never tried curl.");
+    }
+  }).catch(error => {
+    console.error(error.message);
     process.exitCode = 1;
-  }
+  });
 `;
 
 for (const redirect of [false, true]) {
@@ -92,19 +101,21 @@ for (const redirect of [false, true]) {
     );
 
     const tarball = createTarball(exeName, exeContent);
+    /** @type {string[]} */
     const requests = [];
 
     const server = http.createServer((req, res) => {
-      requests.push(req.url);
+      const url = req.url ?? "";
+      requests.push(url);
       res.setHeader("Connection", "close");
 
-      if (expectedPaths.includes(req.url)) {
+      if (expectedPaths.includes(url)) {
         if (redirect) {
           res.writeHead(302, { Location: "/download" }).end();
         } else {
           res.end(tarball);
         }
-      } else if (redirect && req.url === "/download") {
+      } else if (redirect && url === "/download") {
         res.end(tarball);
       } else {
         res.writeHead(404).end();
@@ -113,21 +124,23 @@ for (const redirect of [false, true]) {
 
     await new Promise((resolve, reject) => {
       server.once("error", reject);
-      server.listen(0, "127.0.0.1", resolve);
+      server.listen(0, "127.0.0.1", () => resolve(undefined));
     });
 
     t.after(() => new Promise(resolve => server.close(resolve)));
+    const address = /** @type {import("node:net").AddressInfo} */ (server.address());
 
     try {
       await execFileAsync(process.execPath, ["-e", installScript], {
         cwd: dir,
         env: {
           ...process.env,
-          npm_config_registry: `http://127.0.0.1:${server.address().port}`,
+          npm_config_registry: `http://127.0.0.1:${address.port}`,
         },
         timeout: 10000,
       });
-    } catch (error) {
+    } catch (err) {
+      const error = /** @type {{ signal?: string; code?: string | number; stderr?: string }} */ (err);
       const status = error.signal || error.code;
       const stderr = error.stderr?.trim();
       throw new Error(`Installer process failed (${status})${stderr ? `\n${stderr}` : ""}`);
