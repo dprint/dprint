@@ -29,9 +29,11 @@ use super::cache_meta::remove_entry;
 use super::cache_meta::to_unix_millis;
 use super::cache_meta::wasm_artifact_path;
 use super::cache_meta::write_meta;
+use super::implementations::LocalManifestExecutable;
 use super::implementations::SetupPluginDest;
 use super::implementations::SetupPluginError;
 use super::implementations::SetupPluginOptions;
+use super::implementations::get_local_manifest_executable;
 use super::implementations::get_process_plugin_os_path;
 use super::implementations::parse_process_plugin_file;
 use super::implementations::setup_plugin;
@@ -185,6 +187,8 @@ struct VerifyAndStoreOptions<'a> {
   file_bytes: Vec<u8>,
   resolved_source: PathSource,
   primary_stamp: Option<LocalStamp>,
+  /// The executable that a local manifest references instead of a zip file.
+  manifest_executable: Option<LocalManifestExecutable>,
 }
 
 /// The most config files a plugin's cache entry remembers the files the
@@ -812,6 +816,11 @@ where
     {
       return self.get_local_executable_plugin(source_reference, local.path.as_ref()).await;
     }
+    if let PathSource::Local(local) = &source_reference.path_source
+      && source_reference.plugin_kind() == Some(PluginKind::Process)
+    {
+      return self.get_local_manifest_plugin(source_reference, local.path.as_ref()).await;
+    }
 
     let (cache_key, hash, _setup_guard) = match self.lookup_or_lock(&source_reference.path_source).await? {
       CacheLookup::Hit(item) => return Ok(item),
@@ -846,6 +855,37 @@ where
         file_bytes,
         resolved_source,
         primary_stamp,
+        manifest_executable: None,
+      })
+      .await
+  }
+
+  /// Gets a process plugin from a local manifest (plugin.json), which may
+  /// reference the executable for the current platform instead of a zip file.
+  /// The manifest is read before looking it up in the cache because a cache
+  /// entry is for the executable it was set up with.
+  async fn get_local_manifest_plugin(&self, source_reference: &PluginSourceReference, manifest_path: &Path) -> Result<PluginCacheItem, PluginCacheError> {
+    // stamp it *before* reading it, so an edit during the read is caught next run
+    let primary_stamp = self.stamp_for(manifest_path);
+    let file_bytes = self.environment.read_file_bytes(manifest_path)?;
+    let manifest_executable = get_local_manifest_executable(&source_reference.path_source, &file_bytes, &self.environment);
+    let executable_path = manifest_executable.as_ref().map(|executable| executable.path.as_path());
+    let (cache_key, hash, _setup_guard) = match self.lookup_or_lock_with_executable(&source_reference.path_source, executable_path).await? {
+      CacheLookup::Hit(item) => return Ok(item),
+      CacheLookup::Miss { cache_key, hash, guard } => (cache_key, hash, guard),
+    };
+
+    self.ensure_can_set_up(source_reference)?;
+
+    self
+      .verify_and_store_plugin(VerifyAndStoreOptions {
+        source_reference,
+        cache_key: &cache_key,
+        hash: &hash,
+        file_bytes,
+        resolved_source: source_reference.path_source.clone(),
+        primary_stamp,
+        manifest_executable,
       })
       .await
   }
@@ -922,6 +962,7 @@ where
       file_bytes,
       resolved_source,
       primary_stamp,
+      manifest_executable,
     } = options;
     let plugin_kind = source_reference.plugin_kind().ok_or_else(|| {
       PluginCacheErrorKind::UnknownPluginKind {
@@ -945,10 +986,26 @@ where
       );
     }
 
+    // the manifest's checksum pins the executable it references, which is run in place
+    let pre_resolved_executable = match manifest_executable {
+      Some(executable) => {
+        if let Err(err) = verify_sha256_checksum(&self.environment.read_file_bytes(&executable.path)?, &executable.checksum) {
+          return Err(PluginCacheErrorKind::InvalidChecksum(err).into_box());
+        }
+        Some(npm_resolution::PreResolvedProcessPluginExecutable {
+          name: executable.name,
+          version: executable.version,
+          executable_path: executable.path,
+          location: NpmExecutableLocation::InPlace,
+        })
+      }
+      None => None,
+    };
+
     // a local source never redirects, so resolved_source == the stamped source;
     // a remote redirect stays remote and gets no stamps.
     let local_stamps = if resolved_source.is_local() {
-      self.build_local_stamps(primary_stamp, &resolved_source, &file_bytes, plugin_kind, None)
+      self.build_local_stamps(primary_stamp, &resolved_source, &file_bytes, plugin_kind, pre_resolved_executable.as_ref())
     } else {
       None
     };
@@ -960,7 +1017,7 @@ where
         resolved_source: &resolved_source,
         file_bytes,
         plugin_kind,
-        pre_resolved_executable: None,
+        pre_resolved_executable,
         local_stamps,
         executable_checksum: None,
       })

@@ -197,6 +197,38 @@ async fn start_communicator_and_collect_info<TEnvironment: Environment>(
   })
 }
 
+/// The executable that a local process plugin manifest (plugin.json)
+/// references for the current platform instead of a zip file, which is run in
+/// place (ex. one built in the same repository).
+pub struct LocalManifestExecutable {
+  pub name: String,
+  pub version: String,
+  pub path: PathBuf,
+  /// The checksum of the executable in the manifest.
+  pub checksum: String,
+}
+
+/// Gets the executable that a local manifest references for the current
+/// platform, which is `None` when it references something else (ex. a zip
+/// file) or the manifest is invalid, which setting it up reports.
+pub fn get_local_manifest_executable(manifest_source: &PathSource, manifest_bytes: &[u8], environment: &impl Environment) -> Option<LocalManifestExecutable> {
+  if !manifest_source.is_local() {
+    return None;
+  }
+  let plugin_file = parse_process_plugin_file(manifest_bytes).ok()?;
+  let plugin_path = get_os_path(&plugin_file, environment).ok()?;
+  let reference = resolve_url_or_file_path_to_path_source(&plugin_path.reference, &manifest_source.parent(), environment).ok()?;
+  if !reference.is_local_executable() {
+    return None;
+  }
+  Some(LocalManifestExecutable {
+    path: reference.maybe_local_path()?.as_ref().to_path_buf(),
+    checksum: plugin_path.checksum.clone(),
+    name: plugin_file.name,
+    version: plugin_file.version,
+  })
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessPluginFile {
