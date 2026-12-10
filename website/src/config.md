@@ -250,7 +250,7 @@ Alternatively, extract the executable from the ZIP and [reference it directly](#
 
 ### Using a Process Plugin Executable
 
-A process plugin's executable may be referenced by its file path, which is useful when it's installed or built by another tool (ex. Nix). A path is treated as an executable when it doesn't have an extension or ends with `.exe`. The executable is run where it is instead of being extracted to the cache.
+A process plugin's executable may be referenced by its file path, which is useful when it's installed or built by another tool (ex. Nix). A path is treated as an executable when it ends with `.exe` or, except on Windows, doesn't have an extension. The executable is run where it is instead of being extracted to the cache.
 
 ```jsonc
 {
@@ -262,7 +262,7 @@ A process plugin's executable may be referenced by its file path, which is usefu
 }
 ```
 
-A checksum isn't required because nothing is downloaded. Without one, editors ask again before running it when the executable changes (see `editor.allowProcessPlugins` in the [settings file](/global-config#settings-file)). Like other process plugins, it isn't set up automatically when [`DPRINT_AUTO_INSTALL`](/setup#automatic-installation) doesn't allow installing process plugins, so run `dprint install` first in that case.
+A checksum isn't required because nothing is downloaded, except in remote configuration files. Without one, editors ask again before running it when the executable changes (see `editor.allowProcessPlugins` in the [settings file](/global-config#settings-file)). Like other process plugins, it isn't set up automatically when [`DPRINT_AUTO_INSTALL`](/setup#automatic-installation) doesn't allow installing process plugins, so run `dprint install` first in that case.
 
 ## Editing Config via CLI
 
