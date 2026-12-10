@@ -49,10 +49,10 @@ A plugin listed on [dprint.dev](/plugins/) can write the overview on its page. A
 }
 ```
 
-Markdown is awkward to write in a JSON string, so the dprint plugins keep their overview in a `deployment/overview.md` file and add it to the schema when releasing:
+Markdown is awkward to write in a JSON string, so the dprint plugins keep their overview in a `deployment/overview.md` file and add it to the schema when releasing. This also puts the release's version (from the schema's `$id`, ex. `https://plugins.dprint.dev/example/dprint-plugin-example/0.1.0/schema.json`) in the plugin's own npm specifier:
 
 ```shellsession
-jq --rawfile overview deployment/overview.md '. + {"x-overview": $overview}' deployment/schema.json > schema.tmp.json && mv schema.tmp.json deployment/schema.json
+jq --rawfile overview deployment/overview.md '(.["$id"] | split("/")[-2]) as $version | . + {"x-overview": ($overview | gsub("npm:@example/plugin@x\\.x\\.x"; "npm:@example/plugin@\($version)"))}' deployment/schema.json > schema.tmp.json && mv schema.tmp.json deployment/schema.json
 ```
 
 The page shows the overview of the latest release, or the overview written on dprint.dev when the release doesn't have one. Start the headings at `##`, since the page's title is the plugin's name. To keep the page safe for visitors:
