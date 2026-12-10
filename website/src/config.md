@@ -39,7 +39,7 @@ See [Setup](/setup).
 
 ## Plugins
 
-The `plugins` property specifies which plugins to use for formatting. These may be npm specifiers, URLs, or file paths to a WebAssembly file of the plugin.
+The `plugins` property specifies which plugins to use for formatting. These may be npm specifiers, URLs, or file paths to a WebAssembly file of the plugin, a process plugin's JSON manifest, or a [process plugin's executable](#using-a-process-plugin-executable).
 
 ```json
 {
@@ -245,6 +245,24 @@ For a process plugin distributed as a JSON manifest and platform ZIP archives, d
    ```
 
 If you edit the manifest again, update its checksum in the configuration. To format entirely offline, make sure every plugin in your configuration is available locally.
+
+Alternatively, extract the executable from the ZIP and [reference it directly](#using-a-process-plugin-executable).
+
+### Using a Process Plugin Executable
+
+A process plugin's executable may be referenced by its file path, which is useful when it's installed or built by another tool (ex. Nix). A path is treated as an executable when it ends with `.exe` or, except on Windows, doesn't have an extension. The executable is run where it is instead of being extracted to the cache.
+
+```jsonc
+{
+  "plugins": [
+    "./tools/dprint-plugin-exec",
+    // optionally with its SHA-256 checksum, which is then verified
+    "./tools/dprint-plugin-exec@<sha256>"
+  ]
+}
+```
+
+A checksum isn't required because nothing is downloaded, except in remote configuration files. Without one, editors ask again before running it when the executable changes (see `editor.allowProcessPlugins` in the [settings file](/global-config#settings-file)). When [`DPRINT_AUTO_INSTALL`](/setup#automatic-installation) doesn't allow process plugins (ex. `0` or `wasm`), a new or changed executable isn't run until you run `dprint install`, the same as for other process plugins.
 
 ## Editing Config via CLI
 
