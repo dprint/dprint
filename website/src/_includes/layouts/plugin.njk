@@ -4,7 +4,8 @@ layout: layouts/base.njk
 
 {% from "partials/plugin-grid.njk" import pluginGrid %}
 
-{# the summary and details are filled in by the worker (worker/plugin_page.ts) from plugins.dprint.dev's info.json #}
+{# the summary and details are filled in by the worker (worker/plugin_page.ts) from plugins.dprint.dev's info.json,
+   and the overview is replaced with the `x-overview` in the plugin's schema.json when it has one (worker/plugin_overview.ts) #}
 <div class="plugin-page">
   <header class="plugin-header">
     <a class="eyebrow eyebrow-link" href="/plugins/">// plugins</a>
@@ -21,7 +22,9 @@ layout: layouts/base.njk
     </nav>
   </header>
   <div class="plugin-body">
-    <div class="plugin-main doc-content">
+    {% set overviewPlugin = pluginPage.schema.plugin if pluginPage.tab == "overview" and pluginPage.schema else "" %}
+    {% set overviewConfigKey = pluginPage.schema.configKey if overviewPlugin and pluginPage.schema.configKey else "" %}
+    <div class="plugin-main doc-content" data-plugin-overview="{{ overviewPlugin }}" data-config-key="{{ overviewConfigKey }}">
       {{ content | safe }}
     </div>
     <aside class="plugin-aside" data-plugin-details="{{ pluginPage.info }}"></aside>

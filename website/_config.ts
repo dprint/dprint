@@ -50,7 +50,6 @@ site
 // gives the overview and configuration pages of each plugin in
 // _data/pluginGroups.json the plugin's details, which layouts/plugin.njk shows
 site.preprocess([".html"], (pages) => {
-  const pageUrls = new Set(pages.map((page) => page.data.url));
   for (const page of pages) {
     if (page.data.layout !== "layouts/plugin.njk") {
       continue;
@@ -62,10 +61,13 @@ site.preprocess([".html"], (pages) => {
     if (plugin == null) {
       throw new Error(`${page.data.url} uses the plugin layout, but isn't a plugin in _data/pluginGroups.json.`);
     }
+    const configPage = pages.find((other) => other.data.url === `/plugins/${slug}/config/`);
     page.data.pluginPage = {
       ...plugin,
       tab: page.data.url.endsWith("/config/") ? "config" : "overview",
-      hasConfig: pageUrls.has(`/plugins/${slug}/config/`),
+      hasConfig: configPage != null,
+      // the worker replaces the overview with the one in the schema, when it has one
+      schema: configPage == null ? undefined : getConfigTableSchema(configPage.data.content),
     };
   }
 });
@@ -128,4 +130,15 @@ async function copyConfigSchema() {
   const destDir = new URL("./src/assets/schemas/", import.meta.url);
   await Deno.mkdir(destDir, { recursive: true });
   await Deno.copyFile(source, new URL("v0.json", destDir));
+}
+
+// gets the plugin and config key of the configuration table in a plugin's
+// configuration page (ex. `<div class="plugin-config-table" data-plugin="dprint/dprint-plugin-biome">`)
+function getConfigTableSchema(content: unknown) {
+  const element = /<div class="plugin-config-table"[^>]*>/.exec(String(content))?.[0];
+  const plugin = element == null ? undefined : / data-plugin="([^"]+)"/.exec(element)?.[1];
+  return plugin == null ? undefined : {
+    plugin,
+    configKey: / data-config-key="([^"]+)"/.exec(element!)?.[1],
+  };
 }

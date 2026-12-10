@@ -36,3 +36,23 @@ To test the package without publishing it:
 3. Add `"npm:@example/plugin"` to the `plugins` array in `dprint.json` and run `dprint fmt` on a file your plugin supports.
 
 Once you [publish the package](https://docs.npmjs.com/cli/v11/commands/npm-publish/), users can pin it with `npm:@example/plugin@0.1.0`. See [npm plugin specifiers](/config/#plugins) for registry and local resolution details.
+
+## Your plugin's page on dprint.dev
+
+A plugin listed on [dprint.dev](/plugins/) can write the overview on its page. Add an `x-overview` property with markdown to the root of the `schema.json` of a release (or, when your configuration is nested under a key, to the schema of that key):
+
+```json
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "x-overview": "Formats Example files.\n\n## Install and Setup\n\n...",
+  "properties": {}
+}
+```
+
+The page shows the overview of the latest release, or the overview written on dprint.dev when the release doesn't have one. Start the headings at `##`, since the page's title is the plugin's name. To keep the page safe for visitors:
+
+- HTML is shown as text.
+- Images are shown as their alt text.
+- Links are only kept when they're to dprint.dev, plugins.dprint.dev, github.com, or www.npmjs.com, or are relative. Other links are shown as text.
+
+A `"npm:@example/plugin@x.x.x"` string in a code block is replaced with the latest version, like on the rest of dprint.dev.
