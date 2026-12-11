@@ -159,7 +159,12 @@ pub fn parse_specs(file_text: String, options: &ParseSpecOptions) -> Vec<Spec> {
   }
 
   fn get_message_separator(file_name: &str) -> &'static str {
-    if file_name.ends_with(".md") { "!!" } else { "==" }
+    // lines starting with `==` are headings in these
+    if [".md", ".adoc", ".asciidoc"].iter().any(|extension| file_name.ends_with(extension)) {
+      "!!"
+    } else {
+      "=="
+    }
   }
 }
 
@@ -435,5 +440,36 @@ mod tests {
         config: Default::default(),
       }
     );
+  }
+
+  #[test]
+  fn it_parses_asciidoc() {
+    for file_name in ["test.adoc", "test.asciidoc"] {
+      let specs = parse_specs(
+        vec![
+          "!! message 1 !!",
+          "== Section",
+          "",
+          "[expect]",
+          "== Section",
+          "",
+          "!! message 2 !!",
+          "=== Subsection",
+          "",
+          "[expect]",
+          "=== Subsection",
+          "",
+        ]
+        .join("\n"),
+        &ParseSpecOptions { default_file_name: file_name },
+      );
+
+      assert_eq!(specs.len(), 2);
+      assert_eq!(specs[0].message, "message 1");
+      assert_eq!(specs[0].file_text, "== Section\n");
+      assert_eq!(specs[0].expected_text, "== Section\n");
+      assert_eq!(specs[1].message, "message 2");
+      assert_eq!(specs[1].file_text, "=== Subsection\n");
+    }
   }
 }
