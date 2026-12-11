@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "dprint-development"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "console",
  "file_test_runner",
