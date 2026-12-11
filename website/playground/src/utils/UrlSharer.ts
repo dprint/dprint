@@ -11,6 +11,7 @@ export const knownPlugins = new Set([
   "bun",
   "tidy",
   "ini",
+  "asciidoc",
   "mago",
   "ruff",
   "rustfmt",
