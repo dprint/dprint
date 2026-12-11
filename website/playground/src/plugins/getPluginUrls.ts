@@ -53,6 +53,7 @@ export function getPluginShortNameFromPluginUrl(url: string) {
     case "cedar":
     case "sql":
     case "ini":
+    case "asciidoc":
     case "typstyle":
     case "nix":
     case "alejandra":
@@ -141,6 +142,8 @@ export function getLanguageFromPluginUrl(url: string) {
     case "gleam":
     case "wat":
     case "texfmt":
+    // monaco has no asciidoc language
+    case "asciidoc":
       return "plaintext";
     case "jupyter":
       return "json";

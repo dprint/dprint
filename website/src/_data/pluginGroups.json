@@ -12,6 +12,7 @@
       { "slug": "dockerfile", "info": "dprint-plugin-dockerfile", "playground": true, "name": "Dockerfile", "ext": "Dockerfile" },
       { "slug": "sql", "info": "dprint-plugin-sql", "playground": true, "name": "SQL", "ext": ".sql" },
       { "slug": "ini", "info": "dprint-plugin-ini", "playground": true, "name": "INI", "ext": ".ini · .gitconfig · .editorconfig" },
+      { "slug": "asciidoc", "info": "dprint-plugin-asciidoc", "playground": true, "name": "AsciiDoc", "ext": ".adoc" },
       { "slug": "jupyter", "info": "dprint-plugin-jupyter", "playground": true, "name": "Jupyter", "ext": ".ipynb" }
     ]
   },
