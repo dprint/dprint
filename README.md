@@ -27,6 +27,7 @@ Repos:
 - [dprint-plugin-sql](https://github.com/dprint/dprint-plugin-sql) - SQL code formatter (PostgreSQL, MySQL, SQL Server, SQLite, Oracle, BigQuery and Snowflake).
 - [dprint-plugin-ini](https://github.com/dprint/dprint-plugin-ini) - INI code formatter.
 - [dprint-plugin-asciidoc](https://github.com/dprint/dprint-plugin-asciidoc) - AsciiDoc code formatter.
+- [dprint-plugin-dlang](https://github.com/dprint/dprint-plugin-dlang) - D code formatter.
 - [dprint-plugin-prettier](https://github.com/dprint/dprint-plugin-prettier) - Prettier wrapper plugin.
 - [dprint-plugin-biome](https://github.com/dprint/dprint-plugin-biome) - Biome (JS/TS/JSON/CSS/GraphQL) wrapper plugin.
 - [dprint-plugin-oxc](https://github.com/dprint/dprint-plugin-oxc) - Oxc (JS/TS/JSON/CSS/SCSS/Less/GraphQL/YAML/Markdown/TOML/HTML/Vue) wrapper plugin.
