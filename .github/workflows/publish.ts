@@ -1,26 +1,101 @@
 #!/usr/bin/env -S deno run -A
 import { artifact, defineMatrix, expr, job, step, workflow } from "jsr:@david/gagen@0.6.0";
 
+// Releases dprint. Everything is built and verified before anything is
+// tagged or published:
+//
+// 1. prepare: bumps the version and pushes the bump commit to main (no tag)
+// 2. ci: runs the CI workflow on that commit, which tests it, builds the
+//    release artifacts, and drafts the GitHub release
+// 3. build-npm, test-npm, verify-cargo: build the npm packages from the
+//    release artifacts and test installing them, and dry run the cargo publish
+// 4. approve: waits for approval in the "release" environment
+// 5. publish-*: publish the GitHub release (which creates the tag), the crate,
+//    and the npm packages
+//
+// If a release fails before it's published, merge the fix and run this again.
+// The version isn't bumped a second time when it was never tagged.
+//
+// This stays in publish.ts because npm and crates.io trusted publishing are
+// configured for publish.generated.yml.
+
 const isDprintRepo = "github.repository == 'dprint/dprint'";
 const npmDist = artifact("npm-dist");
 
-// === publish-cargo job ===
+// === prepare job ===
 
-const publishCargoJob = job("publish-cargo", {
+const prepareStep = step({
+  name: "Prepare release commit",
+  id: "prepare",
+  run: [
+    `git config user.email "${expr("github.actor")}@users.noreply.github.com"`,
+    `git config user.name "${expr("github.actor")}"`,
+    `./.github/scripts/release_prepare.ts ${expr("inputs.releaseKind")}`,
+  ],
+  outputs: ["version", "sha"] as const,
+});
+
+const prepareJob = job("prepare", {
   runsOn: "ubuntu-latest",
   if: isDprintRepo,
-  // id-token: crates.io trusted publishing
-  permissions: { contents: "read", "id-token": "write" },
+  timeoutMinutes: 15,
+  // pushes with the bot's PAT, so the workflow token needs nothing
+  permissions: {},
   steps: step(
-    { name: "Checkout", uses: "actions/checkout@v7", with: { "persist-credentials": false } },
+    { name: "Clone repository", uses: "actions/checkout@v7", with: { ref: "main", token: expr("secrets.GH_DPRINTBOT_PAT") } },
+    { uses: "denoland/setup-deno@v2" },
     { uses: "dsherret/rust-toolchain-file@v1" },
-    { uses: "rust-lang/crates-io-auth-action@v1", id: "auth" },
+    prepareStep,
+  ),
+  outputs: {
+    version: prepareStep.outputs.version,
+    sha: prepareStep.outputs.sha,
+  },
+});
+
+const version = prepareJob.outputs.version;
+const releaseSha = prepareJob.outputs.sha;
+const checkoutRelease = {
+  name: "Checkout",
+  uses: "actions/checkout@v7",
+  with: { ref: releaseSha, "persist-credentials": false },
+};
+
+// === ci job ===
+
+const ciJob = job("ci", {
+  needs: [prepareJob],
+  uses: "./.github/workflows/ci.generated.yml",
+  with: {
+    release: true,
+    ref: releaseSha,
+    version,
+  },
+  // the most any job in the CI workflow needs (see its draft_release job)
+  permissions: {
+    contents: "write",
+    "id-token": "write",
+    attestations: "write",
+    "artifact-metadata": "write",
+  },
+});
+
+// === verify-cargo job ===
+
+const verifyCargoJob = job("verify-cargo", {
+  name: "cargo publish (dry run)",
+  needs: [prepareJob],
+  runsOn: "ubuntu-latest",
+  timeoutMinutes: 30,
+  permissions: { contents: "read" },
+  steps: step(
+    checkoutRelease,
+    { uses: "dsherret/rust-toolchain-file@v1" },
     {
-      name: "Cargo publish",
-      env: { CARGO_REGISTRY_TOKEN: expr("steps.auth.outputs.token") },
+      name: "Cargo publish (dry run)",
       run: [
         "cd crates/dprint",
-        `cargo publish ${expr("(inputs.dry_run || false) && '--dry-run' || ''")}`,
+        "cargo publish --dry-run --locked",
       ],
     },
   ),
@@ -30,16 +105,22 @@ const publishCargoJob = job("publish-cargo", {
 
 const buildNpmJob = job("build-npm", {
   name: "npm build",
+  needs: [prepareJob, ciJob],
   runsOn: "ubuntu-latest",
-  if: isDprintRepo,
   timeoutMinutes: 30,
   permissions: { contents: "read" },
   steps: step(
-    { name: "Checkout", uses: "actions/checkout@v7", with: { "persist-credentials": false } },
+    checkoutRelease,
     { uses: "denoland/setup-deno@v2" },
-    { name: "Build npm packages", run: `deno run -A deployment/npm/build.ts ${expr("inputs.version || ''")}` },
+    {
+      name: "Download release artifacts",
+      uses: "actions/download-artifact@v8",
+      with: { pattern: "*-artifacts", path: "release-zips", "merge-multiple": true },
+    },
+    { name: "Build npm packages", run: "deno run -A deployment/npm/build.ts --zips-dir release-zips" },
     { name: "Tar npm dist (preserves permissions)", run: "tar cf deployment/npm/dist.tar -C deployment/npm --exclude='node_modules' dist" },
-    npmDist.upload({ path: "deployment/npm/dist.tar", retentionDays: 1 }),
+    // kept around long enough to approve the release
+    npmDist.upload({ path: "deployment/npm/dist.tar", retentionDays: 7 }),
   ),
 });
 
@@ -51,14 +132,14 @@ const testMatrix = defineMatrix({
 
 const testNpmJob = job("test-npm", {
   name: `npm test (${testMatrix.runner})`,
-  needs: [buildNpmJob],
+  needs: [prepareJob, buildNpmJob],
   runsOn: testMatrix.runner,
   timeoutMinutes: 15,
   permissions: { contents: "read" },
   strategy: { matrix: testMatrix, failFast: false },
   defaults: { run: { shell: "bash" } },
   steps: step(
-    { name: "Checkout", uses: "actions/checkout@v7", with: { "persist-credentials": false } },
+    checkoutRelease,
     { name: "Install Node", uses: "actions/setup-node@v7", with: { "node-version": "24.x" } },
     npmDist.download({ dirPath: "deployment/npm" }),
     { name: "Extract npm dist", run: "tar xf deployment/npm/dist.tar -C deployment/npm" },
@@ -176,51 +257,140 @@ npm uninstall -g dprint`,
   ),
 });
 
+// === approve job ===
+
+// Everything has been built and verified at this point. The "release"
+// environment requires approval, so nothing below runs until the release is
+// approved. Rejecting it leaves the version untagged and unpublished.
+const approveJob = job("approve", {
+  name: "approve release",
+  needs: [prepareJob, ciJob, testNpmJob, verifyCargoJob],
+  runsOn: "ubuntu-latest",
+  timeoutMinutes: 5,
+  environment: "release",
+  // actions: reading the environment's protection rules
+  permissions: { actions: "read" },
+  steps: step({
+    // GitHub creates a missing environment without any protection rules, so
+    // this fails closed when nothing required an approval
+    name: "Ensure the release was approved",
+    env: { GH_TOKEN: expr("secrets.GITHUB_TOKEN") },
+    run: [
+      `rules="$(gh api "repos/$GITHUB_REPOSITORY/environments/release" --jq '[.protection_rules[].type] | join(",")')"`,
+      `echo "release environment protection rules: $rules"`,
+      `case ",$rules," in`,
+      `  *,required_reviewers,*) echo "Publishing ${version}" ;;`,
+      `  *) echo "The release environment must require reviewers."; exit 1 ;;`,
+      `esac`,
+    ],
+  }),
+});
+
+// The publish jobs skip whatever was already published so a failed one can
+// be re-run.
+
+// === publish-github-release job ===
+
+const publishGitHubReleaseJob = job("publish-github-release", {
+  name: "GitHub release publish",
+  needs: [prepareJob, approveJob],
+  runsOn: "ubuntu-latest",
+  timeoutMinutes: 5,
+  // contents: publishing the draft release, which creates the tag
+  permissions: { contents: "write" },
+  steps: step({
+    name: "Publish GitHub release",
+    env: { GH_TOKEN: expr("secrets.GITHUB_TOKEN"), VERSION: version },
+    run: [
+      `is_draft="$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"`,
+      `if [ "$is_draft" = "true" ]; then`,
+      `  gh release edit "$VERSION" --repo "$GITHUB_REPOSITORY" --draft=false`,
+      `else`,
+      `  echo "Already published."`,
+      `fi`,
+    ],
+  }),
+});
+
+// === publish-cargo job ===
+
+const publishCargoJob = job("publish-cargo", {
+  name: "cargo publish",
+  needs: [prepareJob, approveJob],
+  runsOn: "ubuntu-latest",
+  timeoutMinutes: 30,
+  // id-token: crates.io trusted publishing
+  permissions: { contents: "read", "id-token": "write" },
+  steps: step(
+    checkoutRelease,
+    { uses: "dsherret/rust-toolchain-file@v1" },
+    { uses: "rust-lang/crates-io-auth-action@v1", id: "auth" },
+    {
+      name: "Cargo publish",
+      env: { CARGO_REGISTRY_TOKEN: expr("steps.auth.outputs.token") },
+      run: [
+        "cd crates/dprint",
+        `if ! output="$(cargo publish --locked 2>&1)"; then`,
+        `  echo "$output"`,
+        `  echo "$output" | grep -q "already exists" || exit 1`,
+        `  echo "Already published."`,
+        `else`,
+        `  echo "$output"`,
+        `fi`,
+      ],
+    },
+  ),
+});
+
 // === publish-npm job ===
 
 const publishNpmJob = job("publish-npm", {
   name: "npm publish",
-  needs: [buildNpmJob, testNpmJob],
-  if: "!(inputs.dry_run || false)",
+  needs: [prepareJob, buildNpmJob, approveJob],
   runsOn: "ubuntu-latest",
   timeoutMinutes: 15,
   // id-token: npm trusted publishing
   permissions: { contents: "read", "id-token": "write" },
   steps: step(
-    { name: "Checkout", uses: "actions/checkout@v7", with: { "persist-credentials": false } },
+    checkoutRelease,
     { uses: "denoland/setup-deno@v2" },
     { name: "Install Node", uses: "actions/setup-node@v7", with: { "node-version": "24.x", "registry-url": "https://registry.npmjs.org" } },
     npmDist.download({ dirPath: "deployment/npm" }),
     { name: "Extract npm dist", run: "tar xf deployment/npm/dist.tar -C deployment/npm" },
-    { name: "Publish to npm", run: `deno run -A deployment/npm/build.ts ${expr("inputs.version || ''")} --publish-only` },
+    { name: "Publish to npm", run: "deno run -A deployment/npm/build.ts --publish-only" },
   ),
 });
 
 // === generate ===
 
 workflow({
-  name: "Package Publish",
+  name: "Release",
   on: {
-    release: { types: ["published"] },
     workflow_dispatch: {
       inputs: {
-        version: {
-          description: "Version",
-          type: "string",
-        },
-        dry_run: {
-          description: "Dry run (build and test npm, but skip publishing)",
-          type: "boolean",
-          default: true,
+        releaseKind: {
+          description: "Kind of release",
+          default: "minor",
+          type: "choice",
+          options: ["patch", "minor"],
+          required: true,
         },
       },
     },
   },
   permissions: {},
+  // one release at a time. Not cancelled so a release waiting for approval
+  // isn't replaced by a new run.
+  concurrency: { group: "release", cancelInProgress: false },
   jobs: [
-    publishCargoJob,
+    prepareJob,
+    ciJob,
+    verifyCargoJob,
     buildNpmJob,
     testNpmJob,
+    approveJob,
+    publishGitHubReleaseJob,
+    publishCargoJob,
     publishNpmJob,
   ],
 }).writeOrLint({

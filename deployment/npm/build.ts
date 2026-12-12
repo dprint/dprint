@@ -13,6 +13,9 @@ interface Package {
 
 const args = parseArgs(Deno.args, {
   boolean: ["publish", "publish-only"],
+  // a directory with the release zips to use instead of downloading them from
+  // the GitHub release, which doesn't exist until the release is published
+  string: ["zips-dir"],
 });
 const packages: Package[] = [{
   zipFileName: "dprint-x86_64-pc-windows-msvc.zip",
@@ -175,8 +178,13 @@ if (!args["publish-only"]) {
       await $`mkdir -p ${pkgDir}`;
 
       // download and extract the zip file
-      const zipUrl = `https://github.com/dprint/dprint/releases/download/${version}/${pkg.zipFileName}`;
-      await $.request(zipUrl).showProgress().pipeToPath(zipPath);
+      const zipsDir = args["zips-dir"];
+      if (zipsDir != null) {
+        $.path(zipsDir).resolve().join(pkg.zipFileName).copyFileSync(zipPath);
+      } else {
+        const zipUrl = `https://github.com/dprint/dprint/releases/download/${version}/${pkg.zipFileName}`;
+        await $.request(zipUrl).showProgress().pipeToPath(zipPath);
+      }
       await decompress(zipPath.toString(), pkgDir.toString());
       zipPath.removeSync();
 
@@ -271,7 +279,11 @@ if (args.publish || args["publish-only"]) {
   }
 
   $.logStep(`Publishing dprint...`);
-  await $`cd ${dprintDir} && npm publish --provenance --access public`;
+  if (await checkPackagePublished("dprint")) {
+    $.logLight("  Already published.");
+  } else {
+    await $`cd ${dprintDir} && npm publish --provenance --access public`;
+  }
 }
 
 async function sha256Hex(filePath: string) {
