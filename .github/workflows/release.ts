@@ -1,6 +1,11 @@
 #!/usr/bin/env -S deno run -A
 import { expr, job, step, workflow } from "jsr:@david/gagen@0.6.0";
 
+// Starts a release. Pushes the version bump commit to main without tagging it,
+// then starts the "Release build and publish" workflow (publish.ts) on main.
+// That's a separate run so its commit is the bump commit, which is what the
+// build provenance and npm provenance name. It verifies everything and then
+// waits for approval before tagging and publishing.
 workflow({
   name: "Release",
   on: {
@@ -16,27 +21,36 @@ workflow({
       },
     },
   },
-  // everything runs with the bot's PAT, so the workflow token needs nothing
   permissions: {},
+  // so two runs started at once don't both bump the version
+  concurrency: { group: "release-start", cancelInProgress: false },
   jobs: [
-    job("rust", {
-      name: "release",
+    job("start", {
+      name: "start release",
+      if: "github.repository == 'dprint/dprint' && github.ref == 'refs/heads/main'",
       runsOn: "ubuntu-latest",
-      timeoutMinutes: 30,
+      timeoutMinutes: 15,
+      // actions: starting the build and publish workflow. The push uses the
+      // bot's PAT.
+      permissions: { actions: "write" },
       steps: step(
-        { name: "Clone repository", uses: "actions/checkout@v7", with: { token: expr("secrets.GH_DPRINTBOT_PAT") } },
+        { name: "Clone repository", uses: "actions/checkout@v7", with: { ref: "main", token: expr("secrets.GH_DPRINTBOT_PAT") } },
         { uses: "denoland/setup-deno@v2" },
         { uses: "dsherret/rust-toolchain-file@v1" },
         {
-          name: "Bump version and tag",
-          env: {
-            GITHUB_TOKEN: expr("secrets.GH_DPRINTBOT_PAT"),
-            GH_WORKFLOW_ACTOR: expr("github.actor"),
-          },
+          name: "Bump version",
           run: [
             `git config user.email "${expr("github.actor")}@users.noreply.github.com"`,
             `git config user.name "${expr("github.actor")}"`,
-            `deno run -A jsr:@dprint/automation@0.10.2/tasks/publish-release --${expr("github.event.inputs.releaseKind")} ./crates/dprint/Cargo.toml`,
+            `./.github/scripts/release_prepare.ts ${expr("inputs.releaseKind")}`,
+          ],
+        },
+        {
+          name: "Start build and publish",
+          env: { GH_TOKEN: expr("secrets.GITHUB_TOKEN") },
+          run: [
+            `gh workflow run publish.generated.yml --repo "$GITHUB_REPOSITORY" --ref main`,
+            `echo "Started: https://github.com/$GITHUB_REPOSITORY/actions/workflows/publish.generated.yml"`,
           ],
         },
       ),

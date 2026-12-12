@@ -16,7 +16,7 @@ interface ProfileData {
   target: string;
   /**
    * Also run for pull requests. Every other target only runs on main, for
-   * tags, and for pull requests with the full CI label.
+   * releases, and for pull requests with the full CI label.
    */
   pr?: boolean;
   runTests?: boolean;
@@ -167,8 +167,14 @@ const profiles = profileDataItems.map(profile => {
   };
 });
 
-const isTag = conditions.isTag();
-const isNotTag = isTag.not();
+// set when the release workflow (publish.ts) calls this workflow to build and
+// test the release commit before anything is tagged or published
+const isRelease = expr("inputs.release").equals(true);
+const isNotRelease = isRelease.not();
+// the commit to build, which for a release is the version bump commit pushed
+// after the release workflow started. Empty otherwise, which checks out the
+// commit that triggered the run.
+const checkoutRef = expr("inputs.ref");
 // adding this label to a PR runs everything that runs on main
 const fullCiLabel = "ci:full";
 const isFullCi = conditions.isPr().not().or(conditions.hasPrLabel(fullCiLabel));
@@ -202,7 +208,6 @@ const buildJobMatrix = {
 };
 
 const runTests = matrix.run_tests.equals("true");
-const runDebugTests = runTests.and(isNotTag);
 const isCross = matrix.cross.equals("true");
 const isMuslImage = matrix.musl_image.notEquals("");
 const isZigbuild = matrix.zigbuild_glibc.notEquals("");
@@ -210,7 +215,11 @@ const isLinuxGnu = matrix.target.equals("x86_64-unknown-linux-gnu");
 
 // === build job ===
 
-const checkout = step({ name: "Checkout", uses: "actions/checkout@v7", with: { "persist-credentials": false } });
+const checkout = step({
+  name: "Checkout",
+  uses: "actions/checkout@v7",
+  with: { ref: checkoutRef, "persist-credentials": false },
+});
 const setupDeno = step({
   uses: "denoland/setup-deno@v2",
   with: {
@@ -276,7 +285,7 @@ const setupRust = step({
   run: "cargo install cargo-zigbuild --locked --version 0.23.0",
 }).dependsOn(checkout).comesAfter(setupDeno);
 
-const lint = step.if(isLinuxGnu.and(isNotTag))(
+const lint = step.if(isLinuxGnu)(
   step({
     name: "Clippy",
     run: "cargo clippy",
@@ -333,7 +342,9 @@ function glibcCheckRun(profileDir: "debug" | "release"): string[] {
 // their debug build from the test build instead (see `testBuildRun`), since a
 // `-p dprint` build resolves different features than the tests do and so
 // none of it would be reused.
-const buildDebug = step.if(isNotTag).dependsOn(setupRust)({
+// Skipped for releases since only the release build is published, and the
+// cross tests build what they need themselves.
+const buildDebug = step.if(isNotRelease).dependsOn(setupRust)({
   name: "Build (Debug)",
   if: runTests.not().and(isCross.not()).and(isMuslImage.not()),
   env: aarch64LinkerEnv,
@@ -359,16 +370,16 @@ function testBuildRun(): string {
   return `${matrix.cargo} build --locked --target ${matrix.cargo_target} --all-features --lib --bins --tests`;
 }
 
-// Skipped on tags because the release workflow tags the version bump commit
-// it pushes to main, so that commit was already tested by the main build.
-const tests = step.if(runDebugTests).dependsOn(setupRust)(
+// Also run for releases so nothing is tagged or published before the release
+// commit passes them.
+const tests = step.if(runTests).dependsOn(setupRust)(
   step({
     name: "Build tests (Debug)",
     run: testBuildRun(),
   }),
   step({
     // check the debug build too so PRs exercise the release toolchain
-    // (the release build only runs on tags)
+    // (the release build only runs for releases)
     name: "Check glibc requirement (Debug)",
     if: isZigbuild,
     run: glibcCheckRun("debug"),
@@ -407,7 +418,7 @@ const buildRelease = step({
 // tests can't spawn binaries for the target.
 const crossTests = step({
   name: "Test wasm plugins (cross)",
-  if: matrix.cross_test.equals("true").and(isNotTag),
+  if: matrix.cross_test.equals("true"),
   run: `cross test -p dprint --locked --target ${matrix.target} -- should_format_single_file should_handle_wasm_plugin_erroring`,
 }).dependsOn(buildDebug);
 
@@ -426,7 +437,7 @@ const buildZigbuildRelease = step({
 const createInstaller = step.dependsOn(buildRelease)({
   name: "Create installer (Windows x86_64)",
   uses: "joncloud/makensis-action@v2.0",
-  if: matrix.target.equals("x86_64-pc-windows-msvc").and(isTag),
+  if: matrix.target.equals("x86_64-pc-windows-msvc").and(isRelease),
   with: { "script-file": `${expr("github.workspace")}/deployment/installer/dprint-installer.nsi` },
 });
 
@@ -493,7 +504,7 @@ const uploadArtifacts = step(...profiles.map((profile) => {
   }
   return step.dependsOn(preReleaseStep)({
     name: `Upload artifacts (${profile.target})`,
-    if: matrix.target.equals(profile.target).and(isTag),
+    if: matrix.target.equals(profile.target).and(isRelease),
     uses: "actions/upload-artifact@v7",
     with: {
       name: profile.artifactsName,
@@ -502,7 +513,7 @@ const uploadArtifacts = step(...profiles.map((profile) => {
   });
 }));
 
-const installerTests = step.if(runDebugTests)(
+const installerTests = step.if(runTests)(
   {
     name: "Test shell installer",
     run: [
@@ -542,7 +553,8 @@ const installerTests = step.if(runDebugTests)(
 const buildJob = job("build", {
   name: matrix.target,
   runsOn: matrix.os,
-  timeoutMinutes: 35,
+  // releases run the tests and then the release build
+  timeoutMinutes: 60,
   strategy: { matrix: buildJobMatrix },
   defaults: { run: { shell: "bash" } },
   permissions: {
@@ -580,7 +592,7 @@ const testKnownPluginsJob = job("test_known_plugins", {
   name: "test_known_plugins",
   runsOn: "ubuntu-latest",
   timeoutMinutes: 35,
-  if: isFullCi.and(isNotTag),
+  if: isFullCi.and(isNotRelease),
   permissions: {
     contents: "read",
   },
@@ -640,7 +652,7 @@ const packslipJob = job("packslip", {
   runsOn: "ubuntu-latest",
   timeoutMinutes: 15,
   needs: [buildJob],
-  if: isTag,
+  if: isRelease,
   permissions: {
     contents: "read",
     // signing with the workflow's identity
@@ -668,7 +680,7 @@ const packslipJob = job("packslip", {
 // === draft_release job ===
 
 // Builds the "## Changes" list from the commits between the previous release
-// tag and the tag being released. chore/refactor commits and the version bump
+// tag and the commit being released. chore/refactor commits and the version bump
 // commit itself are noise in release notes, so they're filtered out.
 const changelog = step({
   name: "Generate changelog",
@@ -700,7 +712,7 @@ const draftReleaseJob = job("draft_release", {
   runsOn: "ubuntu-latest",
   timeoutMinutes: 35,
   needs: [buildJob, packslipJob],
-  if: isTag,
+  if: isRelease,
   // contents: drafting the release. id-token + attestations: signing the
   // build provenance attestation. artifact-metadata: creating the artifact
   // storage record, which actions/attest documents as required.
@@ -717,7 +729,7 @@ const draftReleaseJob = job("draft_release", {
     step({
       name: "Clone repository",
       uses: "actions/checkout@v7",
-      with: { "fetch-depth": 0, "persist-credentials": false },
+      with: { ref: checkoutRef, "fetch-depth": 0, "persist-credentials": false },
     }),
     changelog,
     step({
@@ -757,12 +769,31 @@ const draftReleaseJob = job("draft_release", {
       },
     }),
     step({
+      // a draft left over from an earlier attempt at releasing this version
+      // would otherwise stick around next to the new one
+      name: "Delete previous draft release",
+      env: {
+        GH_TOKEN: expr("secrets.GITHUB_TOKEN"),
+        VERSION: expr("inputs.version"),
+      },
+      run: [
+        `is_draft="$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)"`,
+        `if [ "$is_draft" = "true" ]; then`,
+        `  gh release delete "$VERSION" --repo "$GITHUB_REPOSITORY" --yes`,
+        `fi`,
+      ],
+    }),
+    step({
       name: "Draft release",
       uses: "softprops/action-gh-release@v2",
       env: {
         GITHUB_TOKEN: expr("secrets.GITHUB_TOKEN"),
       },
       with: {
+        // the tag doesn't exist yet. Publishing the draft at the end of the
+        // release workflow creates it on this commit.
+        tag_name: expr("inputs.version"),
+        target_commitish: expr("inputs.ref"),
         files: [
           ...profiles.map(profile => {
             const output = [
@@ -829,8 +860,8 @@ ${
 // === generate ===
 
 // Changes to only these don't affect the build, so they don't run CI (the
-// website workflow checks their formatting). GitHub doesn't evaluate path
-// filters for tags, so a release always runs everything.
+// website workflow checks their formatting). Releases call this workflow
+// directly, which doesn't apply path filters, so they always run everything.
 const paths = [
   "**",
   "!website/**",
@@ -850,7 +881,19 @@ workflow({
       types: ["opened", "synchronize", "reopened", "labeled"],
       paths,
     },
-    push: { branches: ["main"], tags: ["*"], paths },
+    push: { branches: ["main"], paths },
+    // called by the release workflow (publish.ts)
+    workflow_call: {
+      inputs: {
+        release: {
+          type: "boolean",
+          description: "Build the release artifacts and draft the GitHub release",
+          default: false,
+        },
+        ref: { type: "string", description: "Commit to build", default: "" },
+        version: { type: "string", description: "Version being released", default: "" },
+      },
+    },
   },
   permissions: {},
   concurrency: {
