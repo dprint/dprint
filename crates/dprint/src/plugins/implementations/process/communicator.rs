@@ -12,16 +12,18 @@ use dprint_core::plugins::FormatError;
 use dprint_core::plugins::FormatResult;
 use dprint_core::plugins::process::ProcessPluginCommunicator;
 use dprint_core::plugins::process::ProcessPluginCommunicatorFormatRequest;
+use dprint_core::plugins::process::ProcessPluginCommunicatorOptions;
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::rc::Rc;
+
+use super::ProcessPluginCommand;
 
 struct ProcessRestartInfo<TEnvironment: Environment> {
   environment: TEnvironment,
   plugin_name: String,
-  executable_file_path: PathBuf,
+  command: ProcessPluginCommand,
 }
 
 struct InnerState {
@@ -36,11 +38,11 @@ pub struct InitializedProcessPluginCommunicator<TEnvironment: Environment> {
 }
 
 impl<TEnvironment: Environment> InitializedProcessPluginCommunicator<TEnvironment> {
-  pub async fn new(plugin_name: String, executable_file_path: PathBuf, environment: TEnvironment) -> Result<Self, FormatError> {
+  pub async fn new(plugin_name: String, command: ProcessPluginCommand, environment: TEnvironment) -> Result<Self, FormatError> {
     let restart_info = ProcessRestartInfo {
       environment,
       plugin_name,
-      executable_file_path,
+      command,
     };
     let communicator = create_new_communicator(&restart_info).await?;
     let initialized_communicator = Self {
@@ -75,9 +77,13 @@ impl<TEnvironment: Environment> InitializedProcessPluginCommunicator<TEnvironmen
     // the builder sets up the default (0.1.0) test process plugin
     let test_plugin_file_path = get_test_safe_executable_path("0.1.0", plugin_file_path, &environment);
 
-    Self::new("test-process-plugin".to_string(), test_plugin_file_path, environment.clone())
-      .await
-      .unwrap()
+    Self::new(
+      "test-process-plugin".to_string(),
+      ProcessPluginCommand::executable(test_plugin_file_path),
+      environment.clone(),
+    )
+    .await
+    .unwrap()
   }
 
   pub async fn shutdown(&self) {
@@ -169,11 +175,18 @@ async fn create_new_communicator<TEnvironment: Environment>(restart_info: &Proce
   // ensure it's initialized each time
   let plugin_name = restart_info.plugin_name.to_string();
   let environment = restart_info.environment.clone();
-  let communicator = ProcessPluginCommunicator::new(&restart_info.executable_file_path, move |error_message| {
-    // consider messages from process plugins as warnings
-    if environment.log_level().is_warn() {
-      environment.log_stderr_with_context(LogLevel::Warn, &error_message, &plugin_name);
-    }
+  let command = &restart_info.command;
+  let communicator = ProcessPluginCommunicator::new_with_args(ProcessPluginCommunicatorOptions {
+    executable_file_path: &command.executable_file_path,
+    args: &command.args,
+    current_dir: command.current_dir.as_deref(),
+    is_init: false,
+    on_std_err: move |error_message| {
+      // consider messages from process plugins as warnings
+      if environment.log_level().is_warn() {
+        environment.log_stderr_with_context(LogLevel::Warn, &error_message, &plugin_name);
+      }
+    },
   })
   .await?;
   Ok(communicator)
@@ -181,6 +194,7 @@ async fn create_new_communicator<TEnvironment: Environment>(restart_info: &Proce
 
 #[cfg(test)]
 mod test {
+  use std::path::PathBuf;
   use std::rc::Rc;
   use std::sync::Arc;
   use std::time::Duration;

@@ -166,6 +166,9 @@ pub struct PluginCacheItem {
   /// Whether this process set the plugin up (downloaded, compiled, or
   /// extracted it) instead of it already being in the cache.
   pub was_set_up: bool,
+  /// The command in a process plugin's manifest file to run instead of its
+  /// executable, whose `./` items are in the directory at `file_path`.
+  pub process_command: Option<Vec<String>>,
 }
 
 /// What [`PluginCache::resolve_npm_for_add`] resolved: the plugin kind, the
@@ -1195,6 +1198,7 @@ where
       created_time: self.environment.get_time_secs(),
       info: setup_result.plugin_info.clone(),
       executable_sub_path: setup_result.executable_sub_path,
+      process_command: setup_result.process_command.clone(),
       npm_executable_sub_path,
       npm_executable_checksum,
       node_modules_executable_path,
@@ -1210,6 +1214,7 @@ where
       info: setup_result.plugin_info,
       plugin_kind,
       was_set_up: true,
+      process_command: setup_result.process_command,
     })
   }
 
@@ -1229,6 +1234,7 @@ where
       // a hit may be for an entry set up earlier in this process (ex. by
       // `dprint add` warming the cache)
       was_set_up: self.set_up_hashes.lock().contains(hash),
+      process_command: meta.process_command,
     })
   }
 
@@ -1653,6 +1659,7 @@ mod test {
         allow_plugin_override_config: None,
       },
       executable_sub_path: None,
+      process_command: None,
       npm_executable_sub_path: None,
       npm_executable_checksum: None,
       node_modules_executable_path: None,

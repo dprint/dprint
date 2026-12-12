@@ -417,3 +417,27 @@ Response: Format Text Response or Error response
 See https://github.com/dprint/automation#creating-a-process-plugin-file
 
 Process plugins must be referenced with a checksum in the configuration file (ex. `https://example.com/plugin.json@<sha256-checksum>`).
+
+#### Platform-independent plugins
+
+A plugin that runs the same way on every platform (ex. a script run by an interpreter that's already installed) can provide a single `any` entry instead of one for each platform. It's used when no other entry matches the current platform, including dprint's fallbacks (ex. the x86_64 entry on aarch64).
+
+By default, dprint runs the executable with the plugin's name in the zip file (`<name>` or `<name>.exe` on Windows). To run something else, provide a `command`:
+
+```json
+{
+  "schemaVersion": 2,
+  "kind": "process",
+  "name": "my-plugin",
+  "version": "0.1.0",
+  "any": {
+    "reference": "https://example.com/my-plugin-0.1.0.zip",
+    "checksum": "<sha256-checksum>",
+    "command": ["node", "./main.mjs"]
+  }
+}
+```
+
+The first item in the command is the executable to run and the rest are its arguments, which go before the arguments dprint provides (ex. `--parent-pid <pid>`). Items that start with `./` are paths in the extracted zip file, which must exist and can't be outside of it. The executable is either one of those or a name that's looked up on the path (ex. `node`). On Windows, that needs to be an `.exe` (ex. `node` works, but not `npx`, which is `npx.cmd`). A `command` may be provided in any entry, but only for a zip file.
+
+The plugin is started in the directory of the extracted zip file rather than where dprint runs, so relative paths in the arguments are in the zip file (ex. `["node", "dist/main.mjs"]`) and what it runs doesn't depend on the files where dprint runs (ex. an interpreter's configuration file). The file paths it gets are usually absolute, but may be relative to where dprint runs (ex. `dprint fmt --stdin file.ts`), so don't read files with them unless absolute. Note that an executable on the path, like an interpreter, isn't covered by the checksums of the plugin.

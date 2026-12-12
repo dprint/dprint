@@ -1,6 +1,7 @@
 use dprint_core::plugins::FormatError;
 use dprint_core::plugins::error_to_string;
 use dprint_core::plugins::process::ProcessPluginCommunicator;
+use dprint_core::plugins::process::ProcessPluginCommunicatorOptions;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -60,6 +61,12 @@ pub enum SetupProcessPluginError {
   Communicator(#[from] FormatError),
   #[error("Plugin zip file did not contain required executable at: {}", .0.display())]
   MissingExecutable(PathBuf),
+  #[error("Plugin zip file did not contain the file at {} that's in the command of the process plugin's manifest file.", .0.display())]
+  MissingCommandFile(PathBuf),
+  #[error("The command in the process plugin's manifest file for '{reference}' was empty. It must start with the executable to run.")]
+  EmptyCommand { reference: String },
+  #[error("Invalid item '{item}' in the command of the process plugin's manifest file for '{reference}'. {reason}")]
+  InvalidCommandItem { reference: String, item: String, reason: &'static str },
   #[error(
     "Invalid checksum found within process plugin's manifest file for '{reference}'. This is likely a bug in the process plugin. Please report it.\n\n{err}"
   )]
@@ -78,8 +85,80 @@ impl SetupProcessPluginError {
       | Self::Io(_)
       | Self::Communicator(_)
       | Self::MissingExecutable(_)
+      | Self::MissingCommandFile(_)
+      | Self::EmptyCommand { .. }
+      | Self::InvalidCommandItem { .. }
       | Self::InvalidChecksum { .. }
       | Self::MissingChecksum { .. } => None,
+    }
+  }
+}
+
+/// How to start a process plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessPluginCommand {
+  pub executable_file_path: PathBuf,
+  /// Arguments that go before the ones dprint provides to the process plugin.
+  pub args: Vec<String>,
+  /// The working directory to start it in, which is otherwise dprint's.
+  pub current_dir: Option<PathBuf>,
+}
+
+impl ProcessPluginCommand {
+  /// Runs the plugin's own executable.
+  pub fn executable(executable_file_path: PathBuf) -> Self {
+    Self {
+      executable_file_path,
+      args: Vec::new(),
+      current_dir: None,
+    }
+  }
+
+  /// Resolves the `command` of a process plugin's manifest file, where the
+  /// items that start with `./` are paths in the plugin's directory and the
+  /// executable is otherwise looked up on the path (ex. `node`).
+  ///
+  /// It's started in the plugin's directory so that what it runs doesn't
+  /// depend on the files where dprint runs (ex. an interpreter's
+  /// configuration file or a relative path in an argument), which a user
+  /// approving the plugin doesn't approve.
+  pub fn from_manifest_command(plugin_dir: &Path, command: &[String]) -> Self {
+    let resolve = |item: &String| match item.strip_prefix("./") {
+      Some(sub_path) => plugin_dir.join(sub_path).to_string_lossy().into_owned(),
+      None => item.clone(),
+    };
+    let mut items = command.iter().map(resolve);
+    Self {
+      executable_file_path: PathBuf::from(items.next().unwrap_or_default()),
+      args: items.collect(),
+      current_dir: Some(plugin_dir.to_path_buf()),
+    }
+  }
+
+  /// Gets a command that also works in the tests (see `get_test_safe_executable_path`).
+  pub fn into_test_safe(self, version: &str, environment: &impl Environment) -> Self {
+    if environment.is_real() {
+      return self;
+    }
+    // an executable that's looked up on the path is already a real one
+    let is_on_path = self.executable_file_path.parent().is_none_or(|parent| parent.as_os_str().is_empty());
+    let executable_file_path = if is_on_path {
+      self.executable_file_path
+    } else {
+      // absolute because a relative path may be resolved in the working directory it's started in
+      std::path::absolute(super::get_test_safe_executable_path(version, self.executable_file_path, environment)).unwrap()
+    };
+    // the plugin's directory is in memory, so it's started in a real one
+    let current_dir = self.current_dir.map(|_| {
+      let dir = PathBuf::from("temp");
+      #[allow(clippy::disallowed_methods)]
+      let _ = std::fs::create_dir(&dir);
+      std::path::absolute(dir).unwrap()
+    });
+    Self {
+      executable_file_path,
+      args: self.args,
+      current_dir,
     }
   }
 }
@@ -109,19 +188,19 @@ pub async fn setup_process_plugin<TEnvironment: Environment>(
 ) -> Result<SetupPluginResult, SetupProcessPluginError> {
   let environment = downloader.environment();
   if let Some(executable) = pre_resolved_executable {
-    return start_communicator_and_collect_info(executable.executable_path, None, executable.version, executable.name, environment).await;
+    let command = ProcessPluginCommand::executable(executable.executable_path.clone());
+    let plugin_info = start_communicator_and_collect_info(command, &executable.version, executable.name, environment).await?;
+    return Ok(SetupPluginResult {
+      plugin_info,
+      file_path: executable.executable_path,
+      executable_sub_path: None,
+      process_command: None,
+    });
   }
 
   let plugin_zip_bytes = get_plugin_zip_bytes(url_or_file_path, plugin_file_bytes, allows_unpinned_local_files, downloader).await?;
 
-  let result = setup_from_zip(
-    dest_dir_path,
-    plugin_zip_bytes.name,
-    plugin_zip_bytes.version,
-    &plugin_zip_bytes.zip_bytes,
-    environment,
-  )
-  .await;
+  let result = setup_from_zip(dest_dir_path, plugin_zip_bytes, environment).await;
 
   match result {
     Ok(result) => Ok(result),
@@ -136,26 +215,43 @@ pub async fn setup_process_plugin<TEnvironment: Environment>(
 
 async fn setup_from_zip<TEnvironment: Environment>(
   plugin_cache_dir_path: &Path,
-  plugin_name: String,
-  plugin_version: String,
-  zip_bytes: &[u8],
+  plugin_zip_bytes: ProcessPluginZipBytes,
   environment: &TEnvironment,
 ) -> Result<SetupPluginResult, SetupProcessPluginError> {
+  let ProcessPluginZipBytes {
+    name: plugin_name,
+    version: plugin_version,
+    zip_bytes,
+    command: manifest_command,
+  } = plugin_zip_bytes;
   // stage the extract in a sibling temp dir so a crash mid-extract can't
   // leave the destination half-populated for a future run to mistake as
   // "already set up". Caller's fs_lock prevents a competing setup against
   // the same source.
   let temp_dir = get_atomic_path(environment, plugin_cache_dir_path);
   environment.mk_dir_all(&temp_dir)?;
-  if let Err(err) = extract_zip(&format!("Extracting zip for {}", plugin_name), zip_bytes, &temp_dir, environment) {
+  if let Err(err) = extract_zip(&format!("Extracting zip for {}", plugin_name), &zip_bytes, &temp_dir, environment) {
     environment.try_remove_dir_all(&temp_dir);
     return Err(err.into());
   }
-  let executable_sub_path = get_plugin_executable_file_name(&plugin_name);
-  let temp_executable = temp_dir.join(&executable_sub_path);
-  if !environment.path_exists(&temp_executable) {
+  // a command runs what it says instead of the plugin's own executable
+  let executable_sub_path = match &manifest_command {
+    Some(_) => None,
+    None => Some(get_plugin_executable_file_name(&plugin_name)),
+  };
+  let missing_file_err = match (&manifest_command, &executable_sub_path) {
+    (Some(command), _) => get_command_plugin_files(command)
+      .map(|sub_path| temp_dir.join(sub_path))
+      .find(|path| !environment.path_exists(path))
+      .map(SetupProcessPluginError::MissingCommandFile),
+    (None, Some(executable_sub_path)) => Some(temp_dir.join(executable_sub_path))
+      .filter(|path| !environment.path_exists(path))
+      .map(SetupProcessPluginError::MissingExecutable),
+    (None, None) => None,
+  };
+  if let Some(err) = missing_file_err {
     environment.try_remove_dir_all(&temp_dir);
-    return Err(SetupProcessPluginError::MissingExecutable(temp_executable));
+    return Err(err);
   }
   // remove any existing directory before moving the staged extract into place.
   // surface a removal failure directly — otherwise the rename below fails with
@@ -169,36 +265,47 @@ async fn setup_from_zip<TEnvironment: Environment>(
     return Err(err.into());
   }
 
-  let plugin_executable_file_path = plugin_cache_dir_path.join(&executable_sub_path);
-  start_communicator_and_collect_info(plugin_executable_file_path, Some(executable_sub_path), plugin_version, plugin_name, environment).await
+  // the file path of a plugin with a command is its directory, which is what's checked to still exist
+  let file_path = plugin_cache_dir_path.join(executable_sub_path.as_deref().unwrap_or_default());
+  let command = match &manifest_command {
+    Some(command) => ProcessPluginCommand::from_manifest_command(plugin_cache_dir_path, command),
+    None => ProcessPluginCommand::executable(file_path.clone()),
+  };
+  let plugin_info = start_communicator_and_collect_info(command, &plugin_version, plugin_name, environment).await?;
+  Ok(SetupPluginResult {
+    plugin_info,
+    file_path,
+    executable_sub_path,
+    process_command: manifest_command,
+  })
 }
 
 async fn start_communicator_and_collect_info<TEnvironment: Environment>(
-  plugin_executable_file_path: PathBuf,
-  executable_sub_path: Option<String>,
-  plugin_version: String,
+  command: ProcessPluginCommand,
+  plugin_version: &str,
   plugin_name: String,
   environment: &TEnvironment,
-) -> Result<SetupPluginResult, SetupProcessPluginError> {
-  let executable_path = super::get_test_safe_executable_path(&plugin_version, plugin_executable_file_path.clone(), environment);
-  let communicator = ProcessPluginCommunicator::new_with_init(&executable_path, {
-    let environment = environment.clone();
-    move |error_message| {
-      // consider messages from process plugins as warnings
-      if environment.log_level().is_warn() {
-        environment.log_stderr_with_context(LogLevel::Warn, &error_message, &plugin_name);
+) -> Result<crate::plugins::ReceivedPluginInfo, SetupProcessPluginError> {
+  let command = command.into_test_safe(plugin_version, environment);
+  let communicator = ProcessPluginCommunicator::new_with_args(ProcessPluginCommunicatorOptions {
+    executable_file_path: &command.executable_file_path,
+    args: &command.args,
+    current_dir: command.current_dir.as_deref(),
+    is_init: true,
+    on_std_err: {
+      let environment = environment.clone();
+      move |error_message| {
+        // consider messages from process plugins as warnings
+        if environment.log_level().is_warn() {
+          environment.log_stderr_with_context(LogLevel::Warn, &error_message, &plugin_name);
+        }
       }
-    }
+    },
   })
   .await?;
   let plugin_info = communicator.plugin_info().await?;
   communicator.shutdown().await;
-
-  Ok(SetupPluginResult {
-    plugin_info,
-    file_path: plugin_executable_file_path,
-    executable_sub_path,
-  })
+  Ok(plugin_info)
 }
 
 /// The executable that a local process plugin manifest (plugin.json)
@@ -221,6 +328,10 @@ pub fn get_local_manifest_executable(manifest_source: &PathSource, manifest_byte
   }
   let plugin_file = parse_process_plugin_file(manifest_bytes).ok()?;
   let plugin_path = get_os_path(&plugin_file, environment).ok()?;
+  // a command is for what's in a zip file
+  if plugin_path.command.is_some() {
+    return None;
+  }
   let reference = resolve_url_or_file_path_to_path_source(&plugin_path.reference, &manifest_source.parent(), environment).ok()?;
   if !reference.is_local_executable() {
     return None;
@@ -303,6 +414,9 @@ pub struct ProcessPluginFile {
   pub windows_x64_64: Option<ProcessPluginPath>,
   #[serde(rename = "windows-aarch64")]
   pub windows_aarch64: Option<ProcessPluginPath>,
+  /// What's used when there isn't anything for the current platform (ex. a
+  /// zip file with a script that's run by an interpreter on the path).
+  pub any: Option<ProcessPluginPath>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -314,12 +428,19 @@ pub struct ProcessPluginPath {
   /// nothing is downloaded.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub checksum: Option<String>,
+  /// The executable and arguments to run instead of the plugin's executable
+  /// in the zip file (ex. `["node", "./main.mjs"]`). The items that start
+  /// with `./` are paths in the extracted zip file and the executable is
+  /// otherwise looked up on the path.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub command: Option<Vec<String>>,
 }
 
 struct ProcessPluginZipBytes {
   name: String,
   version: String,
   zip_bytes: Vec<u8>,
+  command: Option<Vec<String>>,
 }
 
 async fn get_plugin_zip_bytes<TEnvironment: Environment>(
@@ -331,6 +452,9 @@ async fn get_plugin_zip_bytes<TEnvironment: Environment>(
   let environment = downloader.environment();
   let plugin_file = parse_process_plugin_file(plugin_file_bytes)?;
   let plugin_path = get_os_path(&plugin_file, environment)?;
+  if let Some(command) = &plugin_path.command {
+    validate_manifest_command(command, &plugin_path.reference)?;
+  }
   let plugin_zip_path = resolve_url_or_file_path_to_path_source(&plugin_path.reference, &url_or_file_path.parent(), environment)?;
   // IMPORTANT: Only the local file of a local manifest that the config file references
   // is trusted without a checksum, which is what the user put there, and not what a
@@ -351,6 +475,7 @@ async fn get_plugin_zip_bytes<TEnvironment: Environment>(
   }
 
   Ok(ProcessPluginZipBytes {
+    command: plugin_path.command.clone(),
     name: plugin_file.name,
     version: plugin_file.version,
     zip_bytes: plugin_zip_bytes,
@@ -418,10 +543,10 @@ pub fn get_os_path<'a>(plugin_file: &'a ProcessPluginFile, environment: &impl En
       "aarch64" => plugin_file.windows_aarch64.as_ref().or(plugin_file.windows_x64_64.as_ref()),
       _ => None,
     },
-    _ => return Err(GetOsPathError::UnsupportedOs(os)),
+    _ => return plugin_file.any.as_ref().ok_or(GetOsPathError::UnsupportedOs(os)),
   };
 
-  match path {
+  match path.or(plugin_file.any.as_ref()) {
     Some(path) => Ok(path),
     None => {
       log_debug!(environment, "Plugin File -- {:#?}", plugin_file);
@@ -494,6 +619,52 @@ fn get_linux_musl_path<'a>(plugin_file: &'a ProcessPluginFile, arch: &str) -> Op
     "powerpc64" => plugin_file.linux_powerpc64_musl.as_ref(),
     _ => None,
   }
+}
+
+/// Validates the `command` of a process plugin's manifest file, which may
+/// only run an executable on the path or files in the plugin's zip file.
+fn validate_manifest_command(command: &[String], reference: &str) -> Result<(), SetupProcessPluginError> {
+  let invalid_item = |item: &str, reason: &'static str| SetupProcessPluginError::InvalidCommandItem {
+    reference: reference.to_string(),
+    item: item.to_string(),
+    reason,
+  };
+  let Some(executable) = command.first() else {
+    return Err(SetupProcessPluginError::EmptyCommand {
+      reference: reference.to_string(),
+    });
+  };
+  // a relative path that doesn't start with `./` would depend on the working
+  // directory (platform specific for the executable) and an absolute one isn't in the zip file
+  if !executable.starts_with("./") && executable.contains(['/', '\\', ':']) {
+    return Err(invalid_item(
+      executable,
+      "The executable must be a name that's looked up on the path (ex. `node`) or a path in the zip file that starts with `./`.",
+    ));
+  }
+  for item in command {
+    if item.is_empty() {
+      return Err(invalid_item(item, "Items can't be empty."));
+    }
+    if let Some(sub_path) = item.strip_prefix("./")
+      && !is_path_in_dir(sub_path)
+    {
+      return Err(invalid_item(item, "A path that starts with `./` must be a file in the zip file."));
+    }
+  }
+  Ok(())
+}
+
+/// Gets whether a relative path stays in the directory it's relative to, which
+/// checks for both separators so it's the same on every platform.
+fn is_path_in_dir(sub_path: &str) -> bool {
+  !sub_path.is_empty() && !sub_path.contains(':') && !sub_path.starts_with(['/', '\\']) && sub_path.split(['/', '\\']).all(|segment| segment != "..")
+}
+
+/// Gets the paths of the files in the plugin's directory that are in a
+/// manifest's command (the items that start with `./`), relative to it.
+fn get_command_plugin_files(command: &[String]) -> impl Iterator<Item = &str> {
+  command.iter().filter_map(|item| item.strip_prefix("./"))
 }
 
 #[cfg(test)]
@@ -639,5 +810,141 @@ mod test {
     // it may still run (ex. it's statically linked), and otherwise the error
     // when starting it explains the missing dynamic loader
     assert_eq!(get_os_path(&plugin_file, &environment).unwrap().reference, "./glibc.zip");
+  }
+
+  #[test]
+  fn falls_back_to_any_build() {
+    let plugin_file = parse_process_plugin_file(
+      r#"{
+        "schemaVersion": 2,
+        "name": "test-plugin",
+        "version": "0.1.0",
+        "windows-x86_64": { "reference": "./windows.zip", "checksum": "a" },
+        "any": { "reference": "./any.zip", "checksum": "b", "command": ["node", "./main.mjs"] }
+      }"#
+        .as_bytes(),
+    )
+    .unwrap();
+    let environment = crate::environment::TestEnvironment::new();
+    for (os, arch, expected) in [
+      ("windows", "x86_64", "./windows.zip"),
+      // the x86_64 build is preferred over the one for any platform
+      ("windows", "aarch64", "./windows.zip"),
+      ("macos", "aarch64", "./any.zip"),
+      ("linux", "riscv64", "./any.zip"),
+      ("unknown-os", "x86_64", "./any.zip"),
+    ] {
+      environment.set_os(os);
+      environment.set_cpu_arch(arch);
+      let path = get_os_path(&plugin_file, &environment).unwrap();
+      assert_eq!(path.reference, expected, "{os} {arch}");
+    }
+    let path = get_os_path(&plugin_file, &environment).unwrap();
+    assert_eq!(path.command.as_deref(), Some(["node".to_string(), "./main.mjs".to_string()].as_slice()));
+
+    // still errors without one
+    let plugin_file = parse_process_plugin_file(r#"{ "schemaVersion": 2, "name": "test-plugin", "version": "0.1.0" }"#.as_bytes()).unwrap();
+    assert_eq!(
+      get_os_path(&plugin_file, &environment).err().unwrap().to_string(),
+      "Unsupported operating system: unknown-os"
+    );
+  }
+
+  #[test]
+  fn resolves_manifest_command() {
+    let plugin_dir = Path::new("/cache/plugins/abc");
+    let command = ProcessPluginCommand::from_manifest_command(plugin_dir, &["node".to_string(), "./dist/main.mjs".to_string(), "--flag".to_string()]);
+    assert_eq!(command.executable_file_path, PathBuf::from("node"));
+    // it's started in the plugin's directory rather than where dprint runs
+    assert_eq!(command.current_dir.as_deref(), Some(plugin_dir));
+    assert_eq!(
+      command.args,
+      vec![plugin_dir.join("dist/main.mjs").to_string_lossy().into_owned(), "--flag".to_string()]
+    );
+
+    let command = ProcessPluginCommand::from_manifest_command(plugin_dir, &["./run".to_string()]);
+    assert_eq!(command.executable_file_path, plugin_dir.join("run"));
+    assert!(command.args.is_empty());
+  }
+
+  fn get_invalid_command_item_cases() -> Vec<(serde_json::Value, &'static str, String)> {
+    let executable_reason = "The executable must be a name that's looked up on the path (ex. `node`) or a path in the zip file that starts with `./`.";
+    let path_reason = "A path that starts with `./` must be a file in the zip file.";
+    [
+      // relative to the working directory or absolute
+      (serde_json::json!(["dist/run"]), "dist/run", executable_reason),
+      (serde_json::json!([".\\run.exe"]), ".\\run.exe", executable_reason),
+      (serde_json::json!(["/usr/bin/node"]), "/usr/bin/node", executable_reason),
+      (serde_json::json!(["C:node"]), "C:node", executable_reason),
+      // outside the zip file
+      (serde_json::json!(["node", "./../other/main.mjs"]), "./../other/main.mjs", path_reason),
+      (serde_json::json!(["./a/..\\..\\run"]), "./a/..\\..\\run", path_reason),
+      (serde_json::json!(["node", ".//etc/main.mjs"]), ".//etc/main.mjs", path_reason),
+      (serde_json::json!(["node", "./C:/main.mjs"]), "./C:/main.mjs", path_reason),
+      (serde_json::json!(["node", "./"]), "./", path_reason),
+      (serde_json::json!(["node", ""]), "", "Items can't be empty."),
+    ]
+    .into_iter()
+    .map(|(command, item, reason)| {
+      (
+        command,
+        "Invalid item '",
+        format!("{item}' in the command of the process plugin's manifest file for './test-process-plugin.zip'. {reason}"),
+      )
+    })
+    .collect()
+  }
+
+  #[tokio::test]
+  async fn errors_for_invalid_command() {
+    let zip_checksum = &*crate::test_helpers::PROCESS_PLUGIN_ZIP_CHECKSUM;
+    // the staging directory's name is random, so only the start and end are compared
+    for (command, expected_start, expected_end) in [
+      (
+        serde_json::json!([]),
+        "The command in the process plugin's manifest file for './test-process-plugin.zip' was empty.",
+        " It must start with the executable to run.".to_string(),
+      ),
+      (
+        serde_json::json!(["node", "./missing.mjs"]),
+        "Plugin zip file did not contain the file at ",
+        format!(
+          "{}missing.mjs that's in the command of the process plugin's manifest file.",
+          std::path::MAIN_SEPARATOR
+        ),
+      ),
+    ]
+    .into_iter()
+    .chain(get_invalid_command_item_cases())
+    {
+      let environment = crate::environment::TestEnvironment::new();
+      environment.add_remote_file_bytes(
+        "https://plugins.dprint.dev/test-process-plugin.zip",
+        crate::test_helpers::PROCESS_PLUGIN_ZIP_BYTES.clone(),
+      );
+      let plugin_json = serde_json::json!({
+        "schemaVersion": 2,
+        "name": "test-process-plugin",
+        "version": "0.1.0",
+        "any": { "reference": "./test-process-plugin.zip", "checksum": zip_checksum, "command": command },
+      })
+      .to_string();
+      let err = setup_process_plugin(
+        &PathSource::new_remote_from_str("https://plugins.dprint.dev/test-process.json"),
+        plugin_json.as_bytes(),
+        None,
+        false,
+        Path::new("/dest"),
+        &Downloader::for_testing(&environment),
+      )
+      .await
+      .err()
+      .unwrap();
+      let err = err.to_string();
+      assert!(err.starts_with(expected_start) && err.ends_with(&expected_end), "{err}");
+      assert!(!environment.path_exists("/dest"));
+      // the progress of extracting the zip file
+      environment.take_stderr_messages();
+    }
   }
 }

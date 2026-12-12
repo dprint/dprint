@@ -26,7 +26,7 @@ pub enum WritePluginCacheMetaError {
 /// should invalidate existing entries. Folded into each entry's signature so a
 /// bump simply orphans old entries (they stay on disk until `clear-cache`)
 /// rather than busting the whole cache.
-const PLUGIN_CACHE_SCHEMA_VERSION: usize = 10;
+const PLUGIN_CACHE_SCHEMA_VERSION: usize = 11;
 
 /// Size + modification time of a local file, captured at setup. A cache hit
 /// requires every stamp to still match (cheap stat, no read/hash).
@@ -70,6 +70,13 @@ pub struct PluginCacheMeta {
   /// Executable path relative to the plugin's extract dir. Process plugins only.
   #[serde(skip_serializing_if = "Option::is_none", default)]
   pub executable_sub_path: Option<String>,
+  /// The command in the process plugin's manifest file to run instead of its
+  /// executable, whose `./` items are in the plugin's extract dir.
+  ///
+  /// The plugin can't run without it, so `PLUGIN_CACHE_SCHEMA_VERSION` was
+  /// raised for it (see above).
+  #[serde(skip_serializing_if = "Option::is_none", default)]
+  pub process_command: Option<Vec<String>>,
   /// Executable path relative to the npm cache dir. Only for process plugins
   /// whose executable is in a per-platform npm package, which is run in place
   /// instead of being extracted into the plugin's own directory.
@@ -241,6 +248,7 @@ mod test {
         allow_plugin_override_config: None,
       },
       executable_sub_path: None,
+      process_command: None,
       npm_executable_sub_path: None,
       npm_executable_checksum: None,
       node_modules_executable_path: None,

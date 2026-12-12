@@ -84,6 +84,9 @@ pub struct SetupPluginResult {
   /// without re-extracting. `None` for wasm plugins and for process plugins
   /// whose executable is run in place from the npm cache.
   pub executable_sub_path: Option<String>,
+  /// For process plugins, the command in the plugin's manifest file to run
+  /// instead of its executable, which is stored in the cache meta.
+  pub process_command: Option<Vec<String>>,
 }
 
 /// Where a freshly set-up plugin's artifact should be written. Both paths are
@@ -210,9 +213,13 @@ pub async fn create_plugin<TEnvironment: Environment>(
         cache_item
       };
 
-      let executable_path = super::process::get_test_safe_executable_path(&cache_item.info.version, cache_item.file_path, &environment);
+      let command = match &cache_item.process_command {
+        Some(command) => process::ProcessPluginCommand::from_manifest_command(&cache_item.file_path, command),
+        None => process::ProcessPluginCommand::executable(cache_item.file_path),
+      };
+      let command = command.into_test_safe(&cache_item.info.version, &environment);
       Ok(CreatedPlugin {
-        plugin: Box::new(process::ProcessPlugin::new(environment, executable_path, cache_item.info)),
+        plugin: Box::new(process::ProcessPlugin::new(environment, command, cache_item.info)),
         was_set_up: cache_item.was_set_up,
       })
     }
@@ -289,5 +296,50 @@ mod test {
     assert_eq!(created.plugin.info().name, "test-plugin");
     assert!(created.was_set_up);
     assert_eq!(environment.take_stderr_messages(), vec!["Compiling https://plugins.dprint.dev/test.wasm"]);
+  }
+
+  #[tokio::test]
+  async fn should_run_process_plugin_with_command_for_any_platform() {
+    let environment = TestEnvironment::new();
+    let executable_name = if cfg!(windows) { "test-process-plugin.exe" } else { "test-process-plugin" };
+    let command = vec![format!("./{executable_name}"), "--some-arg".to_string()];
+    let plugin_json = serde_json::json!({
+      "schemaVersion": 2,
+      "name": "test-process-plugin",
+      "version": "0.1.0",
+      "any": {
+        "reference": "./test-process-plugin.zip",
+        "checksum": *crate::test_helpers::PROCESS_PLUGIN_ZIP_CHECKSUM,
+        "command": command,
+      },
+    })
+    .to_string();
+    environment.add_remote_file_bytes("https://plugins.dprint.dev/test-process.json", plugin_json.clone().into_bytes());
+    environment.add_remote_file_bytes(
+      "https://plugins.dprint.dev/test-process-plugin.zip",
+      crate::test_helpers::PROCESS_PLUGIN_ZIP_BYTES.clone(),
+    );
+    let plugin_reference = PluginSourceReference {
+      path_source: PathSource::new_remote_from_str("https://plugins.dprint.dev/test-process.json"),
+      checksum: Some(crate::utils::get_sha256_checksum(plugin_json.as_bytes())),
+    };
+    let wasm_module_creator = WasmModuleCreator::default();
+
+    // sets it up by running the command, then runs it from what's in the cache
+    for expected_set_up in [true, false] {
+      let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
+      let cache_item = plugin_cache.get_plugin_cache_item(&plugin_reference).await.unwrap();
+      assert_eq!(cache_item.was_set_up, expected_set_up);
+      assert_eq!(cache_item.process_command.as_ref(), Some(&command));
+      // its file path is its directory
+      assert!(environment.path_exists(&cache_item.file_path) && !environment.path_is_file(&cache_item.file_path));
+      let created = create_plugin(&plugin_cache, environment.clone(), &plugin_reference, &wasm_module_creator)
+        .await
+        .unwrap();
+      assert_eq!(created.plugin.info().name, "test-process-plugin");
+      let instance = created.plugin.initialize().await.unwrap();
+      assert!(!instance.license_text().await.unwrap().is_empty());
+      instance.shutdown().await;
+    }
   }
 }
