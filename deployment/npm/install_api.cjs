@@ -407,7 +407,7 @@ function replaceBinEntry(exePath) {
     // rewrite .cmd and .ps1 wrappers to invoke the native binary directly.
     // %~dp0 is read in a subroutine like npm's cmd-shim does because when the
     // .cmd is found via the PATH and invoked with a quoted name (ex. `"dprint" -v`,
-    // which npm 11.21+ does), %~dp0 at the top level resolves to the cwd
+    // which npx does in npm 11.21.2+ and 12.2.2+), %~dp0 at the top level resolves to the cwd
     fs.writeFileSync(
       path.join(binDir, "dprint.cmd"),
       [
