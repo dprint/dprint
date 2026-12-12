@@ -160,3 +160,50 @@ for (const redirect of [false, true]) {
     }
   });
 }
+
+test("rewritten .cmd shim works when invoked with a quoted name via the PATH", {
+  skip: os.platform() !== "win32" && "only applies to windows",
+}, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dprint-shim-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const packageDir = path.join(dir, "node_modules", "dprint");
+  const binDir = path.join(dir, "node_modules", ".bin");
+  fs.mkdirSync(packageDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.copyFileSync(path.join(__dirname, "install_api.cjs"), path.join(packageDir, "install_api.cjs"));
+  // the shim npm creates, which replaceBinEntry looks for
+  fs.writeFileSync(path.join(binDir, "dprint.cmd"), "@\"%~dp0\\..\\dprint\\bin.cjs\" %*\r\n");
+  // use node as a stand-in for the dprint executable
+  const exePath = path.join(packageDir, "dprint.exe");
+  try {
+    fs.linkSync(process.execPath, exePath);
+  } catch {
+    fs.copyFileSync(process.execPath, exePath);
+  }
+
+  require(path.join(packageDir, "install_api.cjs")).replaceBinEntry(exePath);
+  assert.ok(!fs.readFileSync(path.join(binDir, "dprint.cmd"), "utf8").includes("bin.cjs"));
+
+  // run from a different directory than the shim's so a %~dp0 that resolves
+  // to the cwd won't find the executable
+  const cwd = path.join(dir, "cwd");
+  fs.mkdirSync(cwd);
+  fs.writeFileSync(path.join(cwd, "exit.js"), "process.exit(7);");
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "PATH"));
+  env.PATH = binDir + path.delimiter + (process.env.PATH ?? "");
+
+  /** @param command {string} */
+  const runCmd = (command) =>
+    execFileAsync("cmd.exe", ["/d", "/s", "/c", `"${command}"`], {
+      cwd,
+      env,
+      windowsVerbatimArguments: true,
+    }).then(
+      ({ stdout }) => ({ code: 0, stdout }),
+      (/** @type {any} */ err) => ({ code: err.code, stdout: err.stdout + err.stderr }),
+    );
+
+  assert.deepEqual(await runCmd(`"dprint" -v`), { code: 0, stdout: process.version + "\r\n" });
+  assert.equal((await runCmd(`"dprint" exit.js`)).code, 7);
+});
