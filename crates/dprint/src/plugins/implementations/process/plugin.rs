@@ -19,6 +19,7 @@ use crate::plugins::Plugin;
 use crate::plugins::ReceivedPluginInfo;
 
 use super::InitializedProcessPluginCommunicator;
+use super::ProcessPluginCommand;
 
 /// Use this to get an executable file name that also works in the tests.
 ///
@@ -64,15 +65,15 @@ pub fn get_test_safe_executable_path(version: &str, executable_file_path: PathBu
 
 pub struct ProcessPlugin<TEnvironment: Environment> {
   environment: TEnvironment,
-  executable_file_path: PathBuf,
+  command: ProcessPluginCommand,
   plugin_info: ReceivedPluginInfo,
 }
 
 impl<TEnvironment: Environment> ProcessPlugin<TEnvironment> {
-  pub fn new(environment: TEnvironment, executable_file_path: PathBuf, plugin_info: ReceivedPluginInfo) -> Self {
+  pub fn new(environment: TEnvironment, command: ProcessPluginCommand, plugin_info: ReceivedPluginInfo) -> Self {
     ProcessPlugin {
       environment,
-      executable_file_path,
+      command,
       plugin_info,
     }
   }
@@ -92,7 +93,7 @@ impl<TEnvironment: Environment> Plugin for ProcessPlugin<TEnvironment> {
     let start_instant = Instant::now();
     let plugin_name = &self.info().name;
     log_debug!(self.environment, "Creating instance of {}", plugin_name);
-    let communicator = InitializedProcessPluginCommunicator::new(plugin_name.to_string(), self.executable_file_path.clone(), self.environment.clone()).await?;
+    let communicator = InitializedProcessPluginCommunicator::new(plugin_name.to_string(), self.command.clone(), self.environment.clone()).await?;
     let process_plugin = InitializedProcessPlugin::new(communicator);
 
     let result: Rc<dyn InitializedPlugin> = Rc::new(process_plugin);

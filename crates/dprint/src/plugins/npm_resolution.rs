@@ -151,6 +151,8 @@ pub enum NpmResolutionErrorKind {
   MissingNpmReferenceVersion { plugin_name: String, specifier: String },
   #[error("npm reference in plugin '{plugin_name}' must have a checksum: {specifier}")]
   MissingNpmReferenceChecksum { plugin_name: String, specifier: String },
+  #[error("npm reference in plugin '{plugin_name}' can't have a command, which is only for a zip file: {specifier}")]
+  NpmReferenceWithCommand { plugin_name: String, specifier: String },
   #[error(transparent)]
   InvalidDependencyChecksum(Box<InvalidDependencyChecksumError>),
   #[error("npm package {name}@{version} for {plugin_name} did not contain the executable at the path given by the plugin.json reference ({path}).")]
@@ -249,6 +251,7 @@ impl NpmResolutionError {
       | NpmResolutionErrorKind::MissingParentDir
       | NpmResolutionErrorKind::MissingNpmReferenceVersion { .. }
       | NpmResolutionErrorKind::MissingNpmReferenceChecksum { .. }
+      | NpmResolutionErrorKind::NpmReferenceWithCommand { .. }
       | NpmResolutionErrorKind::InvalidDependencyChecksum(_)
       | NpmResolutionErrorKind::MissingDependencyExecutable { .. }
       | NpmResolutionErrorKind::MissingNodeModulesDependencyExecutable { .. }
@@ -303,6 +306,7 @@ impl NpmResolutionError {
       | NpmResolutionErrorKind::MissingParentDir
       | NpmResolutionErrorKind::MissingNpmReferenceVersion { .. }
       | NpmResolutionErrorKind::MissingNpmReferenceChecksum { .. }
+      | NpmResolutionErrorKind::NpmReferenceWithCommand { .. }
       | NpmResolutionErrorKind::InvalidDependencyChecksum(_)
       | NpmResolutionErrorKind::MissingDependencyExecutable { .. }
       | NpmResolutionErrorKind::MissingNodeModulesDependencyExecutable { .. }
@@ -1408,6 +1412,16 @@ impl NpmExecutableReference {
       return Ok(None);
     }
 
+    // the executable in an npm package is run in place, so it's what runs
+    if os_path.command.is_some() {
+      return Err(
+        NpmResolutionErrorKind::NpmReferenceWithCommand {
+          plugin_name: plugin_file.name.clone(),
+          specifier: os_path.reference.clone(),
+        }
+        .into_box(),
+      );
+    }
     let Some(checksum) = os_path.checksum.clone() else {
       return Err(
         NpmResolutionErrorKind::MissingNpmReferenceChecksum {
@@ -4112,6 +4126,28 @@ mod tests {
         ),
       );
     }
+  }
+
+  #[tokio::test]
+  async fn process_plugin_executable_from_registry_rejects_command() {
+    // the executable in the npm package is what's run, so a command can't say otherwise
+    let environment = linux_environment("x86_64");
+    let manifest = serde_json::json!({
+      "schemaVersion": 2,
+      "name": "foo",
+      "version": "1.0.0",
+      "any": { "reference": "npm:foo-any@1.0.0/foo", "checksum": "0".repeat(64), "command": ["node", "./main.mjs"] },
+    })
+    .to_string()
+    .into_bytes();
+    let err = resolve_process_plugin_executable_from_registry(&manifest, None, &Downloader::for_testing(&environment))
+      .await
+      .err()
+      .unwrap();
+    assert_eq!(
+      err.to_string(),
+      "npm reference in plugin 'foo' can't have a command, which is only for a zip file: npm:foo-any@1.0.0/foo"
+    );
   }
 
   #[tokio::test]

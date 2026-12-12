@@ -159,16 +159,25 @@ impl Drop for ProcessPluginCommunicator {
 
 impl ProcessPluginCommunicator {
   pub async fn new(executable_file_path: &Path, on_std_err: impl Fn(String) + Clone + Send + Sync + 'static) -> Result<Self> {
-    ProcessPluginCommunicator::new_internal(executable_file_path, false, on_std_err).await
+    ProcessPluginCommunicator::new_with_args(executable_file_path, &[], false, on_std_err).await
   }
 
   /// Provides the `--init` CLI flag to tell the process plugin to do any initialization necessary
   pub async fn new_with_init(executable_file_path: &Path, on_std_err: impl Fn(String) + Clone + Send + Sync + 'static) -> Result<Self> {
-    ProcessPluginCommunicator::new_internal(executable_file_path, true, on_std_err).await
+    ProcessPluginCommunicator::new_with_args(executable_file_path, &[], true, on_std_err).await
   }
 
-  async fn new_internal(executable_file_path: &Path, is_init: bool, on_std_err: impl Fn(String) + Clone + Send + Sync + 'static) -> Result<Self> {
-    let mut args = vec!["--parent-pid".to_string(), std::process::id().to_string()];
+  /// Starts the executable with `args` before the arguments for the process
+  /// plugin (ex. `node` with the path of the script that's the plugin), and the
+  /// `--init` CLI flag when `is_init` is true.
+  pub async fn new_with_args(
+    executable_file_path: &Path,
+    args: &[String],
+    is_init: bool,
+    on_std_err: impl Fn(String) + Clone + Send + Sync + 'static,
+  ) -> Result<Self> {
+    let mut args = args.to_vec();
+    args.extend(["--parent-pid".to_string(), std::process::id().to_string()]);
     if is_init {
       args.push("--init".to_string());
     }
