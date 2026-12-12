@@ -64,6 +64,8 @@ pub enum SetupProcessPluginError {
   MissingCommandFile(PathBuf),
   #[error("The command in the process plugin's manifest file for '{reference}' was empty. It must start with the executable to run.")]
   EmptyCommand { reference: String },
+  #[error("Invalid item '{item}' in the command of the process plugin's manifest file for '{reference}'. {reason}")]
+  InvalidCommandItem { reference: String, item: String, reason: &'static str },
   #[error(
     "Invalid checksum found within process plugin's manifest file for '{reference}'. This is likely a bug in the process plugin. Please report it.\n\n{err}"
   )]
@@ -84,6 +86,7 @@ impl SetupProcessPluginError {
       | Self::MissingExecutable(_)
       | Self::MissingCommandFile(_)
       | Self::EmptyCommand { .. }
+      | Self::InvalidCommandItem { .. }
       | Self::InvalidChecksum { .. }
       | Self::MissingChecksum { .. } => None,
     }
@@ -96,6 +99,8 @@ pub struct ProcessPluginCommand {
   pub executable_file_path: PathBuf,
   /// Arguments that go before the ones dprint provides to the process plugin.
   pub args: Vec<String>,
+  /// The working directory to start it in, which is otherwise dprint's.
+  pub current_dir: Option<PathBuf>,
 }
 
 impl ProcessPluginCommand {
@@ -104,12 +109,18 @@ impl ProcessPluginCommand {
     Self {
       executable_file_path,
       args: Vec::new(),
+      current_dir: None,
     }
   }
 
   /// Resolves the `command` of a process plugin's manifest file, where the
   /// items that start with `./` are paths in the plugin's directory and the
   /// executable is otherwise looked up on the path (ex. `node`).
+  ///
+  /// It's started in the plugin's directory so that what it runs doesn't
+  /// depend on the files where dprint runs (ex. an interpreter's
+  /// configuration file or a relative path in an argument), which a user
+  /// approving the plugin doesn't approve.
   pub fn from_manifest_command(plugin_dir: &Path, command: &[String]) -> Self {
     let resolve = |item: &String| match item.strip_prefix("./") {
       Some(sub_path) => plugin_dir.join(sub_path).to_string_lossy().into_owned(),
@@ -119,19 +130,34 @@ impl ProcessPluginCommand {
     Self {
       executable_file_path: PathBuf::from(items.next().unwrap_or_default()),
       args: items.collect(),
+      current_dir: Some(plugin_dir.to_path_buf()),
     }
   }
 
   /// Gets a command that also works in the tests (see `get_test_safe_executable_path`).
   pub fn into_test_safe(self, version: &str, environment: &impl Environment) -> Self {
-    // an executable that's looked up on the path is already a real one
-    let is_on_path = self.executable_file_path.parent().is_none_or(|parent| parent.as_os_str().is_empty());
-    if is_on_path {
+    if environment.is_real() {
       return self;
     }
+    // an executable that's looked up on the path is already a real one
+    let is_on_path = self.executable_file_path.parent().is_none_or(|parent| parent.as_os_str().is_empty());
+    let executable_file_path = if is_on_path {
+      self.executable_file_path
+    } else {
+      // absolute because a relative path may be resolved in the working directory it's started in
+      std::path::absolute(super::get_test_safe_executable_path(version, self.executable_file_path, environment)).unwrap()
+    };
+    // the plugin's directory is in memory, so it's started in a real one
+    let current_dir = self.current_dir.map(|_| {
+      let dir = PathBuf::from("temp");
+      #[allow(clippy::disallowed_methods)]
+      let _ = std::fs::create_dir(&dir);
+      std::path::absolute(dir).unwrap()
+    });
     Self {
-      executable_file_path: super::get_test_safe_executable_path(version, self.executable_file_path, environment),
+      executable_file_path,
       args: self.args,
+      current_dir,
     }
   }
 }
@@ -260,7 +286,7 @@ async fn start_communicator_and_collect_info<TEnvironment: Environment>(
   environment: &TEnvironment,
 ) -> Result<crate::plugins::ReceivedPluginInfo, SetupProcessPluginError> {
   let command = command.into_test_safe(plugin_version, environment);
-  let communicator = ProcessPluginCommunicator::new_with_args(&command.executable_file_path, &command.args, true, {
+  let communicator = ProcessPluginCommunicator::new_with_args(&command.executable_file_path, &command.args, command.current_dir.as_deref(), true, {
     let environment = environment.clone();
     move |error_message| {
       // consider messages from process plugins as warnings
@@ -419,10 +445,8 @@ async fn get_plugin_zip_bytes<TEnvironment: Environment>(
   let environment = downloader.environment();
   let plugin_file = parse_process_plugin_file(plugin_file_bytes)?;
   let plugin_path = get_os_path(&plugin_file, environment)?;
-  if plugin_path.command.as_ref().is_some_and(|command| command.is_empty()) {
-    return Err(SetupProcessPluginError::EmptyCommand {
-      reference: plugin_path.reference.clone(),
-    });
+  if let Some(command) = &plugin_path.command {
+    validate_manifest_command(command, &plugin_path.reference)?;
   }
   let plugin_zip_path = resolve_url_or_file_path_to_path_source(&plugin_path.reference, &url_or_file_path.parent(), environment)?;
   // IMPORTANT: Only the local file of a local manifest that the config file references
@@ -588,6 +612,46 @@ fn get_linux_musl_path<'a>(plugin_file: &'a ProcessPluginFile, arch: &str) -> Op
     "powerpc64" => plugin_file.linux_powerpc64_musl.as_ref(),
     _ => None,
   }
+}
+
+/// Validates the `command` of a process plugin's manifest file, which may
+/// only run an executable on the path or files in the plugin's zip file.
+fn validate_manifest_command(command: &[String], reference: &str) -> Result<(), SetupProcessPluginError> {
+  let invalid_item = |item: &str, reason: &'static str| SetupProcessPluginError::InvalidCommandItem {
+    reference: reference.to_string(),
+    item: item.to_string(),
+    reason,
+  };
+  let Some(executable) = command.first() else {
+    return Err(SetupProcessPluginError::EmptyCommand {
+      reference: reference.to_string(),
+    });
+  };
+  // a relative path that doesn't start with `./` would depend on the working
+  // directory (platform specific for the executable) and an absolute one isn't in the zip file
+  if !executable.starts_with("./") && executable.contains(['/', '\\', ':']) {
+    return Err(invalid_item(
+      executable,
+      "The executable must be a name that's looked up on the path (ex. `node`) or a path in the zip file that starts with `./`.",
+    ));
+  }
+  for item in command {
+    if item.is_empty() {
+      return Err(invalid_item(item, "Items can't be empty."));
+    }
+    if let Some(sub_path) = item.strip_prefix("./")
+      && !is_path_in_dir(sub_path)
+    {
+      return Err(invalid_item(item, "A path that starts with `./` must be a file in the zip file."));
+    }
+  }
+  Ok(())
+}
+
+/// Gets whether a relative path stays in the directory it's relative to, which
+/// checks for both separators so it's the same on every platform.
+fn is_path_in_dir(sub_path: &str) -> bool {
+  !sub_path.is_empty() && !sub_path.contains(':') && !sub_path.starts_with(['/', '\\']) && sub_path.split(['/', '\\']).all(|segment| segment != "..")
 }
 
 /// Gets the paths of the files in the plugin's directory that are in a
@@ -784,6 +848,8 @@ mod test {
     let plugin_dir = Path::new("/cache/plugins/abc");
     let command = ProcessPluginCommand::from_manifest_command(plugin_dir, &["node".to_string(), "./dist/main.mjs".to_string(), "--flag".to_string()]);
     assert_eq!(command.executable_file_path, PathBuf::from("node"));
+    // it's started in the plugin's directory rather than where dprint runs
+    assert_eq!(command.current_dir.as_deref(), Some(plugin_dir));
     assert_eq!(
       command.args,
       vec![plugin_dir.join("dist/main.mjs").to_string_lossy().into_owned(), "--flag".to_string()]
@@ -792,6 +858,34 @@ mod test {
     let command = ProcessPluginCommand::from_manifest_command(plugin_dir, &["./run".to_string()]);
     assert_eq!(command.executable_file_path, plugin_dir.join("run"));
     assert!(command.args.is_empty());
+  }
+
+  fn get_invalid_command_item_cases() -> Vec<(serde_json::Value, &'static str, String)> {
+    let executable_reason = "The executable must be a name that's looked up on the path (ex. `node`) or a path in the zip file that starts with `./`.";
+    let path_reason = "A path that starts with `./` must be a file in the zip file.";
+    [
+      // relative to the working directory or absolute
+      (serde_json::json!(["dist/run"]), "dist/run", executable_reason),
+      (serde_json::json!([".\\run.exe"]), ".\\run.exe", executable_reason),
+      (serde_json::json!(["/usr/bin/node"]), "/usr/bin/node", executable_reason),
+      (serde_json::json!(["C:node"]), "C:node", executable_reason),
+      // outside the zip file
+      (serde_json::json!(["node", "./../other/main.mjs"]), "./../other/main.mjs", path_reason),
+      (serde_json::json!(["./a/..\\..\\run"]), "./a/..\\..\\run", path_reason),
+      (serde_json::json!(["node", ".//etc/main.mjs"]), ".//etc/main.mjs", path_reason),
+      (serde_json::json!(["node", "./C:/main.mjs"]), "./C:/main.mjs", path_reason),
+      (serde_json::json!(["node", "./"]), "./", path_reason),
+      (serde_json::json!(["node", ""]), "", "Items can't be empty."),
+    ]
+    .into_iter()
+    .map(|(command, item, reason)| {
+      (
+        command,
+        "Invalid item '",
+        format!("{item}' in the command of the process plugin's manifest file for './test-process-plugin.zip'. {reason}"),
+      )
+    })
+    .collect()
   }
 
   #[tokio::test]
@@ -812,7 +906,10 @@ mod test {
           std::path::MAIN_SEPARATOR
         ),
       ),
-    ] {
+    ]
+    .into_iter()
+    .chain(get_invalid_command_item_cases())
+    {
       let environment = crate::environment::TestEnvironment::new();
       environment.add_remote_file_bytes(
         "https://plugins.dprint.dev/test-process-plugin.zip",
