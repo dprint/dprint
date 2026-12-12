@@ -1,6 +1,7 @@
 use dprint_core::plugins::FormatError;
 use dprint_core::plugins::error_to_string;
 use dprint_core::plugins::process::ProcessPluginCommunicator;
+use dprint_core::plugins::process::ProcessPluginCommunicatorOptions;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -286,14 +287,20 @@ async fn start_communicator_and_collect_info<TEnvironment: Environment>(
   environment: &TEnvironment,
 ) -> Result<crate::plugins::ReceivedPluginInfo, SetupProcessPluginError> {
   let command = command.into_test_safe(plugin_version, environment);
-  let communicator = ProcessPluginCommunicator::new_with_args(&command.executable_file_path, &command.args, command.current_dir.as_deref(), true, {
-    let environment = environment.clone();
-    move |error_message| {
-      // consider messages from process plugins as warnings
-      if environment.log_level().is_warn() {
-        environment.log_stderr_with_context(LogLevel::Warn, &error_message, &plugin_name);
+  let communicator = ProcessPluginCommunicator::new_with_args(ProcessPluginCommunicatorOptions {
+    executable_file_path: &command.executable_file_path,
+    args: &command.args,
+    current_dir: command.current_dir.as_deref(),
+    is_init: true,
+    on_std_err: {
+      let environment = environment.clone();
+      move |error_message| {
+        // consider messages from process plugins as warnings
+        if environment.log_level().is_warn() {
+          environment.log_stderr_with_context(LogLevel::Warn, &error_message, &plugin_name);
+        }
       }
-    }
+    },
   })
   .await?;
   let plugin_info = communicator.plugin_info().await?;
