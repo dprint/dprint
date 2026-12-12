@@ -1,50 +1,61 @@
 #!/usr/bin/env -S deno run -A
 import { artifact, defineMatrix, expr, job, step, workflow } from "jsr:@david/gagen@0.6.0";
 
-// Releases dprint. Everything is built and verified before anything is
-// tagged or published:
+// Builds, verifies, and publishes the version on main. This is started by the
+// Release workflow (release.ts) after it pushes the version bump commit, so
+// this run's commit (github.sha) is the commit being released, which is what
+// the build provenance and npm provenance name. Everything is verified before
+// anything is tagged or published:
 //
-// 1. prepare: bumps the version and pushes the bump commit to main (no tag)
-// 2. ci: runs the CI workflow on that commit, which tests it, builds the
+// 1. prepare: reads the version and fails if it was already tagged
+// 2. ci: runs the CI workflow on this commit, which tests it, builds the
 //    release artifacts, and drafts the GitHub release
 // 3. build-npm, test-npm, verify-cargo: build the npm packages from the
 //    release artifacts and test installing them, and dry run the cargo publish
-// 4. approve: waits for approval in the "release" environment
-// 5. publish-*: publish the GitHub release (which creates the tag), the crate,
-//    and the npm packages
+// 4. publish: waits for approval in the "release" environment, then publishes
+//    the GitHub release (which creates the tag), the crate, and the npm
+//    packages, in that order
 //
-// If a release fails before it's published, merge the fix and run this again.
-// The version isn't bumped a second time when it was never tagged.
+// If it fails before publishing, merge the fix and run this workflow on main
+// to release the same version again. If publishing fails partway, use "Re-run
+// failed jobs", which skips whatever was already published.
 //
 // This stays in publish.ts because npm and crates.io trusted publishing are
 // configured for publish.generated.yml.
 
 const isDprintRepo = "github.repository == 'dprint/dprint'";
+const isMain = "github.ref == 'refs/heads/main'";
 const npmDist = artifact("npm-dist");
 
 // === prepare job ===
 
 const prepareStep = step({
-  name: "Prepare release commit",
+  name: "Resolve version",
   id: "prepare",
   run: [
-    `git config user.email "${expr("github.actor")}@users.noreply.github.com"`,
-    `git config user.name "${expr("github.actor")}"`,
-    `./.github/scripts/release_prepare.ts ${expr("inputs.releaseKind")}`,
+    `version="$(sed -n 's/^version = "\\(.*\\)"$/\\1/p' crates/dprint/Cargo.toml | head -n 1)"`,
+    `if [ -z "$version" ]; then`,
+    `  echo "::error::Could not find the version in crates/dprint/Cargo.toml"`,
+    `  exit 1`,
+    `fi`,
+    `if [ -n "$(git ls-remote --tags origin "refs/tags/$version")" ]; then`,
+    `  echo "::error::$version is already tagged. Run the Release workflow to release a new version, or use \\"Re-run failed jobs\\" to finish publishing $version."`,
+    `  exit 1`,
+    `fi`,
+    `echo "Releasing $version from $GITHUB_SHA"`,
+    `echo "version=$version" >> "$GITHUB_OUTPUT"`,
+    `echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"`,
   ],
   outputs: ["version", "sha"] as const,
 });
 
 const prepareJob = job("prepare", {
   runsOn: "ubuntu-latest",
-  if: isDprintRepo,
-  timeoutMinutes: 15,
-  // pushes with the bot's PAT, so the workflow token needs nothing
-  permissions: {},
+  if: `${isDprintRepo} && ${isMain}`,
+  timeoutMinutes: 5,
+  permissions: { contents: "read" },
   steps: step(
-    { name: "Clone repository", uses: "actions/checkout@v7", with: { ref: "main", token: expr("secrets.GH_DPRINTBOT_PAT") } },
-    { uses: "denoland/setup-deno@v2" },
-    { uses: "dsherret/rust-toolchain-file@v1" },
+    { name: "Checkout", uses: "actions/checkout@v7", with: { "persist-credentials": false } },
     prepareStep,
   ),
   outputs: {
@@ -257,71 +268,57 @@ npm uninstall -g dprint`,
   ),
 });
 
-// === approve job ===
+// === publish job ===
 
-// Everything has been built and verified at this point. The "release"
-// environment requires approval, so nothing below runs until the release is
-// approved. Rejecting it leaves the version untagged and unpublished.
-const approveJob = job("approve", {
-  name: "approve release",
-  needs: [prepareJob, ciJob, testNpmJob, verifyCargoJob],
-  runsOn: "ubuntu-latest",
-  timeoutMinutes: 5,
-  environment: "release",
-  // actions: reading the environment's protection rules
-  permissions: { actions: "read" },
-  steps: step({
-    // GitHub creates a missing environment without any protection rules, so
-    // this fails closed when nothing required an approval
-    name: "Ensure the release was approved",
-    env: { GH_TOKEN: expr("secrets.GITHUB_TOKEN") },
-    run: [
-      `rules="$(gh api "repos/$GITHUB_REPOSITORY/environments/release" --jq '[.protection_rules[].type] | join(",")')"`,
-      `echo "release environment protection rules: $rules"`,
-      `case ",$rules," in`,
-      `  *,required_reviewers,*) echo "Publishing ${version}" ;;`,
-      `  *) echo "The release environment must require reviewers."; exit 1 ;;`,
-      `esac`,
-    ],
-  }),
-});
-
-// The publish jobs skip whatever was already published so a failed one can
-// be re-run.
-
-// === publish-github-release job ===
-
-const publishGitHubReleaseJob = job("publish-github-release", {
-  name: "GitHub release publish",
-  needs: [prepareJob, approveJob],
-  runsOn: "ubuntu-latest",
-  timeoutMinutes: 5,
-  // contents: publishing the draft release, which creates the tag
-  permissions: { contents: "write" },
-  steps: step({
-    name: "Publish GitHub release",
-    env: { GH_TOKEN: expr("secrets.GITHUB_TOKEN"), VERSION: version },
-    run: [
-      `is_draft="$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"`,
-      `if [ "$is_draft" = "true" ]; then`,
-      `  gh release edit "$VERSION" --repo "$GITHUB_REPOSITORY" --draft=false`,
-      `else`,
-      `  echo "Already published."`,
-      `fi`,
-    ],
-  }),
-});
-
-// === publish-cargo job ===
-
-const publishCargoJob = job("publish-cargo", {
-  name: "cargo publish",
-  needs: [prepareJob, approveJob],
+// Everything has been built and verified at this point. The job runs in the
+// "release" environment, which requires approval, so nothing is published or
+// tagged until the release is approved, and the npm and crates.io trusted
+// publishers can be restricted to this environment. Rejecting it leaves the
+// version untagged and unpublished.
+//
+// It's a single job so one approval covers everything. Each step skips what
+// was already published so a failed run can be re-run. The GitHub release goes
+// first so that once anything is published the version is tagged, which stops
+// it from being released again from a different commit.
+const publishJob = job("publish", {
+  name: "publish",
+  needs: [prepareJob, ciJob, buildNpmJob, testNpmJob, verifyCargoJob],
   runsOn: "ubuntu-latest",
   timeoutMinutes: 30,
-  // id-token: crates.io trusted publishing
-  permissions: { contents: "read", "id-token": "write" },
+  environment: "release",
+  // actions: reading the environment's protection rules. id-token: crates.io
+  // and npm trusted publishing
+  permissions: { contents: "read", actions: "read", "id-token": "write" },
   steps: step(
+    {
+      // GitHub creates a missing environment without any protection rules, so
+      // this fails closed when nothing required an approval
+      name: "Ensure the release was approved",
+      env: { GH_TOKEN: expr("secrets.GITHUB_TOKEN") },
+      run: [
+        `rules="$(gh api "repos/$GITHUB_REPOSITORY/environments/release" --jq '[.protection_rules[].type] | join(",")')"`,
+        `echo "release environment protection rules: $rules"`,
+        `case ",$rules," in`,
+        `  *,required_reviewers,*) echo "Publishing ${version}" ;;`,
+        `  *) echo "The release environment must require reviewers."; exit 1 ;;`,
+        `esac`,
+      ],
+    },
+    {
+      // Uses the bot's PAT because events caused by the workflow token don't
+      // start other workflows, and the website deploys when a release is
+      // published.
+      name: "Publish GitHub release",
+      env: { GH_TOKEN: expr("secrets.GH_DPRINTBOT_PAT"), VERSION: version },
+      run: [
+        `is_draft="$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"`,
+        `if [ "$is_draft" = "true" ]; then`,
+        `  gh release edit "$VERSION" --repo "$GITHUB_REPOSITORY" --draft=false`,
+        `else`,
+        `  echo "Already published."`,
+        `fi`,
+      ],
+    },
     checkoutRelease,
     { uses: "dsherret/rust-toolchain-file@v1" },
     { uses: "rust-lang/crates-io-auth-action@v1", id: "auth" },
@@ -339,20 +336,6 @@ const publishCargoJob = job("publish-cargo", {
         `fi`,
       ],
     },
-  ),
-});
-
-// === publish-npm job ===
-
-const publishNpmJob = job("publish-npm", {
-  name: "npm publish",
-  needs: [prepareJob, buildNpmJob, approveJob],
-  runsOn: "ubuntu-latest",
-  timeoutMinutes: 15,
-  // id-token: npm trusted publishing
-  permissions: { contents: "read", "id-token": "write" },
-  steps: step(
-    checkoutRelease,
     { uses: "denoland/setup-deno@v2" },
     { name: "Install Node", uses: "actions/setup-node@v7", with: { "node-version": "24.x", "registry-url": "https://registry.npmjs.org" } },
     npmDist.download({ dirPath: "deployment/npm" }),
@@ -364,19 +347,11 @@ const publishNpmJob = job("publish-npm", {
 // === generate ===
 
 workflow({
-  name: "Release",
+  name: "Release build and publish",
   on: {
-    workflow_dispatch: {
-      inputs: {
-        releaseKind: {
-          description: "Kind of release",
-          default: "minor",
-          type: "choice",
-          options: ["patch", "minor"],
-          required: true,
-        },
-      },
-    },
+    // started by the Release workflow (release.ts), or directly on main to
+    // release the current version again after a failed attempt
+    workflow_dispatch: {},
   },
   permissions: {},
   // one release at a time. Not cancelled so a release waiting for approval
@@ -388,10 +363,7 @@ workflow({
     verifyCargoJob,
     buildNpmJob,
     testNpmJob,
-    approveJob,
-    publishGitHubReleaseJob,
-    publishCargoJob,
-    publishNpmJob,
+    publishJob,
   ],
 }).writeOrLint({
   filePath: new URL("./publish.generated.yml", import.meta.url),

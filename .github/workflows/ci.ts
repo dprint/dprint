@@ -305,6 +305,7 @@ const lint = step.if(isLinuxGnu)(
       "./.github/workflows/publish_crate_core-macros.ts --lint",
       "./.github/workflows/publish_crate_dev.ts --lint",
       "./.github/workflows/website.ts --lint",
+      "./.github/workflows/release.ts --lint",
     ],
   }).dependsOn(setupDeno),
 );
