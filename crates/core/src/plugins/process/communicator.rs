@@ -159,22 +159,20 @@ impl Drop for ProcessPluginCommunicator {
 
 impl ProcessPluginCommunicator {
   pub async fn new(executable_file_path: &Path, on_std_err: impl Fn(String) + Clone + Send + Sync + 'static) -> Result<Self> {
-    ProcessPluginCommunicator::new_with_args(executable_file_path, &[], None, false, on_std_err).await
+    ProcessPluginCommunicator::new_with_args(executable_file_path, &[], false, on_std_err).await
   }
 
   /// Provides the `--init` CLI flag to tell the process plugin to do any initialization necessary
   pub async fn new_with_init(executable_file_path: &Path, on_std_err: impl Fn(String) + Clone + Send + Sync + 'static) -> Result<Self> {
-    ProcessPluginCommunicator::new_with_args(executable_file_path, &[], None, true, on_std_err).await
+    ProcessPluginCommunicator::new_with_args(executable_file_path, &[], true, on_std_err).await
   }
 
   /// Starts the executable with `args` before the arguments for the process
   /// plugin (ex. `node` with the path of the script that's the plugin), and the
-  /// `--init` CLI flag when `is_init` is true. It's started in `current_dir`
-  /// when provided and otherwise in the current process's working directory.
+  /// `--init` CLI flag when `is_init` is true.
   pub async fn new_with_args(
     executable_file_path: &Path,
     args: &[String],
-    current_dir: Option<&Path>,
     is_init: bool,
     on_std_err: impl Fn(String) + Clone + Send + Sync + 'static,
   ) -> Result<Self> {
@@ -187,9 +185,6 @@ impl ProcessPluginCommunicator {
     let shutdown_flag = Arc::new(AtomicFlag::default());
     let mut command = Command::new(executable_file_path);
     command.args(&args).stdin(Stdio::piped()).stderr(Stdio::piped()).stdout(Stdio::piped());
-    if let Some(current_dir) = current_dir {
-      command.current_dir(current_dir);
-    }
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command.spawn().map_err(|err| start_process_error(executable_file_path, &args, err))?;
