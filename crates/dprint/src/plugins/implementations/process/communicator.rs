@@ -175,12 +175,18 @@ async fn create_new_communicator<TEnvironment: Environment>(restart_info: &Proce
   let plugin_name = restart_info.plugin_name.to_string();
   let environment = restart_info.environment.clone();
   let command = &restart_info.command;
-  let communicator = ProcessPluginCommunicator::new_with_args(&command.executable_file_path, &command.args, false, move |error_message| {
-    // consider messages from process plugins as warnings
-    if environment.log_level().is_warn() {
-      environment.log_stderr_with_context(LogLevel::Warn, &error_message, &plugin_name);
-    }
-  })
+  let communicator = ProcessPluginCommunicator::new_with_args(
+    &command.executable_file_path,
+    &command.args,
+    command.current_dir.as_deref(),
+    false,
+    move |error_message| {
+      // consider messages from process plugins as warnings
+      if environment.log_level().is_warn() {
+        environment.log_stderr_with_context(LogLevel::Warn, &error_message, &plugin_name);
+      }
+    },
+  )
   .await?;
   Ok(communicator)
 }
