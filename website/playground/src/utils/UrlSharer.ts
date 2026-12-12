@@ -12,6 +12,7 @@ export const knownPlugins = new Set([
   "tidy",
   "ini",
   "asciidoc",
+  "dlang",
   "mago",
   "ruff",
   "rustfmt",
