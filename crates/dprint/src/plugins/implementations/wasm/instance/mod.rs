@@ -261,18 +261,6 @@ fn critical_format_error(err: WasmError) -> FormatError {
   }
 }
 
-/// Decodes the text of the error a plugin gave for a file, replacing any
-/// invalid UTF-8.
-///
-/// The text may quote the file (ex. a syntax error showing the source line),
-/// so it's not always valid UTF-8 (ex. for a Latin-1 file, or a quote that
-/// cuts a character in half). That doesn't mean the instance is broken, so
-/// it's not a critical error.
-fn decode_error_text(bytes: Vec<u8>) -> String {
-  // only copies the text when it's not valid
-  String::from_utf8(bytes).unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
-}
-
 fn get_current_exe_display() -> String {
   std::env::current_exe()
     .ok()

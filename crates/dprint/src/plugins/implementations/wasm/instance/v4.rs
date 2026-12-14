@@ -42,7 +42,6 @@ use super::Store;
 use super::WasmError;
 use super::WasmHostState;
 use super::critical_format_error;
-use super::decode_error_text;
 use super::map_call_error;
 use super::wasi;
 
@@ -361,7 +360,9 @@ impl InitializedWasmPluginInstanceV4 {
       WasmFormatResult::Error => {
         let len = self.wasm_functions.get_error_text()?;
         let text_bytes = self.receive_bytes(len)?;
-        Ok(Err(FormatError::new(decode_error_text(text_bytes))))
+        // the text may quote the file (ex. a syntax error showing the source line),
+        // which isn't always valid UTF-8, and that doesn't mean the instance is broken
+        Ok(Err(FormatError::new(String::from_utf8_lossy_owned(text_bytes))))
       }
     }
   }
