@@ -18,6 +18,8 @@ communication = ["crossbeam-channel", "async_runtime"]
 process = ["communication", "serde_json", "libc", "winapi", "thiserror"]
 wasm = ["serde_json", "thiserror"]
 tracing = ["formatting"]
+# does nothing, but crates that depend on dprint-core may enable it
+parking_lot = []
 
 [package.metadata.docs.rs]
 all-features = true
@@ -29,7 +31,6 @@ crossbeam-channel = { version = "0.5.14", optional = true }
 futures = { version = "0.3.26", optional = true }
 hashbrown = { version = "0.15.2", optional = true }
 indexmap.workspace = true
-parking_lot = { version = "0.12.1", optional = true }
 rustc-hash = { version = "2.1.0", optional = true }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
@@ -41,5 +42,5 @@ unicode-width = { version = "0.2.0", optional = true }
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3.9", features = ["handleapi", "jobapi2", "synchapi", "winbase", "winerror"], optional = true }
 
-[target.'cfg(not(any(target_os = "unknown", target_arch = "wasm32")))'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = { version = "0.2.140", optional = true }
