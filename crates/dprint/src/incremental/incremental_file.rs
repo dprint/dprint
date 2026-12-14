@@ -76,7 +76,7 @@ impl IncrementalFileData {
     if !bytes.len().is_multiple_of(HASH_SIZE) {
       return None;
     }
-    let mut values = bytes.chunks_exact(HASH_SIZE).map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()));
+    let mut values = bytes.as_chunks::<HASH_SIZE>().0.iter().map(|chunk| u64::from_le_bytes(*chunk));
     let plugins_hash = values.next()?;
     let values_per_file = if use_file_stats { 3 } else { 2 };
     let mut formatted_files = FormattedFiles::with_capacity(values.len() / values_per_file);
