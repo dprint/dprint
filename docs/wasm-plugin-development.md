@@ -217,7 +217,7 @@ Formatting functions:
   - `1` when there's a change.
   - `2` when there's an error.
 - `get_formatted_text() -> u32` - Plugin should put the formatted text into its local byte array and return the size of that data.
-- `get_error_text() -> u32` - Plugin should put the error text into its local byte array and return the size of that data.
+- `get_error_text() -> u32` - Plugin should put the error text into its local byte array and return the size of that data. The text should be UTF-8, and any invalid UTF-8 in it (ex. from quoting a file that isn't UTF-8) is replaced.
 
 Optional functions:
 
