@@ -68,11 +68,6 @@ rustls-native-certs = "=0.7.0"
 rustls-pemfile = "=2.1.2"
 webpki-roots = "=1.0.10"
 
-# pin this to prevent it changing with `cargo install` because patch version
-# increases of rkyv may cause panics when deserializing data serialized with
-# older versions
-rkyv = "=0.8.15"
-
 # wasm plugin runtime (wasmtime). default features are disabled to keep the
 # binary small — we only need to compile and run modules synchronously;
 # component-model, async, winch, the wat parser, the on-disk cache and the
