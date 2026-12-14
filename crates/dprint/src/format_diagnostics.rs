@@ -94,8 +94,9 @@ fn get_code_frame(file_text: &str, diagnostic: &FormatDiagnostic) -> Option<Stri
   Some(format_code_frame(file_text, (start, end)))
 }
 
-/// Gets the byte position of the 0-indexed line and column, which is at the
-/// end of the line when the column is past it.
+/// Gets the byte position of the 0-indexed line and UTF-16 column, which is
+/// at the end of the line when the column is past it or at the start of the
+/// char when the column is within it.
 fn get_byte_pos(file_text: &str, line: u32, column: u32) -> Option<usize> {
   let mut line_start = 0;
   for _ in 0..line {
@@ -104,7 +105,16 @@ fn get_byte_pos(file_text: &str, line: u32, column: u32) -> Option<usize> {
   let line_text = &file_text[line_start..];
   let line_text = &line_text[..line_text.find('\n').unwrap_or(line_text.len())];
   let line_text = line_text.strip_suffix('\r').unwrap_or(line_text);
-  let column_offset = line_text.char_indices().nth(column as usize).map(|(index, _)| index).unwrap_or(line_text.len());
+  let column = column as usize;
+  let mut utf16_offset = 0;
+  let column_offset = line_text
+    .char_indices()
+    .find(|(_, c)| {
+      utf16_offset += c.len_utf16();
+      utf16_offset > column
+    })
+    .map(|(index, _)| index)
+    .unwrap_or(line_text.len());
   Some(line_start + column_offset)
 }
 
@@ -124,39 +134,46 @@ mod test {
 
   #[test]
   fn gets_byte_pos() {
-    let text = "ab\r\nçd\n";
+    let text = "ab\r\nç😀d\n";
     assert_eq!(get_byte_pos(text, 0, 0), Some(0));
     assert_eq!(get_byte_pos(text, 0, 5), Some(2)); // before the \r\n
     assert_eq!(get_byte_pos(text, 1, 1), Some(6)); // after the 2 byte ç
-    assert_eq!(get_byte_pos(text, 2, 0), Some(8));
+    assert_eq!(get_byte_pos(text, 1, 2), Some(6)); // within the 2 code unit 😀
+    assert_eq!(get_byte_pos(text, 1, 3), Some(10));
+    assert_eq!(get_byte_pos(text, 2, 0), Some(12));
     assert_eq!(get_byte_pos(text, 3, 0), None);
   }
 
   #[test]
   fn gets_code_frame() {
-    let text = "let ç = 5 b;\nnext\n";
+    let text = "let 😀 = 5 b;\nnext\n";
     assert_eq!(get_code_frame(text, &diagnostic(None, Some(1), None, None)), None);
     assert_eq!(get_code_frame(text, &diagnostic(Some(5), Some(1), None, None)), None);
     assert_eq!(
       get_code_frame(text, &diagnostic(Some(0), None, None, None)).unwrap(),
-      "  let ç = 5 b;\n  ~~~~~~~~~~~~"
+      "  let 😀 = 5 b;\n  ~~~~~~~~~~~~"
     );
     assert_eq!(
       get_code_frame(text, &diagnostic(Some(0), Some(4), None, None)).unwrap(),
-      "  let ç = 5 b;\n      ~"
+      "  let 😀 = 5 b;\n      ~"
+    );
+    // a column within a char underlines the char
+    assert_eq!(
+      get_code_frame(text, &diagnostic(Some(0), Some(5), None, None)).unwrap(),
+      "  let 😀 = 5 b;\n      ~"
     );
     assert_eq!(
-      get_code_frame(text, &diagnostic(Some(0), Some(8), None, Some(11))).unwrap(),
-      "  let ç = 5 b;\n          ~~~"
+      get_code_frame(text, &diagnostic(Some(0), Some(9), None, Some(12))).unwrap(),
+      "  let 😀 = 5 b;\n          ~~~"
     );
     // an end before the start underlines the start
     assert_eq!(
-      get_code_frame(text, &diagnostic(Some(0), Some(8), None, Some(2))).unwrap(),
-      "  let ç = 5 b;\n          ~"
+      get_code_frame(text, &diagnostic(Some(0), Some(9), None, Some(2))).unwrap(),
+      "  let 😀 = 5 b;\n          ~"
     );
     assert_eq!(
-      get_code_frame(text, &diagnostic(Some(0), Some(10), Some(1), Some(2))).unwrap(),
-      "  let ç = 5 b;\n            ~~\n  next\n  ~~"
+      get_code_frame(text, &diagnostic(Some(0), Some(11), Some(1), Some(2))).unwrap(),
+      "  let 😀 = 5 b;\n            ~~\n  next\n  ~~"
     );
   }
 }

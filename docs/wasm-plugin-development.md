@@ -191,7 +191,7 @@ When formatting fails, the error message may be a JSON serialized diagnostic or 
 }
 ```
 
-- Columns are counted in Unicode scalar values (Rust `char`s), not bytes or UTF-16 code units.
+- Columns are counted in UTF-16 code units like editors do (ex. `😀` is 2 columns), not bytes or chars.
 - The positions refer to the text the plugin was given to format.
 - Unknown properties are ignored. A message that isn't valid JSON, has no `message`, or is an empty array is shown as-is.
 - Where there's no file to point at (ex. in the editor service or when another plugin requested the format), each diagnostic is shown as `Line 2, column 9: Expected ';'.` on its own line.

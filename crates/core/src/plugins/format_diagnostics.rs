@@ -15,15 +15,15 @@ pub struct FormatDiagnostic {
   /// The 0-indexed line the problem starts on.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub line: Option<u32>,
-  /// The 0-indexed column the problem starts at in Unicode scalar values
-  /// (chars). Only used when there's a `line`.
+  /// The 0-indexed column the problem starts at in UTF-16 code units, the
+  /// same as editors. Only used when there's a `line`.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub column: Option<u32>,
   /// The 0-indexed line the problem ends on, which is the `line` when not set.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub end_line: Option<u32>,
-  /// The 0-indexed, exclusive column the problem ends at in Unicode scalar
-  /// values (chars). Only used when there's a `column`.
+  /// The 0-indexed, exclusive column the problem ends at in UTF-16 code
+  /// units. Only used when there's a `column`.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub end_column: Option<u32>,
 }
