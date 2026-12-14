@@ -261,9 +261,121 @@ fn critical_format_error(err: WasmError) -> FormatError {
   }
 }
 
+/// Decodes the text of the error a plugin gave for a file, replacing any
+/// invalid UTF-8.
+///
+/// The text may quote the file (ex. a syntax error showing the source line),
+/// so it's not always valid UTF-8 (ex. for a Latin-1 file, or a quote that
+/// cuts a character in half). That doesn't mean the instance is broken, so
+/// it's not a critical error.
+fn decode_error_text(bytes: Vec<u8>) -> String {
+  // only copies the text when it's not valid
+  String::from_utf8(bytes).unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
+
 fn get_current_exe_display() -> String {
   std::env::current_exe()
     .ok()
     .map(|p| p.display().to_string())
     .unwrap_or_else(|| "<unknown path>".to_string())
+}
+
+#[cfg(test)]
+mod test {
+  use dprint_core::plugins::FormatConfigId;
+  use dprint_core::plugins::NullCancellationToken;
+
+  use super::*;
+  use crate::plugins::implementations::wasm::WasmModuleCreator;
+  use crate::plugins::implementations::wasm::load_instance::load_instance;
+
+  #[test]
+  fn replaces_invalid_utf8_in_error_text() {
+    let cases: [(&[u8], &str); 3] = [
+      // ex. a syntax error quoting a latin-1 file
+      (b"unexpected \"caf\xe9\"", "unexpected \"caf\u{FFFD}\""),
+      // ex. a quote that cuts the last character in half
+      (b"invalid escape sequence \\x1\xc3", "invalid escape sequence \\x1\u{FFFD}"),
+      ("unexpected \"café\"".as_bytes(), "unexpected \"café\""),
+    ];
+    for plugin_wat in [v3_plugin_with_error_text, v4_plugin_with_error_text] {
+      for (error_text, expected) in cases {
+        let err = format_with_plugin(&plugin_wat(error_text)).unwrap_err();
+        // an error for the file, rather than one that restarts the plugin and then stops formatting
+        assert!(err.downcast_ref::<CriticalFormatError>().is_none(), "{err:#}");
+        assert_eq!(err.to_string(), expected);
+      }
+    }
+  }
+
+  fn format_with_plugin(plugin_wat: &str) -> FormatResult {
+    let module = WasmModuleCreator::default()
+      .create_from_wasm_bytes(&wat::parse_str(plugin_wat).unwrap())
+      .unwrap();
+    let linker = create_identity_import_object(module.version(), module.engine()).unwrap();
+    let mut store = module.new_store(WasmHostState::Empty);
+    let instance = load_instance(&mut store, &module, linker).unwrap();
+    let config = FormatConfig {
+      id: FormatConfigId::from_raw(1),
+      global: Default::default(),
+      plugin: Default::default(),
+    };
+    create_wasm_plugin_instance(store, instance).unwrap().format_text(
+      Path::new("/file.txt"),
+      b"text",
+      None,
+      &config,
+      &Default::default(),
+      Arc::new(NullCancellationToken),
+    )
+  }
+
+  /// A v3 plugin that fails to format any file with the provided error text.
+  fn v3_plugin_with_error_text(error_text: &[u8]) -> String {
+    format!(
+      r#"(module
+        (memory (export "memory") 1)
+        ;; the shared bytes only hold the error text, and the buffer is after it
+        (data (i32.const 0) "{}")
+        (func (export "get_plugin_schema_version") (result i32) (i32.const 3))
+        (func (export "get_wasm_memory_buffer_size") (result i32) (i32.const 1024))
+        (func (export "get_wasm_memory_buffer") (result i32) (i32.const 1024))
+        (func (export "clear_shared_bytes") (param i32))
+        (func (export "add_to_shared_bytes_from_buffer") (param i32))
+        (func (export "set_buffer_with_shared_bytes") (param $offset i32) (param $length i32)
+          (memory.copy (i32.const 1024) (local.get $offset) (local.get $length)))
+        (func (export "set_global_config"))
+        (func (export "set_plugin_config"))
+        (func (export "set_file_path"))
+        (func (export "format") (result i32) (i32.const 2))
+        (func (export "get_error_text") (result i32) (i32.const {})))"#,
+      wat_string(error_text),
+      error_text.len(),
+    )
+  }
+
+  /// A v4 plugin that fails to format any file with the provided error text.
+  fn v4_plugin_with_error_text(error_text: &[u8]) -> String {
+    format!(
+      r#"(module
+        (memory (export "memory") 1)
+        ;; the shared bytes are the error text when the host reads them, and
+        ;; what the host writes goes after it
+        (data (i32.const 0) "{}")
+        (func (export "dprint_plugin_version_4") (result i32) (i32.const 4))
+        (func (export "get_shared_bytes_ptr") (result i32) (i32.const 0))
+        (func (export "clear_shared_bytes") (param i32) (result i32) (i32.const 1024))
+        (func (export "register_config") (param i32))
+        (func (export "set_file_path"))
+        (func (export "format") (param i32) (result i32) (i32.const 2))
+        (func (export "get_error_text") (result i32) (i32.const {})))"#,
+      wat_string(error_text),
+      error_text.len(),
+    )
+  }
+
+  /// Escapes every byte for a WAT string, which may hold any bytes.
+  fn wat_string(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("\\{byte:02x}")).collect()
+  }
 }
