@@ -47,6 +47,7 @@ pub async fn setup_wasm_plugin<TEnvironment: Environment>(
   Ok(SetupPluginResult {
     plugin_info: compile_result.plugin_info,
     file_path: dest_file_path.to_path_buf(),
+    plugin_kind: crate::utils::PluginKind::Wasm,
     executable_sub_path: None,
     process_command: None,
   })

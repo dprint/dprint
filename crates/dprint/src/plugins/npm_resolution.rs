@@ -428,7 +428,8 @@ pub struct NpmResolvedPlugin {
 }
 
 /// The executable of a process plugin in a per-platform npm package, which is
-/// run in place so it sits alongside anything else the package ships.
+/// run in place so it sits alongside anything else the package ships. It may
+/// be a Wasm file instead (a `.wasm` path), which is set up as a Wasm plugin.
 pub struct PreResolvedProcessPluginExecutable {
   pub name: String,
   pub version: String,

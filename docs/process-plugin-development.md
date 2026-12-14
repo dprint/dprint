@@ -441,3 +441,32 @@ By default, dprint runs the executable with the plugin's name in the zip file (`
 The first item in the command is the executable to run and the rest are its arguments, which go before the arguments dprint provides (ex. `--parent-pid <pid>`). Items that start with `./` are paths in the extracted zip file, which must exist and can't be outside of it. The executable is either one of those or a name that's looked up on the path (ex. `node`). On Windows, that needs to be an `.exe` (ex. `node` works, but not `npx`, which is `npx.cmd`). A `command` may be provided in any entry, but only for a zip file.
 
 The plugin is started in the directory of the extracted zip file rather than where dprint runs, so relative paths in the arguments are in the zip file (ex. `["node", "dist/main.mjs"]`) and what it runs doesn't depend on the files where dprint runs (ex. an interpreter's configuration file). The file paths it gets are usually absolute, but may be relative to where dprint runs (ex. `dprint fmt --stdin file.ts`), so don't read files with them unless absolute. Note that an executable on the path, like an interpreter, isn't covered by the checksums of the plugin.
+
+#### Wasm plugin fallback
+
+An entry may reference a Wasm plugin (a `.wasm` file) instead of a zip file, which dprint then sets up and runs as a Wasm plugin. This lets a plugin provide native executables for the platforms it's built for and a Wasm build for every other one:
+
+```json
+{
+  "schemaVersion": 2,
+  "kind": "process",
+  "name": "my-plugin",
+  "version": "0.1.0",
+  "linux-x86_64": {
+    "reference": "https://example.com/my-plugin-linux-x86_64.zip",
+    "checksum": "<sha256-checksum>"
+  },
+  "windows-x86_64": {
+    "reference": "https://example.com/my-plugin-windows-x86_64.zip",
+    "checksum": "<sha256-checksum>"
+  },
+  "any": {
+    "reference": "https://example.com/my-plugin.wasm",
+    "checksum": "<sha256-checksum>"
+  }
+}
+```
+
+In a `plugin.json` that's published in an npm package, the Wasm file may be in the package (ex. `"./plugin.wasm"`) or in another npm package like the per-platform executables (ex. `"npm:@example/plugin-wasm@0.1.0/plugin.wasm"`, where the checksum is the one of that package's tarball). A Wasm fallback is optional.
+
+The Wasm file needs a checksum like a zip file and its entry can't have a `command`. The plugin is still referenced in the configuration file as a process plugin (with a checksum), since what it runs depends on the platform.

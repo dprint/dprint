@@ -79,6 +79,10 @@ impl CreatePluginError {
 pub struct SetupPluginResult {
   pub file_path: PathBuf,
   pub plugin_info: ReceivedPluginInfo,
+  /// What was set up, which may differ from the kind of the plugin's source
+  /// (ex. a process plugin's manifest that references a Wasm file for the
+  /// current platform).
+  pub plugin_kind: PluginKind,
   /// For process plugins, the executable's path relative to its extract dir.
   /// Stored in the cache meta so the file path can be re-derived on a hit
   /// without re-extracting. `None` for wasm plugins and for process plugins
@@ -134,7 +138,7 @@ pub async fn setup_plugin<TEnvironment: Environment>(
         &file_bytes,
         pre_resolved_executable,
         allows_unpinned_local_files,
-        &dest.process_dir_path,
+        dest,
         downloader,
       )
       .await?,

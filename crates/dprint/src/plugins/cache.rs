@@ -358,7 +358,10 @@ where
     };
     // the expected checksum is the one written in the plugin's file, which may be in uppercase hex
     npm_resolution::read_npm_package_dir_checksum(&package_dir, &self.environment).is_some_and(|checksum| checksum.eq_ignore_ascii_case(expected_checksum))
-      && self.environment.path_is_file(meta.artifact_file_path("", &self.environment))
+      && meta
+        .npm_executable_sub_path
+        .as_deref()
+        .is_some_and(|sub_path| self.environment.path_is_file(npm_cache_dir(&self.environment).join(sub_path)))
   }
 
   /// Gets the directory in the npm cache of the package that a process
@@ -1194,7 +1197,7 @@ where
     let meta = PluginCacheMeta {
       source: cache_key.to_string(),
       signature: self.signature().to_string(),
-      plugin_kind,
+      plugin_kind: setup_result.plugin_kind,
       created_time: self.environment.get_time_secs(),
       info: setup_result.plugin_info.clone(),
       executable_sub_path: setup_result.executable_sub_path,
@@ -1212,7 +1215,7 @@ where
     Ok(PluginCacheItem {
       file_path: setup_result.file_path,
       info: setup_result.plugin_info,
-      plugin_kind,
+      plugin_kind: setup_result.plugin_kind,
       was_set_up: true,
       process_command: setup_result.process_command,
     })
@@ -2403,6 +2406,127 @@ mod test {
     assert_eq!(cache_item.info.name, "test-process-plugin");
     assert_eq!(cache_item.info.version, "0.1.0");
 
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn process_plugin_manifest_falls_back_to_wasm_plugin() -> Result<()> {
+    let wasm_checksum = get_sha256_checksum(WASM_PLUGIN_BYTES);
+    let plugin_json = serde_json::json!({
+      "schemaVersion": 2,
+      "name": "test-process-plugin",
+      "version": "0.1.0",
+      "windows-x86_64": {
+        "reference": "./test-process-plugin.zip",
+        "checksum": &*crate::test_helpers::PROCESS_PLUGIN_ZIP_CHECKSUM,
+      },
+      "any": { "reference": "./plugin.wasm", "checksum": wasm_checksum },
+    })
+    .to_string();
+    let plugin_json_url = "https://plugins.example.com/plugin.json";
+    let wasm_url = "https://plugins.example.com/plugin.wasm";
+    let plugin_source = PluginSourceReference {
+      path_source: PathSource::new_remote_from_str(plugin_json_url),
+      checksum: Some(get_sha256_checksum(plugin_json.as_bytes())),
+    };
+
+    let environment = TestEnvironment::new();
+    environment.set_os("linux");
+    environment.set_cpu_arch("riscv64");
+    environment.add_remote_file_bytes(plugin_json_url, plugin_json.as_bytes().to_vec());
+    environment.add_remote_file_bytes(wasm_url, WASM_PLUGIN_BYTES.to_vec());
+    let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
+    let cache_item = plugin_cache.get_plugin_cache_item(&plugin_source).await?;
+    assert_eq!(cache_item.plugin_kind, PluginKind::Wasm);
+    assert_eq!(cache_item.info.name, "test-plugin");
+    assert_eq!(cache_item.process_command, None);
+    let _ = environment.take_stderr_messages();
+
+    // the kind that was set up is what's cached
+    environment.add_remote_file_error(plugin_json_url, "must not be fetched again");
+    environment.add_remote_file_error(wasm_url, "must not be fetched again");
+    let cached = PluginCache::new(Downloader::for_testing(&environment))
+      .get_plugin_cache_item(&plugin_source)
+      .await?;
+    assert_eq!(cached.plugin_kind, PluginKind::Wasm);
+    assert_eq!(cached.file_path, cache_item.file_path);
+
+    // the platform with an executable uses it
+    let environment = TestEnvironment::new();
+    environment.set_os("windows");
+    environment.set_cpu_arch("x86_64");
+    environment.add_remote_file_bytes(plugin_json_url, plugin_json.as_bytes().to_vec());
+    environment.add_remote_file_bytes(
+      "https://plugins.example.com/test-process-plugin.zip",
+      crate::test_helpers::PROCESS_PLUGIN_ZIP_BYTES.clone(),
+    );
+    let cache_item = PluginCache::new(Downloader::for_testing(&environment))
+      .get_plugin_cache_item(&plugin_source)
+      .await;
+    let _ = environment.take_stderr_messages();
+    let cache_item = cache_item?;
+    assert_eq!(cache_item.plugin_kind, PluginKind::Process);
+    assert_eq!(cache_item.info.name, "test-process-plugin");
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn process_plugin_manifest_wasm_plugin_requires_checksum_and_no_command() {
+    for (any, expected) in [
+      (
+        serde_json::json!({ "reference": "./plugin.wasm" }),
+        "Expected a checksum in the process plugin's manifest file https://plugins.example.com/plugin.json for the current platform",
+      ),
+      (
+        serde_json::json!({ "reference": "./plugin.wasm", "checksum": get_sha256_checksum(WASM_PLUGIN_BYTES), "command": ["./plugin.wasm"] }),
+        "The process plugin's manifest file has a command for './plugin.wasm', which is a Wasm plugin. Remove the command.",
+      ),
+    ] {
+      let plugin_json = serde_json::json!({ "schemaVersion": 2, "name": "test-plugin", "version": "0.2.0", "any": any }).to_string();
+      let plugin_json_url = "https://plugins.example.com/plugin.json";
+      let environment = TestEnvironment::new();
+      environment.add_remote_file_bytes(plugin_json_url, plugin_json.as_bytes().to_vec());
+      environment.add_remote_file_bytes("https://plugins.example.com/plugin.wasm", WASM_PLUGIN_BYTES.to_vec());
+      let plugin_source = PluginSourceReference {
+        path_source: PathSource::new_remote_from_str(plugin_json_url),
+        checksum: Some(get_sha256_checksum(plugin_json.as_bytes())),
+      };
+      let err = PluginCache::new(Downloader::for_testing(&environment))
+        .get_plugin_cache_item(&plugin_source)
+        .await
+        .err()
+        .unwrap();
+      let err = dprint_core::plugins::error_to_string(&err);
+      assert!(err.contains(expected), "{err}");
+    }
+  }
+
+  #[tokio::test]
+  async fn local_process_plugin_manifest_with_unpinned_wasm_plugin() -> Result<()> {
+    let environment = TestEnvironment::new();
+    environment.mk_dir_all("/plugin").unwrap();
+    environment.write_file_bytes("/plugin/plugin.wasm", WASM_PLUGIN_BYTES).unwrap();
+    let plugin_json = serde_json::json!({ "schemaVersion": 2, "name": "test-plugin", "version": "0.2.0", "any": { "reference": "./plugin.wasm" } });
+    environment.write_file("/plugin/plugin.json", &plugin_json.to_string()).unwrap();
+    let plugin_source = PluginSourceReference {
+      path_source: PathSource::new_local(environment.canonicalize("/plugin/plugin.json").unwrap()),
+      checksum: None,
+    };
+    let cache_item = PluginCache::new(Downloader::for_testing(&environment))
+      .get_plugin_cache_item(&plugin_source)
+      .await?;
+    assert_eq!(cache_item.plugin_kind, PluginKind::Wasm);
+    assert!(cache_item.was_set_up);
+    let _ = environment.take_stderr_messages();
+
+    // changing the Wasm file sets it up again
+    environment.write_file_bytes("/plugin/plugin.wasm", WASM_PLUGIN_0_1_0_BYTES).unwrap();
+    let cache_item = PluginCache::new(Downloader::for_testing(&environment))
+      .get_plugin_cache_item(&plugin_source)
+      .await?;
+    assert_eq!(cache_item.plugin_kind, PluginKind::Wasm);
+    assert_eq!(cache_item.info.version, "0.1.0");
+    let _ = environment.take_stderr_messages();
     Ok(())
   }
 }

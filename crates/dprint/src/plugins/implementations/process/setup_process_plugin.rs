@@ -11,11 +11,15 @@ use std::str;
 use thiserror::Error;
 
 use crate::environment::Environment;
+use crate::plugins::implementations::SetupPluginDest;
 use crate::plugins::implementations::SetupPluginResult;
+use crate::plugins::implementations::wasm::SetupWasmPluginError;
+use crate::plugins::implementations::wasm::setup_wasm_plugin;
 use crate::utils::Downloader;
 use crate::utils::ExtractZipError;
 use crate::utils::LogLevel;
 use crate::utils::PathSource;
+use crate::utils::PluginKind;
 use crate::utils::ResolveUrlOrFilePathError;
 use crate::utils::UntrustedDownloadError;
 use crate::utils::VerifyChecksumError;
@@ -59,6 +63,8 @@ pub enum SetupProcessPluginError {
   Io(#[from] std::io::Error),
   #[error(transparent)]
   Communicator(#[from] FormatError),
+  #[error(transparent)]
+  SetupWasm(#[from] SetupWasmPluginError),
   #[error("Plugin zip file did not contain required executable at: {}", .0.display())]
   MissingExecutable(PathBuf),
   #[error("Plugin zip file did not contain the file at {} that's in the command of the process plugin's manifest file.", .0.display())]
@@ -73,6 +79,8 @@ pub enum SetupProcessPluginError {
   InvalidChecksum { reference: String, err: VerifyChecksumError },
   #[error("Expected a checksum in the process plugin's manifest file for '{reference}' because it's downloaded or in an npm package.")]
   MissingChecksum { reference: String },
+  #[error("The process plugin's manifest file has a command for '{reference}', which is a Wasm plugin. Remove the command.")]
+  CommandForWasm { reference: String },
 }
 
 impl SetupProcessPluginError {
@@ -84,12 +92,14 @@ impl SetupProcessPluginError {
       | Self::ExtractZip(_)
       | Self::Io(_)
       | Self::Communicator(_)
+      | Self::SetupWasm(_)
       | Self::MissingExecutable(_)
       | Self::MissingCommandFile(_)
       | Self::EmptyCommand { .. }
       | Self::InvalidCommandItem { .. }
       | Self::InvalidChecksum { .. }
-      | Self::MissingChecksum { .. } => None,
+      | Self::MissingChecksum { .. }
+      | Self::CommandForWasm { .. } => None,
     }
   }
 }
@@ -171,36 +181,49 @@ fn get_plugin_executable_file_name(plugin_name: &str) -> String {
   }
 }
 
-/// Takes a url or file path and extracts the plugin into `dest_dir_path`.
-/// Returns the executable file path once complete.
+/// Takes a url or file path and extracts the plugin into the destination's
+/// process directory. Returns the executable file path once complete.
 /// If `pre_resolved_executable` is provided (npm-installed process plugins), the
 /// executable is run in place from its per-platform npm package
 /// and nothing is extracted. Otherwise the reference inside `plugin_file_bytes`
 /// is fetched as a zip and extracted, which is staged in a sibling temp dir and
 /// renamed into place so a crash mid-extract can't leave a half-populated cache.
+/// When the reference or pre-resolved executable is a Wasm file, that's set up
+/// as a Wasm plugin instead (ex. a fallback in `any` for the platforms without
+/// an executable).
 pub async fn setup_process_plugin<TEnvironment: Environment>(
   url_or_file_path: &PathSource,
   plugin_file_bytes: &[u8],
   pre_resolved_executable: Option<crate::plugins::npm_resolution::PreResolvedProcessPluginExecutable>,
   allows_unpinned_local_files: bool,
-  dest_dir_path: &Path,
+  dest: &SetupPluginDest,
   downloader: &Downloader<TEnvironment>,
 ) -> Result<SetupPluginResult, SetupProcessPluginError> {
   let environment = downloader.environment();
   if let Some(executable) = pre_resolved_executable {
+    if is_wasm_path(&executable.executable_path) {
+      let executable_source = PathSource::new_local(environment.canonicalize(&executable.executable_path)?);
+      let wasm_bytes = environment.read_file_bytes(&executable.executable_path)?;
+      return Ok(setup_wasm_plugin(&executable_source, wasm_bytes, &dest.wasm_file_path, environment).await?);
+    }
     let command = ProcessPluginCommand::executable(executable.executable_path.clone());
     let plugin_info = start_communicator_and_collect_info(command, &executable.version, executable.name, environment).await?;
     return Ok(SetupPluginResult {
       plugin_info,
       file_path: executable.executable_path,
+      plugin_kind: PluginKind::Process,
       executable_sub_path: None,
       process_command: None,
     });
   }
 
-  let plugin_zip_bytes = get_plugin_zip_bytes(url_or_file_path, plugin_file_bytes, allows_unpinned_local_files, downloader).await?;
+  let reference_bytes = get_manifest_reference_bytes(url_or_file_path, plugin_file_bytes, allows_unpinned_local_files, downloader).await?;
+  if is_wasm_reference(&reference_bytes.source) {
+    return Ok(setup_wasm_plugin(&reference_bytes.source, reference_bytes.bytes, &dest.wasm_file_path, environment).await?);
+  }
 
-  let result = setup_from_zip(dest_dir_path, plugin_zip_bytes, environment).await;
+  let dest_dir_path = &dest.process_dir_path;
+  let result = setup_from_zip(dest_dir_path, reference_bytes, environment).await;
 
   match result {
     Ok(result) => Ok(result),
@@ -215,15 +238,16 @@ pub async fn setup_process_plugin<TEnvironment: Environment>(
 
 async fn setup_from_zip<TEnvironment: Environment>(
   plugin_cache_dir_path: &Path,
-  plugin_zip_bytes: ProcessPluginZipBytes,
+  reference_bytes: ManifestReferenceBytes,
   environment: &TEnvironment,
 ) -> Result<SetupPluginResult, SetupProcessPluginError> {
-  let ProcessPluginZipBytes {
+  let ManifestReferenceBytes {
     name: plugin_name,
     version: plugin_version,
-    zip_bytes,
+    bytes: zip_bytes,
     command: manifest_command,
-  } = plugin_zip_bytes;
+    source: _,
+  } = reference_bytes;
   // stage the extract in a sibling temp dir so a crash mid-extract can't
   // leave the destination half-populated for a future run to mistake as
   // "already set up". Caller's fs_lock prevents a competing setup against
@@ -275,6 +299,7 @@ async fn setup_from_zip<TEnvironment: Environment>(
   Ok(SetupPluginResult {
     plugin_info,
     file_path,
+    plugin_kind: PluginKind::Process,
     executable_sub_path,
     process_command: manifest_command,
   })
@@ -415,13 +440,15 @@ pub struct ProcessPluginFile {
   #[serde(rename = "windows-aarch64")]
   pub windows_aarch64: Option<ProcessPluginPath>,
   /// What's used when there isn't anything for the current platform (ex. a
-  /// zip file with a script that's run by an interpreter on the path).
+  /// zip file with a script that's run by an interpreter on the path or a
+  /// Wasm plugin).
   pub any: Option<ProcessPluginPath>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessPluginPath {
+  /// A zip file with the plugin's executable or a Wasm plugin (a `.wasm` file).
   pub reference: String,
   /// The SHA-256 checksum of what the reference is, which is only optional for
   /// a file next to a local manifest that the config file references because
@@ -436,37 +463,45 @@ pub struct ProcessPluginPath {
   pub command: Option<Vec<String>>,
 }
 
-struct ProcessPluginZipBytes {
+/// What a process plugin's manifest references for the current platform,
+/// which is a zip file or a Wasm file.
+struct ManifestReferenceBytes {
   name: String,
   version: String,
-  zip_bytes: Vec<u8>,
+  source: PathSource,
+  bytes: Vec<u8>,
   command: Option<Vec<String>>,
 }
 
-async fn get_plugin_zip_bytes<TEnvironment: Environment>(
+async fn get_manifest_reference_bytes<TEnvironment: Environment>(
   url_or_file_path: &PathSource,
   plugin_file_bytes: &[u8],
   allows_unpinned_local_files: bool,
   downloader: &Downloader<TEnvironment>,
-) -> Result<ProcessPluginZipBytes, SetupProcessPluginError> {
+) -> Result<ManifestReferenceBytes, SetupProcessPluginError> {
   let environment = downloader.environment();
   let plugin_file = parse_process_plugin_file(plugin_file_bytes)?;
   let plugin_path = get_os_path(&plugin_file, environment)?;
+  let reference_source = resolve_url_or_file_path_to_path_source(&plugin_path.reference, &url_or_file_path.parent(), environment)?;
   if let Some(command) = &plugin_path.command {
+    if is_wasm_reference(&reference_source) {
+      return Err(SetupProcessPluginError::CommandForWasm {
+        reference: plugin_path.reference.clone(),
+      });
+    }
     validate_manifest_command(command, &plugin_path.reference)?;
   }
-  let plugin_zip_path = resolve_url_or_file_path_to_path_source(&plugin_path.reference, &url_or_file_path.parent(), environment)?;
   // IMPORTANT: Only the local file of a local manifest that the config file references
   // is trusted without a checksum, which is what the user put there, and not what a
   // remote manifest says to read or what's in an npm package (ex. in node_modules).
-  if plugin_path.checksum.is_none() && !(allows_unpinned_local_files && url_or_file_path.is_local() && plugin_zip_path.is_local()) {
+  if plugin_path.checksum.is_none() && !(allows_unpinned_local_files && url_or_file_path.is_local() && reference_source.is_local()) {
     return Err(SetupProcessPluginError::MissingChecksum {
       reference: plugin_path.reference.clone(),
     });
   }
-  let plugin_zip_bytes = fetch_file_or_url_bytes(&plugin_zip_path, downloader).await?;
+  let reference_bytes = fetch_file_or_url_bytes(&reference_source, downloader).await?;
   if let Some(checksum) = &plugin_path.checksum
-    && let Err(err) = verify_sha256_checksum(&plugin_zip_bytes, checksum)
+    && let Err(err) = verify_sha256_checksum(&reference_bytes, checksum)
   {
     return Err(SetupProcessPluginError::InvalidChecksum {
       reference: plugin_path.reference.clone(),
@@ -474,11 +509,12 @@ async fn get_plugin_zip_bytes<TEnvironment: Environment>(
     });
   }
 
-  Ok(ProcessPluginZipBytes {
+  Ok(ManifestReferenceBytes {
     command: plugin_path.command.clone(),
     name: plugin_file.name,
     version: plugin_file.version,
-    zip_bytes: plugin_zip_bytes,
+    source: reference_source,
+    bytes: reference_bytes,
   })
 }
 
@@ -659,6 +695,17 @@ fn validate_manifest_command(command: &[String], reference: &str) -> Result<(), 
 /// checks for both separators so it's the same on every platform.
 fn is_path_in_dir(sub_path: &str) -> bool {
   !sub_path.is_empty() && !sub_path.contains(':') && !sub_path.starts_with(['/', '\\']) && sub_path.split(['/', '\\']).all(|segment| segment != "..")
+}
+
+/// Gets whether what a manifest references is a Wasm file, which is
+/// identified by its extension like a Wasm plugin in a config file.
+fn is_wasm_reference(source: &PathSource) -> bool {
+  // an npm package's kind defaults to Wasm without an extension
+  !matches!(source, PathSource::Npm(_)) && source.plugin_kind() == Some(PluginKind::Wasm)
+}
+
+fn is_wasm_path(path: &Path) -> bool {
+  path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wasm"))
 }
 
 /// Gets the paths of the files in the plugin's directory that are in a
@@ -934,7 +981,10 @@ mod test {
         plugin_json.as_bytes(),
         None,
         false,
-        Path::new("/dest"),
+        &SetupPluginDest {
+          wasm_file_path: PathBuf::from("/dest.wasm"),
+          process_dir_path: PathBuf::from("/dest"),
+        },
         &Downloader::for_testing(&environment),
       )
       .await

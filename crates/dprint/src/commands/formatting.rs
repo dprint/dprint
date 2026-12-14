@@ -6967,6 +6967,33 @@ text_formatted"
   }
 
   #[test]
+  fn should_format_with_wasm_plugin_in_process_plugin_manifest() {
+    let manifest_url = "https://plugins.dprint.dev/test-plugin.json";
+    let manifest = serde_json::json!({
+      "schemaVersion": 2,
+      "name": "test-plugin",
+      "version": "0.2.0",
+      "any": { "reference": "./test-plugin.wasm", "checksum": test_helpers::get_test_wasm_plugin_checksum() },
+    })
+    .to_string();
+    let environment = TestEnvironmentBuilder::new()
+      .add_remote_wasm_plugin()
+      .with_default_config(|c| {
+        c.add_plugin(&format!("{}@{}", manifest_url, crate::utils::get_sha256_checksum(manifest.as_bytes())));
+      })
+      .write_file("/test.txt", "text")
+      .build();
+    environment.add_remote_file_bytes(manifest_url, manifest.into_bytes());
+    run_test_cli(vec!["fmt", "*.*"], &environment).unwrap();
+    assert_eq!(
+      environment.take_stderr_messages(),
+      vec!["Compiling https://plugins.dprint.dev/test-plugin.wasm"]
+    );
+    assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
+    assert_eq!(environment.read_file("/test.txt").unwrap(), "text_formatted");
+  }
+
+  #[test]
   fn should_resolve_wasm_plugin_behind_redirect() {
     // Regression test: GitHub Releases redirects .wasm URLs to a CDN URL without
     // the .wasm extension. Plugin type detection must use the original URL.
@@ -8468,6 +8495,115 @@ text_formatted"
     assert_eq!(environment.read_file("/file.txt_ps").unwrap(), "text_formatted_process");
 
     let _ = environment.take_stderr_messages(); // drain process-plugin extract progress
+  }
+
+  /// A manifest whose only entry is a Wasm plugin for any platform.
+  fn wasm_fallback_plugin_json(reference: &str, checksum: &str) -> String {
+    serde_json::json!({
+      "schemaVersion": 2,
+      "name": "test-plugin",
+      "version": "0.2.0",
+      "any": { "reference": reference, "checksum": checksum },
+    })
+    .to_string()
+  }
+
+  fn add_npm_package(environment: &TestEnvironment, name: &str, version: &str, tarball: Vec<u8>) {
+    let packument = serde_json::json!({
+      "versions": {
+        version: { "dist": { "tarball": format!("https://registry.npmjs.org/{name}/-/{name}-{version}.tgz") } }
+      }
+    });
+    environment.add_remote_file_bytes(&format!("https://registry.npmjs.org/{name}"), packument.to_string().into_bytes());
+    environment.add_remote_file_bytes(&format!("https://registry.npmjs.org/{name}/-/{name}-{version}.tgz"), tarball);
+  }
+
+  #[test]
+  fn should_format_with_versioned_npm_process_plugin_with_npm_wasm_reference() {
+    use crate::test_helpers::create_test_npm_tarball;
+    use crate::utils::get_sha256_checksum;
+
+    let wasm_tarball = create_test_npm_tarball(&[("package/plugin.wasm", test_helpers::WASM_PLUGIN_BYTES)]);
+    let plugin_json = wasm_fallback_plugin_json("npm:test-plugin-wasm@0.2.0/plugin.wasm", &get_sha256_checksum(&wasm_tarball));
+    let top_tarball = create_test_npm_tarball(&[("package/plugin.json", plugin_json.as_bytes())]);
+    let environment = TestEnvironmentBuilder::new()
+      .with_local_config("/dprint.json", |c| {
+        c.add_plugin(&format!("npm:test-plugin@1.0.0/plugin.json@{}", get_sha256_checksum(&top_tarball)));
+      })
+      .write_file("/file.txt", "text")
+      .build();
+    add_npm_package(&environment, "test-plugin", "1.0.0", top_tarball);
+    add_npm_package(&environment, "test-plugin-wasm", "0.2.0", wasm_tarball);
+
+    run_test_cli(vec!["fmt", "/file.txt"], &environment).unwrap();
+    assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
+    assert_eq!(environment.read_file("/file.txt").unwrap(), "text_formatted");
+    let wasm_dir = environment.get_cache_dir().join("npm/registry.npmjs.org/test-plugin-wasm@0.2.0");
+    assert_eq!(
+      environment.take_stderr_messages(),
+      vec![format!(
+        "Compiling {}",
+        environment.canonicalize(wasm_dir.join("plugin.wasm")).unwrap().display()
+      )]
+    );
+
+    // it's cached as a Wasm plugin
+    environment.write_file("/file.txt", "text").unwrap();
+    run_test_cli(vec!["fmt", "/file.txt"], &environment).unwrap();
+    assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
+    assert_eq!(environment.take_stderr_messages(), Vec::<String>::new());
+  }
+
+  #[test]
+  fn should_format_with_versioned_npm_process_plugin_with_relative_wasm_reference() {
+    use crate::test_helpers::create_test_npm_tarball;
+    use crate::utils::get_sha256_checksum;
+
+    let plugin_json = wasm_fallback_plugin_json("./plugin.wasm", &test_helpers::get_test_wasm_plugin_checksum());
+    let tarball = create_test_npm_tarball(&[
+      ("package/plugin.json", plugin_json.as_bytes()),
+      ("package/plugin.wasm", test_helpers::WASM_PLUGIN_BYTES),
+    ]);
+    let environment = TestEnvironmentBuilder::new()
+      .with_local_config("/dprint.json", |c| {
+        c.add_plugin(&format!("npm:test-plugin@1.0.0/plugin.json@{}", get_sha256_checksum(&tarball)));
+      })
+      .write_file("/file.txt", "text")
+      .build();
+    add_npm_package(&environment, "test-plugin", "1.0.0", tarball);
+
+    run_test_cli(vec!["fmt", "/file.txt"], &environment).unwrap();
+    assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
+    assert_eq!(environment.read_file("/file.txt").unwrap(), "text_formatted");
+    let _ = environment.take_stderr_messages();
+  }
+
+  #[test]
+  fn should_format_with_unversioned_npm_process_plugin_with_npm_wasm_reference() {
+    // the checksum isn't verified for what's in node_modules
+    let plugin_json = wasm_fallback_plugin_json("npm:test-plugin-wasm@0.2.0/plugin.wasm", "unverified");
+    let environment = TestEnvironmentBuilder::new()
+      .with_local_config("/dprint.json", |c| {
+        c.add_plugin("npm:test-plugin/plugin.json");
+      })
+      .write_file("/node_modules/test-plugin/plugin.json", plugin_json.as_bytes())
+      .write_file("/node_modules/test-plugin-wasm/plugin.wasm", test_helpers::WASM_PLUGIN_BYTES)
+      .write_file("/file.txt", "text")
+      .build();
+
+    run_test_cli(vec!["fmt", "/file.txt"], &environment).unwrap();
+    assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
+    assert_eq!(environment.read_file("/file.txt").unwrap(), "text_formatted");
+    let _ = environment.take_stderr_messages();
+
+    // a change to the Wasm file sets it up again
+    environment
+      .write_file_bytes("/node_modules/test-plugin-wasm/plugin.wasm", test_helpers::WASM_PLUGIN_0_1_0_BYTES)
+      .unwrap();
+    environment.write_file("/file.txt", "text").unwrap();
+    run_test_cli(vec!["fmt", "/file.txt"], &environment).unwrap();
+    assert_eq!(environment.take_stdout_messages(), vec![get_singular_formatted_text()]);
+    assert_eq!(environment.take_stderr_messages().len(), 1, "compiles again");
   }
 
   #[test]
