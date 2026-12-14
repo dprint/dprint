@@ -31,6 +31,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::arg_parser::LineRange;
 use crate::environment::Environment;
+use crate::format_diagnostics::get_file_error_message;
+use crate::format_diagnostics::with_file_text;
+use crate::format_diagnostics::without_file_text;
 use crate::incremental::IncrementalFile;
 use crate::plugins::FormatThreadFormatter;
 use crate::plugins::ThreadHostFormat;
@@ -396,6 +399,7 @@ where
     line_ranges: &[LineRange],
   ) -> Result<(Instant, Arc<Vec<u8>>), FormatError> {
     let start_instant = Instant::now();
+    let original_text = file_text;
     let mut file_text = file_text.clone();
     // go from the last range to the first so that formatting a range
     // doesn't shift the lines of the ranges that are still to be formatted
@@ -403,7 +407,13 @@ where
       let Some(range) = get_line_range_byte_range(&file_text, line_range) else {
         continue; // past the end of the text
       };
-      let (_, formatted_text) = run_single_pass_for_file_path(context, file_paths, &file_text, Some(range), &context.on_host_format).await?;
+      let result = run_single_pass_for_file_path(context, file_paths, &file_text, Some(range), &context.on_host_format).await;
+      // a range formatted before this one changed the text from what's in the file
+      let (_, formatted_text) = if Arc::ptr_eq(&file_text, original_text) {
+        result?
+      } else {
+        result.map_err(without_file_text)?
+      };
       file_text = formatted_text;
     }
     Ok((start_instant, file_text))
@@ -443,6 +453,13 @@ where
           String::new()
         },
       );
+      // the lines and columns of what the plugins report only refer to the
+      // text before a plugin changed it
+      let format_text_result = if Arc::ptr_eq(&file_text, original_text) {
+        format_text_result.map_err(|err| with_file_text(err, &file_text))
+      } else {
+        format_text_result
+      };
       if let Some(text) = format_text_result? {
         file_text = Arc::new(text)
       }
@@ -888,7 +905,7 @@ where
           return Err(err); // keep it as the current file for the retry
         }
         err => {
-          log_error!(self.environment, "Error formatting {}. Message: {}", file.path.display(), error_to_string(&err));
+          log_error!(self.environment, "{}", get_file_error_message(&file.path, &err));
           self.queue.error_count.inc();
         }
       }
@@ -927,7 +944,7 @@ where
       }
     };
     let file_text = Arc::new(file_text);
-    let formatted_text = format_pass(file_text.clone())?;
+    let formatted_text = format_pass(file_text.clone()).map_err(|err| with_file_text(err, &file_text))?;
     let formatted_text = if self.ensure_stable_format.0 && formatted_text != file_text && !self.skip_stable_format {
       // the passes are done synchronously, so this is already done once polled
       stabilize_format_text(&self.environment, file_path, formatted_text, |text| std::future::ready(format_pass(text)))
@@ -975,11 +992,11 @@ fn handle_file_error<TEnvironment: Environment>(
         ));
         semaphore.close(); // stop formatting
       } else {
-        error_logger.log_error(&format!("Error formatting {}. Message: {}", file_path.display(), error_to_string(&err)));
+        error_logger.log_error(&get_file_error_message(file_path, &RunForFilePathError::Format(err)));
       }
     }
     RunForFilePathError::TokioJoin(_) | RunForFilePathError::Io(_) => {
-      error_logger.log_error(&format!("Error formatting {}. Message: {}", file_path.display(), error_to_string(&err)));
+      error_logger.log_error(&get_file_error_message(file_path, &err));
     }
   }
 }

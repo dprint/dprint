@@ -1146,6 +1146,102 @@ mod test {
   }
 
   #[test]
+  fn should_show_location_of_plugin_error_diagnostic() {
+    let environment = TestEnvironmentBuilder::with_initialized_remote_process_plugin()
+      .write_file(
+        "/file.txt_ps",
+        concat!(
+          r#"should_error_with: {"diagnostics": [{"range": {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 11}}, "message": "Expected ';'.", "code": "TS1005"}]}"#,
+          "\nlet a = 5 b;\n"
+        ),
+      )
+      .build();
+    let error_message = run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).err().unwrap();
+    assert_eq!(
+      environment.take_stderr_messages(),
+      vec![String::from(concat!(
+        "Error formatting /file.txt_ps:2:9. Message: Expected ';'. (TS1005)\n",
+        "\n",
+        "  let a = 5 b;\n",
+        "          ~~~"
+      ))]
+    );
+    assert_eq!(error_message.to_string(), "Had 1 error formatting.");
+  }
+
+  #[test]
+  fn should_show_location_of_wasm_plugin_error_diagnostic() {
+    let environment = TestEnvironmentBuilder::with_initialized_remote_wasm_plugin()
+      .write_file(
+        "/file.txt",
+        concat!(
+          r#"should_error_with: {"diagnostics": [{"range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 6}}, "message": "Unexpected emoji."}]}"#,
+          "\nlet 😀 = 5;\n"
+        ),
+      )
+      .build();
+    let error_message = run_test_cli(vec!["fmt", "/file.txt"], &environment).err().unwrap();
+    assert_eq!(
+      environment.take_stderr_messages(),
+      vec![String::from(concat!(
+        "Error formatting /file.txt:2:5. Message: Unexpected emoji.\n",
+        "\n",
+        "  let 😀 = 5;\n",
+        "      ~"
+      ))]
+    );
+    assert_eq!(error_message.to_string(), "Had 1 error formatting.");
+  }
+
+  #[test]
+  fn should_show_locations_of_plugin_error_diagnostics() {
+    let environment = TestEnvironmentBuilder::with_initialized_remote_process_plugin()
+      .write_file(
+        "/file.txt_ps",
+        concat!(
+          concat!(
+            r#"should_error_with: {"diagnostics": [{"message": "First.", "code": 1}, "#,
+            r#"{"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 0}}, "message": "Second."}, "#,
+            r#"{"range": {"start": {"line": 2, "character": 2}, "end": {"line": 2, "character": 2}}, "message": "Third."}]}"#,
+          ),
+          "\nab\ncd\n"
+        ),
+      )
+      .build();
+    let error_message = run_test_cli(vec!["check", "/file.txt_ps"], &environment).err().unwrap();
+    assert_eq!(
+      environment.take_stderr_messages(),
+      vec![String::from(concat!(
+        "Error formatting /file.txt_ps. Message: First. (1)\n",
+        "Error formatting /file.txt_ps:2:1. Message: Second.\n",
+        "\n",
+        "  ab\n",
+        "  ~\n",
+        "Error formatting /file.txt_ps:3:3. Message: Third.\n",
+        "\n",
+        "  cd\n",
+        "    ~",
+      ))]
+    );
+    assert_eq!(error_message.to_string(), "Had 1 error formatting.");
+  }
+
+  #[test]
+  fn should_show_plugin_error_diagnostic_for_stdin() {
+    let environment = TestEnvironmentBuilder::with_initialized_remote_process_plugin().build();
+    let error = run_test_cli_with_stdin(
+      vec!["fmt", "--stdin", "file.txt_ps"],
+      &environment,
+      TestStdInReader::from(
+        r#"should_error_with: {"diagnostics": [{"range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 3}}, "message": "Expected ';'."}]}"#,
+      ),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.to_string(), "Line 2, column 3: Expected ';'.");
+  }
+
+  #[test]
   fn should_handle_wasm_plugin_panicking() {
     let environment = TestEnvironmentBuilder::with_initialized_remote_wasm_and_process_plugin()
       .write_file("/file1.txt", "should_panic") // special text to make it panic

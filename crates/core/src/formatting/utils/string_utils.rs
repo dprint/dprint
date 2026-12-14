@@ -40,12 +40,7 @@ fn get_line_end_byte_pos(text: &str, pos: usize) -> usize {
 }
 
 pub fn format_diagnostic(range: Option<(usize, usize)>, message: &str, file_text: &str) -> String {
-  // the range comes from a plugin and may be outside the text, not on a char
-  // boundary, or reversed, which would panic when slicing the text
-  let range = range.map(|(start, end)| {
-    let start = floor_char_boundary(file_text, start);
-    (start, floor_char_boundary(file_text, end).max(start))
-  });
+  let range = range.map(|range| clamp_byte_range(file_text, range));
   let mut result = String::new();
   if let Some((error_start, _)) = range {
     let line_number = get_line_number_of_pos(file_text, error_start);
@@ -55,14 +50,26 @@ pub fn format_diagnostic(range: Option<(usize, usize)>, message: &str, file_text
   result.push_str(message);
   if let Some(range) = range {
     result.push_str("\n\n");
-    let code = get_range_text_highlight(file_text, range)
-      .lines()
-      .map(|l| format!("  {}", l)) // indent
-      .collect::<Vec<_>>()
-      .join("\n");
-    result.push_str(&code);
+    result.push_str(&format_code_frame(file_text, range));
   }
   result
+}
+
+/// Gets the indented lines of the text around the byte range with the range
+/// underlined.
+pub fn format_code_frame(file_text: &str, byte_range: (usize, usize)) -> String {
+  get_range_text_highlight(file_text, clamp_byte_range(file_text, byte_range))
+    .lines()
+    .map(|l| format!("  {}", l)) // indent
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+fn clamp_byte_range(file_text: &str, (start, end): (usize, usize)) -> (usize, usize) {
+  // the range comes from a plugin and may be outside the text, not on a char
+  // boundary, or reversed, which would panic when slicing the text
+  let start = floor_char_boundary(file_text, start);
+  (start, floor_char_boundary(file_text, end).max(start))
 }
 
 /// Gets the closest position at or before the byte position that's on a char boundary.

@@ -236,6 +236,9 @@ impl AsyncPluginHandler for TestProcessPluginHandler {
       format!("{}{}", text, request.file_path.display())
     } else if file_text == "should_error" {
       return Err("Did error.".into());
+    } else if let Some(text) = file_text.strip_prefix("should_error_with: ") {
+      // errors with the rest of the first line as the message
+      return Err(text.lines().next().unwrap_or_default().into());
     } else if file_text == "spawn_pipe_holder" {
       // spawn a subprocess that inherits and holds open this process' stdio pipes
       let exe = std::env::current_exe()?;

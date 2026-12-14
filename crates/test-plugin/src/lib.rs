@@ -221,6 +221,9 @@ impl SyncPluginHandler<Configuration> for TestWasmPlugin {
       )
     } else if file_text == "should_error" {
       return Err(FormatError::new("Did error."));
+    } else if let Some(text) = file_text.strip_prefix("should_error_with: ") {
+      // errors with the rest of the first line as the message
+      return Err(FormatError::new(text.lines().next().unwrap_or_default().to_string()));
     } else if file_text == "should_panic" {
       self.has_panicked = true;
       panic!("Test panic")
