@@ -1151,7 +1151,7 @@ mod test {
       .write_file(
         "/file.txt_ps",
         concat!(
-          r#"should_error_with: {"line": 1, "column": 8, "endColumn": 11, "message": "Expected ';'."}"#,
+          r#"should_error_with: {"diagnostics": [{"range": {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 11}}, "message": "Expected ';'.", "code": "TS1005"}]}"#,
           "\nlet a = 5 b;\n"
         ),
       )
@@ -1160,7 +1160,7 @@ mod test {
     assert_eq!(
       environment.take_stderr_messages(),
       vec![String::from(concat!(
-        "Error formatting /file.txt_ps:2:9. Message: Expected ';'.\n",
+        "Error formatting /file.txt_ps:2:9. Message: Expected ';'. (TS1005)\n",
         "\n",
         "  let a = 5 b;\n",
         "          ~~~"
@@ -1175,7 +1175,7 @@ mod test {
       .write_file(
         "/file.txt",
         concat!(
-          r#"should_error_with: [{"line": 1, "column": 4, "endColumn": 6, "message": "Unexpected emoji."}]"#,
+          r#"should_error_with: {"diagnostics": [{"range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 6}}, "message": "Unexpected emoji."}]}"#,
           "\nlet 😀 = 5;\n"
         ),
       )
@@ -1199,7 +1199,11 @@ mod test {
       .write_file(
         "/file.txt_ps",
         concat!(
-          r#"should_error_with: [{"message": "First."}, {"line": 1, "message": "Second."}, {"line": 2, "column": 2, "message": "Third."}]"#,
+          concat!(
+            r#"should_error_with: {"diagnostics": [{"message": "First.", "code": 1}, "#,
+            r#"{"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 0}}, "message": "Second."}, "#,
+            r#"{"range": {"start": {"line": 2, "character": 2}, "end": {"line": 2, "character": 2}}, "message": "Third."}]}"#,
+          ),
           "\nab\ncd\n"
         ),
       )
@@ -1208,11 +1212,11 @@ mod test {
     assert_eq!(
       environment.take_stderr_messages(),
       vec![String::from(concat!(
-        "Error formatting /file.txt_ps. Message: First.\n",
-        "Error formatting /file.txt_ps:2. Message: Second.\n",
+        "Error formatting /file.txt_ps. Message: First. (1)\n",
+        "Error formatting /file.txt_ps:2:1. Message: Second.\n",
         "\n",
         "  ab\n",
-        "  ~~\n",
+        "  ~\n",
         "Error formatting /file.txt_ps:3:3. Message: Third.\n",
         "\n",
         "  cd\n",
@@ -1228,7 +1232,9 @@ mod test {
     let error = run_test_cli_with_stdin(
       vec!["fmt", "--stdin", "file.txt_ps"],
       &environment,
-      TestStdInReader::from(r#"should_error_with: {"line": 1, "column": 2, "message": "Expected ';'."}"#),
+      TestStdInReader::from(
+        r#"should_error_with: {"diagnostics": [{"range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 3}}, "message": "Expected ';'."}]}"#,
+      ),
     )
     .err()
     .unwrap();
