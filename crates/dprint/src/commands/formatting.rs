@@ -1170,6 +1170,30 @@ mod test {
   }
 
   #[test]
+  fn should_show_location_of_wasm_plugin_error_diagnostic() {
+    let environment = TestEnvironmentBuilder::with_initialized_remote_wasm_plugin()
+      .write_file(
+        "/file.txt",
+        concat!(
+          r#"should_error_with: [{"line": 1, "column": 4, "endColumn": 6, "message": "Unexpected emoji."}]"#,
+          "\nlet 😀 = 5;\n"
+        ),
+      )
+      .build();
+    let error_message = run_test_cli(vec!["fmt", "/file.txt"], &environment).err().unwrap();
+    assert_eq!(
+      environment.take_stderr_messages(),
+      vec![String::from(concat!(
+        "Error formatting /file.txt:2:5. Message: Unexpected emoji.\n",
+        "\n",
+        "  let 😀 = 5;\n",
+        "      ~"
+      ))]
+    );
+    assert_eq!(error_message.to_string(), "Had 1 error formatting.");
+  }
+
+  #[test]
   fn should_show_locations_of_plugin_error_diagnostics() {
     let environment = TestEnvironmentBuilder::with_initialized_remote_process_plugin()
       .write_file(
