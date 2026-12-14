@@ -296,7 +296,7 @@ impl InitializedWasmPluginInstanceV3 {
       WasmFormatResult::Error => {
         let len = self.wasm_functions.get_error_text()?;
         let text = self.receive_string(len)?;
-        Ok(Err(FormatError::new(text)))
+        Ok(Err(FormatError::from_plugin_message(text)))
       }
     }
   }

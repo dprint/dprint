@@ -173,6 +173,32 @@ let result = format_with_host(SyncHostFormatRequest {
 
 For example, this function is used by the markdown plugin to format code blocks.
 
+## Error diagnostics
+
+When formatting fails, the error message may be a JSON serialized diagnostic or an array of them, which the CLI shows with the file path, line, and column of each one (ex. `Error formatting /file.ts:2:9. Message: Expected ';'.`) along with the code they point at. This applies to wasm and process plugins.
+
+```jsonc
+{
+  "message": "Expected ';'.",
+  // optional, 0-indexed
+  "line": 1,
+  // optional, 0-indexed, only used with a "line"
+  "column": 8,
+  // optional, 0-indexed, defaults to "line"
+  "endLine": 1,
+  // optional, 0-indexed and exclusive, only used with a "column"
+  "endColumn": 11
+}
+```
+
+- Columns are counted in Unicode scalar values (Rust `char`s), not bytes or UTF-16 code units.
+- The positions refer to the text the plugin was given to format.
+- Unknown properties are ignored. A message that isn't valid JSON, has no `message`, or is an empty array is shown as-is.
+- Where there's no file to point at (ex. in the editor service or when another plugin requested the format), each diagnostic is shown as `Line 2, column 9: Expected ';'.` on its own line.
+- dprint 0.67.1 and below show the JSON as-is, so only report diagnostics this way once the plugin requires a newer CLI.
+
+With `dprint-core`, serialize a `FormatDiagnostic` or a `Vec<FormatDiagnostic>` and return it as the error (ex. `FormatError::new(serde_json::to_string(&diagnostics)?)`).
+
 ## Schema Version 4 Overview
 
 If you are not using `Rust`, then you must implement a lot of low level functionality.

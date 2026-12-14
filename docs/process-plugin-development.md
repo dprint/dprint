@@ -221,6 +221,8 @@ Message body:
 - u32 - Error message byte length
 - X bytes - Error message
 
+The error message of a format may be JSON serialized diagnostics. See [error diagnostics](./wasm-plugin-development.md#error-diagnostics).
+
 Response: No response
 
 #### `3` - Shut down the process (CLI to Plugin)

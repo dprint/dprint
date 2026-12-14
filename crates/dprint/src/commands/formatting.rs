@@ -1146,6 +1146,72 @@ mod test {
   }
 
   #[test]
+  fn should_show_location_of_plugin_error_diagnostic() {
+    let environment = TestEnvironmentBuilder::with_initialized_remote_process_plugin()
+      .write_file(
+        "/file.txt_ps",
+        concat!(
+          r#"should_error_with: {"line": 1, "column": 8, "endColumn": 11, "message": "Expected ';'."}"#,
+          "\nlet a = 5 b;\n"
+        ),
+      )
+      .build();
+    let error_message = run_test_cli(vec!["fmt", "/file.txt_ps"], &environment).err().unwrap();
+    assert_eq!(
+      environment.take_stderr_messages(),
+      vec![String::from(concat!(
+        "Error formatting /file.txt_ps:2:9. Message: Expected ';'.\n",
+        "\n",
+        "  let a = 5 b;\n",
+        "          ~~~"
+      ))]
+    );
+    assert_eq!(error_message.to_string(), "Had 1 error formatting.");
+  }
+
+  #[test]
+  fn should_show_locations_of_plugin_error_diagnostics() {
+    let environment = TestEnvironmentBuilder::with_initialized_remote_process_plugin()
+      .write_file(
+        "/file.txt_ps",
+        concat!(
+          r#"should_error_with: [{"message": "First."}, {"line": 1, "message": "Second."}, {"line": 2, "column": 2, "message": "Third."}]"#,
+          "\nab\ncd\n"
+        ),
+      )
+      .build();
+    let error_message = run_test_cli(vec!["check", "/file.txt_ps"], &environment).err().unwrap();
+    assert_eq!(
+      environment.take_stderr_messages(),
+      vec![String::from(concat!(
+        "Error formatting /file.txt_ps. Message: First.\n",
+        "Error formatting /file.txt_ps:2. Message: Second.\n",
+        "\n",
+        "  ab\n",
+        "  ~~\n",
+        "Error formatting /file.txt_ps:3:3. Message: Third.\n",
+        "\n",
+        "  cd\n",
+        "    ~",
+      ))]
+    );
+    assert_eq!(error_message.to_string(), "Had 1 error formatting.");
+  }
+
+  #[test]
+  fn should_show_plugin_error_diagnostic_for_stdin() {
+    let environment = TestEnvironmentBuilder::with_initialized_remote_process_plugin().build();
+    let error = run_test_cli_with_stdin(
+      vec!["fmt", "--stdin", "file.txt_ps"],
+      &environment,
+      TestStdInReader::from(r#"should_error_with: {"line": 1, "column": 2, "message": "Expected ';'."}"#),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.to_string(), "Line 2, column 3: Expected ';'.");
+  }
+
+  #[test]
   fn should_handle_wasm_plugin_panicking() {
     let environment = TestEnvironmentBuilder::with_initialized_remote_wasm_and_process_plugin()
       .write_file("/file1.txt", "should_panic") // special text to make it panic

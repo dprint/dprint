@@ -607,7 +607,7 @@ fn handle_stdout_message(message: ProcessPluginMessage, context: &Rc<Context>) -
       None => {}
     },
     MessageBody::Error(response) => {
-      let err: FormatError = String::from_utf8_lossy(&response.data).into_owned().into();
+      let err = FormatError::from_plugin_message(String::from_utf8_lossy(&response.data).into_owned());
       match context.messages.take(response.message_id) {
         Some(MessageResponseChannel::Acknowledgement(channel)) => {
           let _ignore = channel.send(Err(err));

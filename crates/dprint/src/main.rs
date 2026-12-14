@@ -23,6 +23,7 @@ mod commands;
 mod configuration;
 mod env_settings;
 mod format;
+mod format_diagnostics;
 mod incremental;
 mod paths;
 mod patterns;
