@@ -921,7 +921,6 @@ dependencies = [
  "hashbrown 0.15.5",
  "indexmap",
  "libc",
- "parking_lot",
  "rustc-hash",
  "serde",
  "serde_json",
