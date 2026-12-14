@@ -290,7 +290,16 @@ mod test {
   use crate::plugins::implementations::wasm::load_instance::load_instance;
 
   #[test]
-  fn replaces_invalid_utf8_in_error_text() {
+  fn replaces_invalid_utf8_in_v3_error_text() {
+    assert_replaces_invalid_utf8_in_error_text(v3_plugin_with_error_text);
+  }
+
+  #[test]
+  fn replaces_invalid_utf8_in_v4_error_text() {
+    assert_replaces_invalid_utf8_in_error_text(v4_plugin_with_error_text);
+  }
+
+  fn assert_replaces_invalid_utf8_in_error_text(plugin_wat: fn(&[u8]) -> String) {
     let cases: [(&[u8], &str); 3] = [
       // ex. a syntax error quoting a latin-1 file
       (b"unexpected \"caf\xe9\"", "unexpected \"caf\u{FFFD}\""),
@@ -298,13 +307,11 @@ mod test {
       (b"invalid escape sequence \\x1\xc3", "invalid escape sequence \\x1\u{FFFD}"),
       ("unexpected \"café\"".as_bytes(), "unexpected \"café\""),
     ];
-    for plugin_wat in [v3_plugin_with_error_text, v4_plugin_with_error_text] {
-      for (error_text, expected) in cases {
-        let err = format_with_plugin(&plugin_wat(error_text)).unwrap_err();
-        // an error for the file, rather than one that restarts the plugin and then stops formatting
-        assert!(err.downcast_ref::<CriticalFormatError>().is_none(), "{err:#}");
-        assert_eq!(err.to_string(), expected);
-      }
+    for (error_text, expected) in cases {
+      let err = format_with_plugin(&plugin_wat(error_text)).unwrap_err();
+      // an error for the file, rather than one that restarts the plugin and then stops formatting
+      assert!(err.downcast_ref::<CriticalFormatError>().is_none(), "{err:#}");
+      assert_eq!(err.to_string(), expected);
     }
   }
 
