@@ -8,81 +8,19 @@ use crate::cache::RemoteCacheMode;
 use crate::env_settings::EnvSettings;
 use crate::environment::Environment;
 use crate::incremental::IncrementalMode;
+pub use crate::options::ConfigDiscovery;
+pub use crate::options::DiffFormat;
+pub use crate::options::FileLineRanges;
+pub use crate::options::FilePatternArgs;
+pub use crate::options::LineRange;
+pub use crate::options::ReloadArg;
+pub(crate) use crate::options::ResolveOptions;
 use crate::plugins::AutoInstall;
 use crate::utils::LogLevel;
 use crate::utils::MinimumDependencyAgeArg;
 use crate::utils::ParseMinimumDependencyAgeError;
 use crate::utils::ReadStdInError;
 use crate::utils::StdInReader;
-
-#[derive(Debug, Clone, Copy)]
-pub enum ConfigDiscovery {
-  Default,
-  Global,
-  IgnoreDescendants,
-  Disabled,
-}
-
-impl std::str::FromStr for ConfigDiscovery {
-  type Err = String;
-
-  fn from_str(s: &str) -> Result<Self, Self::Err> {
-    match s.to_ascii_lowercase().as_str() {
-      "default" | "true" | "1" => Ok(ConfigDiscovery::Default),
-      "false" | "0" => Ok(ConfigDiscovery::Disabled),
-      "global" => Ok(ConfigDiscovery::Global),
-      "ignore-descendants" => Ok(ConfigDiscovery::IgnoreDescendants),
-      _ => Err(format!("expected 'default', 'ignore-descendants' or 'false', got '{s}'")),
-    }
-  }
-}
-
-/// What `--reload` checks the server for newer versions of instead of using
-/// the cached ones.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ReloadArg {
-  /// Remote configuration files.
-  pub config: bool,
-  /// Remote plugins.
-  pub plugins: bool,
-}
-
-impl std::str::FromStr for ReloadArg {
-  type Err = String;
-
-  fn from_str(s: &str) -> Result<Self, Self::Err> {
-    match s.to_ascii_lowercase().as_str() {
-      "all" => Ok(ReloadArg { config: true, plugins: true }),
-      "config" => Ok(ReloadArg { config: true, plugins: false }),
-      "plugins" => Ok(ReloadArg { config: false, plugins: true }),
-      _ => Err(format!("expected 'config', 'plugins' or 'all', got '{s}'")),
-    }
-  }
-}
-
-impl ConfigDiscovery {
-  pub fn is_global(&self) -> bool {
-    matches!(self, ConfigDiscovery::Global)
-  }
-
-  pub fn traverse_ancestors(&self) -> bool {
-    match self {
-      ConfigDiscovery::Default => true,
-      ConfigDiscovery::IgnoreDescendants => true,
-      ConfigDiscovery::Global => false,
-      ConfigDiscovery::Disabled => false,
-    }
-  }
-
-  pub fn traverse_descendants(&self) -> bool {
-    match self {
-      ConfigDiscovery::Default => true,
-      ConfigDiscovery::IgnoreDescendants => false,
-      ConfigDiscovery::Global => false,
-      ConfigDiscovery::Disabled => false,
-    }
-  }
-}
 
 pub struct CliArgs {
   pub sub_command: SubCommand,
@@ -193,10 +131,6 @@ impl CliArgs {
     )
   }
 
-  pub fn config_discovery_arg_set(&self) -> bool {
-    self.config_discovery.is_some()
-  }
-
   pub fn config_discovery(&self, env: &impl Environment) -> ConfigDiscovery {
     match self.config_discovery {
       Some(value) => value,
@@ -206,6 +140,31 @@ impl CliArgs {
         .and_then(|value| value.to_str())
         .and_then(|value| ConfigDiscovery::from_str(value).ok())
         .unwrap_or(ConfigDiscovery::Default),
+    }
+  }
+
+  pub(crate) fn to_resolve_options(&self) -> ResolveOptions {
+    let confirm_global_config_fmt = match &self.sub_command {
+      SubCommand::Fmt(fmt) => !fmt.allow_no_files && fmt.patterns.include_patterns.is_none() && fmt.patterns.include_pattern_overrides.is_none(),
+      _ => false,
+    };
+    let stdin_file_path = match &self.sub_command {
+      SubCommand::StdInFmt(cmd) => Some(cmd.file_name_or_path.clone()),
+      _ => None,
+    };
+    ResolveOptions {
+      config: self.config.clone(),
+      plugins: self.plugins.clone(),
+      reload: self.reload,
+      config_discovery: self.config_discovery,
+      env_settings: self.env_settings.clone(),
+      auto_install: self.auto_install(),
+      allow_no_files: self.sub_command.allow_no_files(),
+      allow_skipping_paths: self.sub_command.allow_skipping_paths(),
+      stdin_file_path,
+      confirm_global_config_fmt,
+      include_patterns: self.sub_command.file_patterns().and_then(|p| p.include_patterns.clone()),
+      has_direct_plugins: false,
     }
   }
 }
@@ -278,15 +237,6 @@ impl SubCommand {
   }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DiffFormat {
-  /// dprint's own human readable diff with line numbers and colors.
-  #[default]
-  Pretty,
-  /// Standard unified diff that can be piped to other tools or applied with `patch`.
-  Unified,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub struct CheckSubCommand {
   pub patterns: FilePatternArgs,
@@ -314,73 +264,6 @@ pub struct FmtSubCommand {
   /// Lines to limit the formatting of files to. A file without any is
   /// formatted in its entirety.
   pub line_ranges: Vec<FileLineRanges>,
-}
-
-/// An inclusive range of 1-based line numbers (ex. `10-20`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LineRange {
-  pub first: usize,
-  pub last: usize,
-}
-
-/// Ranges of lines to format and the file they're for (ex. `--lines src/main.ts:10-20,35-40`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileLineRanges {
-  /// `None` when no file was specified (ex. `--lines 10-20`), which is for
-  /// the single file being formatted.
-  pub path: Option<String>,
-  pub ranges: Vec<LineRange>,
-}
-
-impl std::str::FromStr for FileLineRanges {
-  type Err = String;
-
-  fn from_str(s: &str) -> Result<Self, Self::Err> {
-    fn looks_like_line_ranges(text: &str) -> bool {
-      fn is_number(text: &str) -> bool {
-        !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
-      }
-
-      text.split(',').all(|range| {
-        let (first, last) = range.split_once('-').unwrap_or((range, range));
-        is_number(first) && is_number(last)
-      })
-    }
-
-    fn parse_line_range(text: &str) -> Result<LineRange, String> {
-      fn parse_line(text: &str) -> Result<usize, String> {
-        match text.parse::<usize>() {
-          Ok(0) => Err("line numbers start at 1".to_string()),
-          Ok(line) => Ok(line),
-          Err(_) => Err(format!("expected a line number, got '{text}'")),
-        }
-      }
-
-      // a single line number is a range of that one line
-      let (first, last) = text.split_once('-').unwrap_or((text, text));
-      let (first, last) = (parse_line(first)?, parse_line(last)?);
-      if first > last {
-        return Err(format!("the first line ({first}) was after the last line ({last})"));
-      }
-      Ok(LineRange { first, last })
-    }
-
-    // the path may contain colons (ex. C:\file.ts:10-20), so the
-    // lines are the most text at the end that looks like them
-    let Some(ranges_start) = std::iter::once(0)
-      .chain(s.match_indices(':').map(|(i, _)| i + 1))
-      .find(|start| looks_like_line_ranges(&s[*start..]))
-    else {
-      return Err(format!("expected it to end with the lines to format (ex. 10-20), got '{s}'"));
-    };
-    let path = match ranges_start {
-      0 => None,
-      1 => return Err("expected a file path before the lines".to_string()),
-      _ => Some(s[..ranges_start - 1].to_string()),
-    };
-    let ranges = s[ranges_start..].split(',').map(parse_line_range).collect::<Result<Vec<_>, _>>()?;
-    Ok(FileLineRanges { path, ranges })
-  }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -477,36 +360,6 @@ pub enum HiddenSubCommand {
   WindowsInstall(String),
   #[cfg(target_os = "windows")]
   WindowsUninstall(String),
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct FilePatternArgs {
-  /// File patterns specified on the command line or via `--stdin-files`.
-  ///
-  /// `None` means none were specified, which is different from specifying
-  /// an empty list (ex. `--stdin-files` with no lines) as that means there
-  /// are no files to format.
-  pub include_patterns: Option<Vec<String>>,
-  pub include_pattern_overrides: Option<Vec<String>>,
-  pub exclude_patterns: Vec<String>,
-  pub exclude_pattern_overrides: Option<Vec<String>>,
-  pub allow_node_modules: bool,
-  pub no_gitignore: bool,
-  pub only_staged: bool,
-  pub only_dirty: bool,
-}
-
-impl FilePatternArgs {
-  /// Whether the arguments limit the run to some of the files the
-  /// configuration would otherwise cover.
-  pub fn is_partial_run(&self) -> bool {
-    self.include_patterns.is_some()
-      || self.include_pattern_overrides.is_some()
-      || !self.exclude_patterns.is_empty()
-      || self.exclude_pattern_overrides.is_some()
-      || self.only_staged
-      || self.only_dirty
-  }
 }
 
 #[derive(Debug, Error)]

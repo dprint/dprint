@@ -26,9 +26,9 @@ use dprint_core::plugins::error_to_string;
 
 use super::Settings;
 use super::SettingsError;
-use super::get_init_config_file_text::to_cst_input;
 use super::get_settings_file_path;
 use super::read_settings;
+use super::to_cst_input;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EditorStateError {

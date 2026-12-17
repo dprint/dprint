@@ -149,6 +149,7 @@ mod test {
       log_level: LogLevel::Info,
       is_stdout_machine_readable: false,
       closed_stdout_exit_code: None,
+      ..Default::default()
     })
     .unwrap();
     let temp_dir = tempfile::tempdir().unwrap();

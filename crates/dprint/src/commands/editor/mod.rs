@@ -3,7 +3,6 @@ use dprint_core::communication::MessageReader;
 use dprint_core::communication::MessageWriter;
 use dprint_core::communication::RcIdStore;
 use dprint_core::communication::SingleThreadMessageWriter;
-use dprint_core::plugins::FormatError;
 use dprint_core::plugins::HostFormatRequest;
 use dprint_core::plugins::error_to_string;
 use std::io::ErrorKind;
@@ -18,6 +17,8 @@ use dprint_core::plugins::process::start_parent_process_checker_task;
 
 mod messages;
 
+use crate::api::DprintError;
+use crate::api::engine::DprintEngine;
 use crate::arg_parser::CliArgs;
 use crate::arg_parser::EditorServiceSubCommand;
 use crate::configuration::ResolveConfigError;
@@ -28,25 +29,12 @@ use crate::format::EnsureStableFormat;
 use crate::plugins::PluginResolver;
 use crate::resolution::PluginsScope;
 use crate::resolution::ResolvePluginsError;
-use crate::resolution::get_plugins_scope_from_args;
 use crate::resolution::resolve_plugins_scope;
 use crate::utils::Semaphore;
 
 use self::messages::EditorMessage;
 use self::messages::EditorMessageBody;
 use self::messages::FormatEditorMessageBody;
-
-#[derive(Debug, Error)]
-pub enum EditorInfoError {
-  #[error(transparent)]
-  ResolvePlugins(#[from] ResolvePluginsError),
-  #[error(transparent)]
-  ResolveConfig(#[from] ResolveConfigError),
-  #[error(transparent)]
-  Format(#[from] FormatError),
-  #[error(transparent)]
-  Serialize(#[from] serde_json::Error),
-}
 
 #[derive(Debug, Error)]
 enum EditorServiceConfigError {
@@ -60,62 +48,10 @@ pub async fn output_editor_info<TEnvironment: Environment>(
   args: &CliArgs,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> Result<(), EditorInfoError> {
-  #[derive(serde::Serialize)]
-  #[serde(rename_all = "camelCase")]
-  struct EditorInfo {
-    schema_version: u32,
-    cli_version: String,
-    config_schema_url: String,
-    plugins: Vec<EditorPluginInfo>,
-  }
-
-  #[derive(serde::Serialize)]
-  #[serde(rename_all = "camelCase")]
-  struct EditorPluginInfo {
-    name: String,
-    version: String,
-    config_key: String,
-    file_extensions: Vec<String>,
-    file_names: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    config_schema_url: Option<String>,
-    help_url: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    update_url: Option<String>,
-  }
-
-  let mut plugins = Vec::new();
-  let scope = get_plugins_scope_from_args(args, environment, plugin_resolver).await?;
-
-  scope.ensure_no_global_config_diagnostics()?;
-
-  for plugin in scope.plugins.values() {
-    let initialized_plugin = plugin.initialize().await?;
-    let file_matching = initialized_plugin.file_matching_info().await?;
-    plugins.push(EditorPluginInfo {
-      name: plugin.info().name.to_string(),
-      version: plugin.info().version.to_string(),
-      config_key: plugin.info().config_key.to_string(),
-      file_extensions: file_matching.file_extensions,
-      file_names: file_matching.file_names,
-      config_schema_url: if plugin.info().config_schema_url.trim().is_empty() {
-        None
-      } else {
-        Some(plugin.info().config_schema_url.trim().to_string())
-      },
-      help_url: plugin.info().help_url.trim().to_string(),
-      update_url: plugin.info().update_url.clone(),
-    });
-  }
-
-  environment.log_machine_readable(&serde_json::to_vec(&EditorInfo {
-    schema_version: 5,
-    cli_version: environment.cli_version(),
-    config_schema_url: "https://dprint.dev/schemas/v0.json".to_string(),
-    plugins,
-  })?);
-
+) -> Result<(), DprintError> {
+  let engine = DprintEngine::new(environment.clone(), plugin_resolver.clone());
+  let info = engine.editor_info(&args.to_resolve_options()).await?;
+  environment.log_machine_readable(&serde_json::to_vec(&info)?);
   Ok(())
 }
 

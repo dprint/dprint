@@ -1,7 +1,7 @@
-use once_cell::sync::Lazy;
 use once_cell::sync::OnceCell;
 use parking_lot::Mutex;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -39,6 +39,7 @@ use super::DownloadedFile;
 use super::Environment;
 use super::FileLock;
 use super::FilePermissions;
+#[cfg(feature = "cli")]
 use super::FilesWatcher;
 use super::PathKind;
 use super::UrlDownloader;
@@ -52,22 +53,24 @@ use crate::utils::FileStat;
 use crate::utils::LogLevel;
 use crate::utils::Logger;
 use crate::utils::LoggerOptions;
+#[cfg(feature = "cli")]
 use crate::utils::LoggerPromptTerminal;
 use crate::utils::OutputSink;
 use crate::utils::ProgressBars;
 use crate::utils::ProgressBarsCell;
 use crate::utils::PromptError;
+#[cfg(feature = "cli")]
 use crate::utils::PromptTerminal;
 use crate::utils::RealUrlDownloader;
 use crate::utils::ShowConfirmStrategy;
 use crate::utils::UnsafelyIgnoreCertificates;
 use crate::utils::is_terminal_interactive;
 use crate::utils::log_action_with_progress;
+#[cfg(feature = "cli")]
 use crate::utils::show_confirm;
+#[cfg(feature = "cli")]
 use crate::utils::show_select;
 
-// cache the cwd because it's much faster than looking it up each time
-static CACHED_CWD: OnceCell<CanonicalizedPathBuf> = OnceCell::new();
 // cache the global gitignore path because resolving it spawns a git subprocess
 // and the path is stable for the process (used by the lsp and editor-service,
 // which rebuild their file matchers on every config change)
@@ -79,10 +82,34 @@ pub struct RealEnvironmentOptions {
   pub log_level: LogLevel,
   pub is_stdout_machine_readable: bool,
   pub closed_stdout_exit_code: Option<i32>,
+  pub cwd: Option<PathBuf>,
+  pub cache_dir: Option<PathBuf>,
+  pub env_vars: Option<HashMap<OsString, OsString>>,
+  pub non_interactive: bool,
+  pub output_sink: Option<Arc<dyn OutputSink>>,
+}
+
+impl Default for RealEnvironmentOptions {
+  fn default() -> Self {
+    Self {
+      log_level: LogLevel::Info,
+      is_stdout_machine_readable: false,
+      closed_stdout_exit_code: None,
+      cwd: None,
+      cache_dir: None,
+      env_vars: None,
+      non_interactive: false,
+      output_sink: None,
+    }
+  }
 }
 
 #[derive(Clone)]
 pub struct RealEnvironment {
+  cwd: CanonicalizedPathBuf,
+  cache_dir: CanonicalizedPathBuf,
+  env_vars: Option<Arc<HashMap<OsString, OsString>>>,
+  non_interactive: bool,
   progress_bars: ProgressBarsCell,
   url_downloader: Arc<RealUrlDownloader>,
   logger: Arc<Logger>,
@@ -99,13 +126,35 @@ impl RealEnvironment {
       closed_stdout_exit_code: options.closed_stdout_exit_code,
       log_level: options.log_level,
     }));
-    let progress_bars = ProgressBarsCell::new(ProgressBars::new(&logger).map(Arc::new));
+    let progress_bars = if let Some(sink) = options.output_sink {
+      logger.set_sink(sink.clone());
+      ProgressBarsCell::new(Some(Arc::new(ProgressBars::with_sink(sink))))
+    } else if options.non_interactive {
+      ProgressBarsCell::new(None)
+    } else {
+      ProgressBarsCell::new(ProgressBars::new(&logger).map(Arc::new))
+    };
+    let cwd = match options.cwd {
+      Some(cwd) => canonicalize_path(cwd)?,
+      None => {
+        #[allow(clippy::disallowed_methods)]
+        let current_dir = std::env::current_dir().map_err(|err| io::Error::new(err.kind(), format!("Error getting current working directory: {:#}", err)))?;
+        canonicalize_path(current_dir)?
+      }
+    };
+    let env_vars = options.env_vars.filter(|m| !m.is_empty()).map(Arc::new);
+    let cache_dir = resolve_cache_dir(options.cache_dir, env_vars.as_deref())
+      .map_err(|err| io::Error::new(err.kind(), format!("Error creating cache directory: {:#}", err)))?;
     let url_downloader = Arc::new(RealUrlDownloader::new(
       progress_bars.clone(),
       logger.clone(),
       UnsafelyIgnoreCertificates::from_env(),
     ));
     let environment = RealEnvironment {
+      cwd,
+      cache_dir,
+      env_vars,
+      non_interactive: options.non_interactive,
       url_downloader,
       logger,
       progress_bars,
@@ -114,15 +163,12 @@ impl RealEnvironment {
       read_paths: Default::default(),
     };
 
-    // ensure the cache directory is created
-    match (*CACHE_DIR).as_ref() {
-      Ok(cache_dir) => cache_dir,
-      Err(err) => {
-        return Err(io::Error::new(err.kind(), format!("Error creating cache directory: {:#}", err)));
-      }
-    };
-
     Ok(environment)
+  }
+
+  /// Whether some output was lost for a reason other than the reader closing the pipe.
+  pub fn had_write_error(&self) -> bool {
+    self.logger.had_write_error()
   }
 
   /// Expands a leading `~` to the user's home directory, mirroring how git
@@ -177,6 +223,7 @@ impl RealEnvironment {
       log_level: LogLevel::Info,
       is_stdout_machine_readable: false,
       closed_stdout_exit_code: None,
+      ..Default::default()
     })
     .unwrap();
 
@@ -198,6 +245,11 @@ impl BaseFsCreateDir for RealEnvironment {
 
 impl BaseEnvVar for RealEnvironment {
   fn base_env_var_os(&self, key: &OsStr) -> Option<OsString> {
+    if let Some(env_vars) = &self.env_vars
+      && let Some(value) = env_vars.get(key)
+    {
+      return Some(value.clone());
+    }
     RealSys.base_env_var_os(key)
   }
 }
@@ -289,7 +341,7 @@ impl Environment for RealEnvironment {
   }
 
   fn env_var(&self, name: &str) -> Option<OsString> {
-    std::env::var_os(name)
+    self.base_env_var_os(OsStr::new(name))
   }
 
   fn read_file(&self, file_path: impl AsRef<Path>) -> io::Result<String> {
@@ -316,6 +368,7 @@ impl Environment for RealEnvironment {
 
   fn get_staged_files(&self) -> io::Result<Vec<PathBuf>> {
     let output = Command::new("git")
+      .current_dir(self.cwd())
       .arg("diff")
       .arg("--name-only")
       .arg("--relative")
@@ -332,10 +385,11 @@ impl Environment for RealEnvironment {
     // that aren't gitignored. each is gathered the same way `get_staged_files`
     // gathers staged files so the behaviour (e.g. renamed files yielding their
     // new path, deletions being skipped) stays consistent.
-    fn git_lines(args: &[&str]) -> io::Result<Vec<PathBuf>> {
-      let output = Command::new("git").args(args).output()?;
+    let cwd = self.cwd();
+    let git_lines = |args: &[&str]| -> io::Result<Vec<PathBuf>> {
+      let output = Command::new("git").current_dir(&cwd).args(args).output()?;
       Ok(String::from_utf8_lossy(&output.stdout).lines().map(PathBuf::from).collect())
-    }
+    };
 
     let mut files = Vec::new();
     let mut seen = HashSet::new();
@@ -580,14 +634,7 @@ impl Environment for RealEnvironment {
   }
 
   fn cwd(&self) -> CanonicalizedPathBuf {
-    CACHED_CWD
-      .get_or_init(|| {
-        #[allow(clippy::disallowed_methods)]
-        self
-          .canonicalize(std::env::current_dir().expect("Expected to get the current working directory."))
-          .expect("expected to canonicalize the cwd")
-      })
-      .clone()
+    self.cwd.clone()
   }
 
   fn current_exe(&self) -> io::Result<PathBuf> {
@@ -630,6 +677,7 @@ impl Environment for RealEnvironment {
     std::mem::take(&mut *self.read_paths.lock())
   }
 
+  #[cfg(feature = "cli")]
   fn watch_files(&self, file_paths: &[PathBuf]) -> io::Result<FilesWatcher> {
     use notify::Watcher;
 
@@ -670,8 +718,7 @@ impl Environment for RealEnvironment {
   }
 
   fn get_cache_dir(&self) -> CanonicalizedPathBuf {
-    // ok to unwrap because this would have errored in the constructor
-    (*CACHE_DIR.as_ref().unwrap()).clone()
+    self.cache_dir.clone()
   }
 
   fn get_config_dir(&self) -> Option<PathBuf> {
@@ -710,16 +757,31 @@ impl Environment for RealEnvironment {
     SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap().as_secs()
   }
 
-  fn get_selection(&self, prompt_message: &str, item_indent_width: u16, items: &[String]) -> Result<usize, PromptError> {
-    show_select(&self.logger, "dprint", prompt_message, item_indent_width, items)
+  fn get_selection(&self, _prompt_message: &str, _item_indent_width: u16, _items: &[String]) -> Result<usize, PromptError> {
+    #[cfg(feature = "cli")]
+    {
+      show_select(&self.logger, "dprint", _prompt_message, _item_indent_width, _items)
+    }
+    #[cfg(not(feature = "cli"))]
+    {
+      Err(PromptError::SelectionCancelled)
+    }
   }
 
+  #[cfg(feature = "cli")]
   fn prompt_terminal(&self) -> Box<dyn PromptTerminal + '_> {
     Box::new(LoggerPromptTerminal::new(&self.logger))
   }
 
-  fn confirm_with_strategy(&self, strategy: &dyn ShowConfirmStrategy) -> Result<bool, PromptError> {
-    show_confirm(&self.logger, "dprint", strategy)
+  fn confirm_with_strategy(&self, _strategy: &dyn ShowConfirmStrategy) -> Result<bool, PromptError> {
+    #[cfg(feature = "cli")]
+    {
+      show_confirm(&self.logger, "dprint", _strategy)
+    }
+    #[cfg(not(feature = "cli"))]
+    {
+      Err(PromptError::ConfirmationCancelled)
+    }
   }
 
   fn run_command_get_status(&self, mut args: Vec<OsString>) -> io::Result<Option<i32>> {
@@ -729,7 +791,7 @@ impl Environment for RealEnvironment {
   }
 
   fn is_ci(&self) -> bool {
-    match std::env::var_os("CI") {
+    match self.env_var("CI") {
       Some(value) => {
         let value = value.to_string_lossy();
         matches!(value.as_ref(), "true" | "1")
@@ -739,7 +801,7 @@ impl Environment for RealEnvironment {
   }
 
   fn is_terminal_interactive(&self) -> bool {
-    is_terminal_interactive()
+    !self.non_interactive && is_terminal_interactive()
   }
 
   #[inline]
@@ -816,7 +878,7 @@ impl Environment for RealEnvironment {
     self.progress_bars.get()
   }
 
-  #[cfg(windows)]
+  #[cfg(all(windows, feature = "cli"))]
   fn ensure_system_path(&self, directory_path: &str) -> io::Result<()> {
     use winreg::RegKey;
     use winreg::enums::*;
@@ -837,7 +899,7 @@ impl Environment for RealEnvironment {
     Ok(())
   }
 
-  #[cfg(windows)]
+  #[cfg(all(windows, feature = "cli"))]
   fn remove_system_path(&self, directory_path: &str) -> io::Result<()> {
     use winreg::RegKey;
     use winreg::enums::*;
@@ -872,14 +934,24 @@ fn canonicalize_path(path: impl AsRef<Path>) -> io::Result<CanonicalizedPathBuf>
 
 const CACHE_DIR_ENV_VAR_NAME: &str = "DPRINT_CACHE_DIR";
 
-static CACHE_DIR: Lazy<io::Result<CanonicalizedPathBuf>> = Lazy::new(|| {
-  #[allow(clippy::disallowed_methods)]
-  let get_env_var = |var_name: &str| std::env::var(var_name).ok();
-  let cache_dir = get_cache_dir_internal(get_env_var, dirs::cache_dir)?;
+fn resolve_cache_dir(explicit_cache_dir: Option<PathBuf>, env_vars: Option<&HashMap<OsString, OsString>>) -> io::Result<CanonicalizedPathBuf> {
+  let get_env_var = |var_name: &str| {
+    if let Some(env_vars) = env_vars
+      && let Some(value) = env_vars.get(OsStr::new(var_name))
+    {
+      return value.to_str().map(String::from);
+    }
+    #[allow(clippy::disallowed_methods)]
+    std::env::var(var_name).ok()
+  };
+  let cache_dir = match explicit_cache_dir {
+    Some(dir_path) => dir_path,
+    None => get_cache_dir_internal(get_env_var, dirs::cache_dir)?,
+  };
   #[allow(clippy::disallowed_methods)]
   std::fs::create_dir_all(&cache_dir).map_err(|err| create_cache_dir_error(&cache_dir, err, get_env_var))?;
   canonicalize_path(cache_dir)
-});
+}
 
 fn get_cache_dir_internal(get_env_var: impl Fn(&str) -> Option<String>, get_user_cache_dir: impl FnOnce() -> Option<PathBuf>) -> io::Result<PathBuf> {
   if let Some(dir_path) = get_env_var(CACHE_DIR_ENV_VAR_NAME)
@@ -1159,6 +1231,7 @@ fn get_environ_var(environ: &[OsString], var_name: &str) -> Option<String> {
 mod test {
   use super::*;
 
+  #[cfg(feature = "cli")]
   #[test]
   fn should_watch_files_that_may_not_exist() {
     use dprint_core::async_runtime::FutureExt;
@@ -1186,6 +1259,7 @@ mod test {
       log_level: LogLevel::Info,
       is_stdout_machine_readable: false,
       closed_stdout_exit_code: None,
+      ..Default::default()
     })
     .unwrap();
     let temp_dir = tempfile::tempdir().unwrap();

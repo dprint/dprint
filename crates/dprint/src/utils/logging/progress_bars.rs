@@ -1,18 +1,25 @@
+#[cfg(feature = "cli")]
 use deno_terminal::colors;
+#[cfg(feature = "cli")]
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+#[cfg(feature = "cli")]
 use std::time::Duration;
+#[cfg(feature = "cli")]
 use std::time::SystemTime;
 
+#[cfg(feature = "cli")]
 use crate::utils::get_terminal_size;
 use crate::utils::is_terminal_interactive;
 
 use super::Logger;
+#[cfg(feature = "cli")]
 use super::LoggerRefreshItemKind;
+#[cfg(feature = "cli")]
 use super::LoggerTextItem;
 use super::OutputSink;
 
@@ -21,8 +28,10 @@ use super::OutputSink;
 // going on in dprint.
 
 /// Maximum width the bar section (elapsed text + bar) may take up.
+#[cfg(feature = "cli")]
 const MAX_BAR_SECTION_WIDTH: usize = 50;
 /// Width to assume when the terminal size can't be determined.
+#[cfg(feature = "cli")]
 const DEFAULT_TERMINAL_WIDTH: u16 = 80;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,6 +46,7 @@ pub struct ProgressBar {
 }
 
 enum ProgressBarInner {
+  #[cfg(feature = "cli")]
   Terminal {
     logger: Arc<Logger>,
     state: Arc<Mutex<InternalState>>,
@@ -58,6 +68,7 @@ impl Drop for ProgressBar {
 impl ProgressBar {
   pub fn set_position(&self, new_pos: usize) {
     match &self.inner {
+      #[cfg(feature = "cli")]
       ProgressBarInner::Terminal { pos, .. } => {
         let mut pos = pos.write();
         *pos = new_pos;
@@ -68,6 +79,7 @@ impl ProgressBar {
 
   pub fn finish(&self) {
     match &self.inner {
+      #[cfg(feature = "cli")]
       ProgressBarInner::Terminal { logger, state, .. } => {
         let mut internal_state = state.lock();
 
@@ -113,17 +125,13 @@ pub struct ProgressBars {
 }
 
 enum ProgressBarsBackend {
-  Terminal {
-    logger: Arc<Logger>,
-    state: Arc<Mutex<InternalState>>,
-  },
+  #[cfg(feature = "cli")]
+  Terminal { logger: Arc<Logger>, state: Arc<Mutex<InternalState>> },
   /// Sends the progress to the sink instead (ex. to an editor).
-  Sink {
-    sink: Arc<dyn OutputSink>,
-    next_id: AtomicUsize,
-  },
+  Sink { sink: Arc<dyn OutputSink>, next_id: AtomicUsize },
 }
 
+#[cfg(feature = "cli")]
 struct ProgressBarState {
   id: usize,
   start_time: SystemTime,
@@ -133,6 +141,7 @@ struct ProgressBarState {
   pos: Arc<RwLock<usize>>,
 }
 
+#[cfg(feature = "cli")]
 struct InternalState {
   // this ensures only one draw thread is running
   drawer_id: usize,
@@ -147,6 +156,7 @@ impl ProgressBars {
   }
 
   /// Creates a new ProgressBars or returns None when not supported.
+  #[cfg(feature = "cli")]
   pub fn new(logger: &Arc<Logger>) -> Option<Self> {
     if ProgressBars::are_supported() {
       Some(ProgressBars {
@@ -164,6 +174,12 @@ impl ProgressBars {
     }
   }
 
+  /// Creates a new ProgressBars or returns None when not supported.
+  #[cfg(not(feature = "cli"))]
+  pub fn new(_logger: &Arc<Logger>) -> Option<Self> {
+    None
+  }
+
   /// Creates progress bars that send the progress to the sink instead of
   /// drawing them.
   pub fn with_sink(sink: Arc<dyn OutputSink>) -> Self {
@@ -175,51 +191,54 @@ impl ProgressBars {
     }
   }
 
-  pub fn add_progress(&self, message: String, style: ProgressBarStyle, total_size: usize) -> ProgressBar {
-    let (logger, state) = match &self.backend {
-      ProgressBarsBackend::Terminal { logger, state } => (logger, state),
+  pub fn add_progress(&self, message: String, _style: ProgressBarStyle, total_size: usize) -> ProgressBar {
+    match &self.backend {
+      #[cfg(feature = "cli")]
+      ProgressBarsBackend::Terminal { logger, state } => {
+        let mut internal_state = state.lock();
+        let id = internal_state.progress_bar_counter;
+        let pos = Arc::new(RwLock::new(0));
+        let pb_state = ProgressBarState {
+          id,
+          start_time: SystemTime::now(),
+          message,
+          size: total_size,
+          style: _style,
+          pos: pos.clone(),
+        };
+        let pb = ProgressBar {
+          id,
+          inner: ProgressBarInner::Terminal {
+            logger: logger.clone(),
+            state: state.clone(),
+            pos,
+          },
+        };
+        internal_state.progress_bars.push(pb_state);
+        internal_state.progress_bar_counter += 1;
+
+        if internal_state.progress_bars.len() == 1 {
+          Self::start_draw_thread(logger, state, &mut internal_state);
+        }
+
+        pb
+      }
       ProgressBarsBackend::Sink { sink, next_id } => {
         let id = next_id.fetch_add(1, Ordering::Relaxed);
         sink.start_progress(id, &message, total_size);
-        return ProgressBar {
+        ProgressBar {
           id,
           inner: ProgressBarInner::Sink {
             sink: sink.clone(),
             total_size,
             is_finished: Default::default(),
           },
-        };
+        }
       }
-    };
-    let mut internal_state = state.lock();
-    let id = internal_state.progress_bar_counter;
-    let pos = Arc::new(RwLock::new(0));
-    let pb_state = ProgressBarState {
-      id,
-      start_time: SystemTime::now(),
-      message,
-      size: total_size,
-      style,
-      pos: pos.clone(),
-    };
-    let pb = ProgressBar {
-      id,
-      inner: ProgressBarInner::Terminal {
-        logger: logger.clone(),
-        state: state.clone(),
-        pos,
-      },
-    };
-    internal_state.progress_bars.push(pb_state);
-    internal_state.progress_bar_counter += 1;
-
-    if internal_state.progress_bars.len() == 1 {
-      Self::start_draw_thread(logger, state, &mut internal_state);
     }
-
-    pb
   }
 
+  #[cfg(feature = "cli")]
   fn start_draw_thread(logger: &Arc<Logger>, state: &Arc<Mutex<InternalState>>, internal_state: &mut InternalState) {
     internal_state.drawer_id += 1;
     let drawer_id = internal_state.drawer_id;
@@ -260,6 +279,7 @@ impl ProgressBars {
   }
 }
 
+#[cfg(feature = "cli")]
 fn get_progress_bar_text(terminal_width: u16, pos: usize, total: usize, pb_style: ProgressBarStyle, duration: Duration) -> String {
   let total = std::cmp::max(pos, total); // increase the total when pos > total
   let bytes_text = if pb_style == ProgressBarStyle::Download {
@@ -298,6 +318,7 @@ fn get_progress_bar_text(terminal_width: u16, pos: usize, total: usize, pb_style
   text
 }
 
+#[cfg(feature = "cli")]
 fn get_total_bars(terminal_width: u16, elapsed_text_len: usize) -> usize {
   // reserve some space at the end for the bytes text
   let available_width = (terminal_width.saturating_sub(15) as usize).min(MAX_BAR_SECTION_WIDTH);
@@ -305,6 +326,7 @@ fn get_total_bars(terminal_width: u16, elapsed_text_len: usize) -> usize {
   available_width.saturating_sub(elapsed_text_len + 3)
 }
 
+#[cfg(feature = "cli")]
 fn get_bytes_text(byte_count: usize, total_bytes: usize) -> String {
   let bytes_to_kb = 1_000;
   let bytes_to_mb = 1_000_000;
@@ -321,6 +343,7 @@ fn get_bytes_text(byte_count: usize, total_bytes: usize) -> String {
   }
 }
 
+#[cfg(feature = "cli")]
 fn get_elapsed_text(elapsed: Duration) -> String {
   let elapsed_secs = elapsed.as_secs();
   let seconds = elapsed_secs % 60;
@@ -328,7 +351,7 @@ fn get_elapsed_text(elapsed: Duration) -> String {
   format!("[{:0>2}:{:0>2}]", minutes, seconds)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cli"))]
 mod test {
   use super::*;
   use std::time::Duration;

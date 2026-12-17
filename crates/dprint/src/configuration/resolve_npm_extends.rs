@@ -631,7 +631,7 @@ fn is_json_file_name(file_name: &str) -> bool {
   file_name.ends_with(".json") || file_name.ends_with(".jsonc")
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cli"))]
 mod tests {
   use pretty_assertions::assert_eq;
 

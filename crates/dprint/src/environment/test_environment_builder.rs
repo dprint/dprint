@@ -298,7 +298,18 @@ impl TestEnvironmentBuilder {
   }
 
   pub fn initialize(&mut self) -> &mut Self {
-    test_helpers::run_test_cli(vec!["license"], &self.environment).unwrap(); // cause initialization
+    let environment = self.environment.clone();
+    environment.run_in_runtime({
+      let environment = environment.clone();
+      async move {
+        let env_settings = crate::env_settings::EnvSettings::for_testing(&environment);
+        let plugin_cache = crate::plugins::PluginCache::new(crate::utils::Downloader::new(environment.clone(), env_settings.clone()));
+        let plugin_resolver = std::rc::Rc::new(crate::plugins::PluginResolver::new(environment.clone(), plugin_cache, Default::default()));
+        let engine = crate::api::engine::DprintEngine::new(environment, plugin_resolver);
+        engine.licenses(&crate::options::ResolveOptions::new(env_settings)).await.unwrap();
+        engine.shutdown().await;
+      }
+    });
     self.environment.clear_logs();
     self
   }

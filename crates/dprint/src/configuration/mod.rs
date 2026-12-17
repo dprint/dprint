@@ -1,8 +1,10 @@
 mod deserialize_config;
 mod editor_state;
 mod get_global_config;
+#[cfg(feature = "cli")]
 mod get_init_config_file_text;
 mod get_plugin_config_map;
+#[cfg(feature = "cli")]
 mod init_plugin_options;
 mod init_preferences;
 mod manipulation;
@@ -15,8 +17,10 @@ mod types;
 pub use deserialize_config::*;
 pub use editor_state::*;
 pub use get_global_config::*;
+#[cfg(feature = "cli")]
 pub use get_init_config_file_text::*;
 pub use get_plugin_config_map::*;
+#[cfg(feature = "cli")]
 pub use init_plugin_options::*;
 pub use init_preferences::*;
 pub use manipulation::*;
@@ -48,3 +52,17 @@ pub use resolve_npm_extends::NpmExtendsResolver;
 pub use resolve_npm_extends::ResolveNpmExtendsError;
 pub use settings::*;
 pub use types::*;
+
+pub(super) fn to_cst_input(value: serde_json::Value) -> jsonc_parser::cst::CstInputValue {
+  use jsonc_parser::cst::CstInputValue;
+  use serde_json::Value;
+
+  match value {
+    Value::Null => CstInputValue::Null,
+    Value::Bool(value) => CstInputValue::Bool(value),
+    Value::Number(value) => CstInputValue::Number(value.to_string()),
+    Value::String(value) => CstInputValue::String(value),
+    Value::Array(values) => CstInputValue::Array(values.into_iter().map(to_cst_input).collect()),
+    Value::Object(entries) => CstInputValue::Object(entries.into_iter().map(|(key, value)| (key, to_cst_input(value))).collect()),
+  }
+}

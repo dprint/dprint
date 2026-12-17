@@ -1,10 +1,17 @@
+#[cfg(feature = "cli")]
 use crossterm::event::Event;
+#[cfg(feature = "cli")]
 use crossterm::event::KeyCode;
 
+#[cfg(feature = "cli")]
 use super::Logger;
+#[cfg(feature = "cli")]
 use super::LoggerRefreshItemKind;
+#[cfg(feature = "cli")]
 use super::LoggerTextItem;
+#[cfg(feature = "cli")]
 use super::PromptError;
+#[cfg(feature = "cli")]
 use crate::utils::terminal::read_terminal_key_press;
 
 pub trait ShowConfirmStrategy {
@@ -38,6 +45,7 @@ impl ShowConfirmStrategy for BasicShowConfirmStrategy<'_> {
   }
 }
 
+#[cfg(feature = "cli")]
 pub fn show_confirm(logger: &Logger, context_name: &str, strategy: &dyn ShowConfirmStrategy) -> Result<bool, PromptError> {
   let result = loop {
     let text_items = vec![LoggerTextItem::Text(strategy.render(None))];

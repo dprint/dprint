@@ -2,6 +2,7 @@ use dprint_core::plugins::error_to_string;
 use std::rc::Rc;
 use thiserror::Error;
 
+use crate::api::DprintError;
 use crate::arg_parser::CliArgs;
 use crate::arg_parser::ConfigSubCommand;
 use crate::arg_parser::ParseArgsError;
@@ -9,11 +10,8 @@ use crate::arg_parser::SubCommand;
 use crate::commands;
 use crate::commands::CheckError;
 use crate::commands::ConfigCommandError;
-use crate::commands::EditorInfoError;
 use crate::commands::FormattingCommandError;
-use crate::commands::IncrementalStateError;
 use crate::commands::InitConfigFileOptions;
-use crate::commands::OutputLicenseError;
 use crate::commands::RunLanguageServerError;
 use crate::commands::UpgradeError;
 use crate::configuration::ResolveConfigError;
@@ -113,22 +111,18 @@ impl From<ResolveScopeAndPathsError> for AppError {
   }
 }
 
+impl From<DprintError> for AppError {
+  fn from(err: DprintError) -> Self {
+    let exit_code = err.exit_code();
+    Self::new(err, exit_code)
+  }
+}
+
 impl From<FormattingCommandError> for AppError {
   fn from(err: FormattingCommandError) -> Self {
     match err {
-      FormattingCommandError::ResolveConfig(err) => err.into(),
-      FormattingCommandError::ResolvePlugins(err) => err.into(),
-      FormattingCommandError::NoPluginsFound(err) => err.into(),
-      FormattingCommandError::ResolveScopeAndPaths(err) => err.into(),
-      FormattingCommandError::ValidateScope(err) => err.into(),
+      FormattingCommandError::Dprint(err) => err.into(),
       FormattingCommandError::Check(err) => err.into(),
-      err @ (FormattingCommandError::RunParallelized(_)
-      | FormattingCommandError::GlobMatcher(_)
-      | FormattingCommandError::Format(_)
-      | FormattingCommandError::Io(_)
-      | FormattingCommandError::LineRangeForGlob { .. }
-      | FormattingCommandError::LineRangeWithoutPathMultipleFiles { .. }
-      | FormattingCommandError::LineRangeForDirectory { .. }) => Self::general(err),
     }
   }
 }
@@ -185,42 +179,12 @@ impl From<ConfigCommandError> for AppError {
         | ConfigCommandError::ResolveLatestForPackageJson { .. }
         | ConfigCommandError::ParsePackageJson { .. }
         | ConfigCommandError::DownloadInfoFile(_)
-        | ConfigCommandError::CannotSpecifyPluginsForUpdate
-        | ConfigCommandError::PluginHadDiagnostics(_) => GENERAL_EXIT_CODE,
+        | ConfigCommandError::CannotSpecifyPluginsForUpdate => GENERAL_EXIT_CODE,
       }
     }
 
     let exit_code = config_command_exit_code(&err);
     Self::new(err, exit_code)
-  }
-}
-
-impl From<OutputLicenseError> for AppError {
-  fn from(err: OutputLicenseError) -> Self {
-    match err {
-      OutputLicenseError::ResolvePlugins(err) => err.into(),
-      err @ OutputLicenseError::Format(_) => Self::general(err),
-    }
-  }
-}
-
-impl From<IncrementalStateError> for AppError {
-  fn from(err: IncrementalStateError) -> Self {
-    match err {
-      IncrementalStateError::ResolveScopeAndPaths(err) => err.into(),
-      IncrementalStateError::ValidateScope(err) => err.into(),
-      err @ IncrementalStateError::Serialize(_) => Self::general(err),
-    }
-  }
-}
-
-impl From<EditorInfoError> for AppError {
-  fn from(err: EditorInfoError) -> Self {
-    match err {
-      EditorInfoError::ResolveConfig(err) => err.into(),
-      EditorInfoError::ResolvePlugins(err) => err.into(),
-      err @ (EditorInfoError::Format(_) | EditorInfoError::Serialize(_)) => Self::general(err),
-    }
   }
 }
 
@@ -270,7 +234,7 @@ pub async fn run_cli<TEnvironment: Environment>(
       Ok(())
     }
     SubCommand::Lsp => Ok(commands::run_language_server(args, environment, plugin_resolver).await?),
-    SubCommand::ClearCache => Ok(commands::clear_cache(environment)?),
+    SubCommand::ClearCache => Ok(commands::clear_cache(environment, plugin_resolver)?),
     SubCommand::Config(cmd) => match cmd {
       ConfigSubCommand::Init { preferences: true, .. } => Ok(commands::edit_init_preferences(environment, plugin_resolver).await?),
       ConfigSubCommand::Init {

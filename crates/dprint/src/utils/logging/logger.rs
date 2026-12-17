@@ -1,7 +1,12 @@
+#[cfg(feature = "cli")]
 use console_static_text::ConsoleSize;
+#[cfg(feature = "cli")]
 use console_static_text::ConsoleStaticText;
+#[cfg(feature = "cli")]
 use crossterm::QueueableCommand;
+#[cfg(feature = "cli")]
 use crossterm::cursor;
+#[cfg(feature = "cli")]
 use crossterm::style;
 use parking_lot::Mutex;
 use std::borrow::Cow;
@@ -19,6 +24,7 @@ use parking_lot::RwLock;
 
 use super::OutputSink;
 
+#[cfg(feature = "cli")]
 use crate::utils::terminal::get_terminal_size;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,11 +63,13 @@ impl LogLevel {
   }
 }
 
+#[cfg(feature = "cli")]
 pub enum LoggerTextItem {
   Text(String),
   HangingText { text: String, indent: u16 },
 }
 
+#[cfg(feature = "cli")]
 impl LoggerTextItem {
   pub fn as_static_text_item(&self) -> console_static_text::TextItem<'_> {
     match self {
@@ -74,6 +82,7 @@ impl LoggerTextItem {
   }
 }
 
+#[cfg(feature = "cli")]
 #[derive(PartialOrd, Ord, PartialEq, Eq)]
 pub(crate) enum LoggerRefreshItemKind {
   // numbered by display order
@@ -81,6 +90,7 @@ pub(crate) enum LoggerRefreshItemKind {
   Selection = 1,
 }
 
+#[cfg(feature = "cli")]
 struct LoggerRefreshItem {
   kind: LoggerRefreshItemKind,
   text_items: Vec<LoggerTextItem>,
@@ -92,18 +102,9 @@ pub struct LoggerOptions {
   /// Whether stdout will be read by a program.
   pub is_stdout_machine_readable: bool,
   /// Code to exit with in the middle of the work when stdout is closed. Should
-  /// be `None` when the work has side effects, so that it's finished instead.
+  /// be `None` when the work has side effects or when running as a library.
   pub closed_stdout_exit_code: Option<i32>,
   pub log_level: LogLevel,
-}
-
-/// If an error other than a closed pipe occurred writing to stdout or stderr.
-static HAD_WRITE_ERROR: AtomicBool = AtomicBool::new(false);
-
-/// Whether the process should fail because some of its output was lost for a
-/// reason other than the reader closing the pipe.
-pub fn had_write_error() -> bool {
-  HAD_WRITE_ERROR.load(Ordering::Relaxed)
 }
 
 pub struct Logger {
@@ -114,6 +115,8 @@ pub struct Logger {
   log_level: AtomicU8,
   /// Where to log instead of stderr.
   sink: RwLock<Option<Arc<dyn OutputSink>>>,
+  /// Whether an error other than a closed pipe occurred writing to stdout or stderr.
+  had_write_error: Arc<AtomicBool>,
   /// Called the first time writing to a stream fails.
   on_write_error: Box<dyn Fn(LoggerWriteError) + Send + Sync>,
 }
@@ -122,30 +125,47 @@ struct LoggerState {
   last_context_name: String,
   std_out: LoggerStream,
   std_err: LoggerStream,
+  #[cfg(feature = "cli")]
   refresh_items: Vec<LoggerRefreshItem>,
+  #[cfg(feature = "cli")]
   static_text: ConsoleStaticText,
 }
 
 impl Logger {
   pub fn new(options: &LoggerOptions) -> Self {
     let closed_stdout_exit_code = options.closed_stdout_exit_code;
+    let had_write_error = Arc::new(AtomicBool::new(false));
     let std_out = stdout();
     let std_err = stderr();
     Self::with_streams(
       options,
       LoggerStream::new(LoggerStreamKind::Stdout, std_out.is_terminal(), Box::new(std_out)),
       LoggerStream::new(LoggerStreamKind::Stderr, std_err.is_terminal(), Box::new(std_err)),
-      Box::new(move |err| handle_write_error(err, closed_stdout_exit_code)),
+      had_write_error.clone(),
+      Box::new(move |err| handle_write_error(err, closed_stdout_exit_code, &had_write_error)),
     )
   }
 
-  fn with_streams(options: &LoggerOptions, std_out: LoggerStream, std_err: LoggerStream, on_write_error: Box<dyn Fn(LoggerWriteError) + Send + Sync>) -> Self {
+  /// Whether some output was lost for a reason other than the reader closing the pipe.
+  pub fn had_write_error(&self) -> bool {
+    self.had_write_error.load(Ordering::Relaxed)
+  }
+
+  fn with_streams(
+    options: &LoggerOptions,
+    std_out: LoggerStream,
+    std_err: LoggerStream,
+    had_write_error: Arc<AtomicBool>,
+    on_write_error: Box<dyn Fn(LoggerWriteError) + Send + Sync>,
+  ) -> Self {
     Logger {
       output_lock: Mutex::new(LoggerState {
         last_context_name: options.initial_context_name.clone(),
         std_out,
         std_err,
+        #[cfg(feature = "cli")]
         refresh_items: Vec::new(),
+        #[cfg(feature = "cli")]
         static_text: ConsoleStaticText::new(|| {
           let size = get_terminal_size();
           ConsoleSize {
@@ -157,6 +177,7 @@ impl Logger {
       is_stdout_machine_readable: options.is_stdout_machine_readable,
       log_level: AtomicU8::new(options.log_level as u8),
       sink: Default::default(),
+      had_write_error,
       on_write_error,
     }
   }
@@ -221,6 +242,7 @@ impl Logger {
     self.inner_log(&mut state, false, &text, context_name);
   }
 
+  #[cfg(feature = "cli")]
   pub fn log_text_items(&self, text_items: &[LoggerTextItem], context_name: &str) {
     let terminal_width = get_terminal_size().map(|s| s.cols);
     let text = render_text_items_with_width(text_items, terminal_width);
@@ -230,12 +252,13 @@ impl Logger {
   fn inner_log(&self, state: &mut LoggerState, is_std_out: bool, text: &str, context_name: &str) {
     let mut stderr_text = String::new();
 
-    // only get the terminal size if there are refresh items
+    #[cfg(feature = "cli")]
     let terminal_size = if state.refresh_items.is_empty() {
       None
     } else {
       Some(state.static_text.console_size())
     };
+    #[cfg(feature = "cli")]
     if let Some(terminal_size) = terminal_size
       && let Some(text) = state.static_text.render_clear_with_size(terminal_size)
     {
@@ -282,6 +305,7 @@ impl Logger {
     }
 
     // finally render stderr
+    #[cfg(feature = "cli")]
     if let Some(terminal_size) = terminal_size
       && let Some(text) = self.render_draw_items(state, terminal_size)
     {
@@ -294,6 +318,7 @@ impl Logger {
     }
   }
 
+  #[cfg(feature = "cli")]
   pub(crate) fn set_refresh_item(&self, kind: LoggerRefreshItemKind, text_items: Vec<LoggerTextItem>) {
     self.with_update_refresh_items(move |refresh_items| match refresh_items.binary_search_by(|i| i.kind.cmp(&kind)) {
       Ok(pos) => {
@@ -307,6 +332,7 @@ impl Logger {
     });
   }
 
+  #[cfg(feature = "cli")]
   pub(crate) fn remove_refresh_item(&self, kind: LoggerRefreshItemKind) {
     self.with_update_refresh_items(move |refresh_items| {
       if let Ok(pos) = refresh_items.binary_search_by(|i| i.kind.cmp(&kind)) {
@@ -317,6 +343,7 @@ impl Logger {
     });
   }
 
+  #[cfg(feature = "cli")]
   fn with_update_refresh_items(&self, update_refresh_items: impl FnOnce(&mut Vec<LoggerRefreshItem>)) {
     let mut state = self.output_lock.lock();
 
@@ -346,6 +373,7 @@ impl Logger {
     self.handle_write_result(result);
   }
 
+  #[cfg(feature = "cli")]
   fn render_draw_items(&self, state: &mut LoggerState, size: ConsoleSize) -> Option<String> {
     let text_items = state.refresh_items.iter().flat_map(|item| item.text_items.iter());
     let text_items = text_items.map(|i| i.as_static_text_item()).collect::<Vec<_>>();
@@ -420,9 +448,9 @@ impl LoggerWriteError {
 /// only exists to produce output (ex. `dprint check --list-different | head -1`).
 /// Otherwise, the work continues without the stream because exiting could leave
 /// a file that's being written on another thread truncated.
-fn handle_write_error(err: LoggerWriteError, closed_stdout_exit_code: Option<i32>) {
+fn handle_write_error(err: LoggerWriteError, closed_stdout_exit_code: Option<i32>, had_write_error: &AtomicBool) {
   if let Some(message) = err.message() {
-    HAD_WRITE_ERROR.store(true, Ordering::Relaxed);
+    had_write_error.store(true, Ordering::Relaxed);
     // stderr might be what failed, so ignore an error writing this
     let _ = writeln!(stderr(), "{}", message);
   }
@@ -468,11 +496,18 @@ impl LoggerStream {
 /// while a key is read (ex. a prompt waiting on a download). A newline doesn't
 /// go back to the start of the line there on unix, so it needs a carriage
 /// return.
+#[cfg(feature = "cli")]
 fn is_raw_mode_enabled() -> bool {
   crossterm::terminal::is_raw_mode_enabled().unwrap_or(false)
 }
 
+#[cfg(not(feature = "cli"))]
+fn is_raw_mode_enabled() -> bool {
+  false
+}
+
 /// Renders the text items with the specified width.
+#[cfg(feature = "cli")]
 pub fn render_text_items_with_width(text_items: &[LoggerTextItem], terminal_width: Option<u16>) -> String {
   let mut static_text = ConsoleStaticText::new(move || ConsoleSize {
     cols: terminal_width,
@@ -551,6 +586,7 @@ mod test {
 
     logger.log_stderr_with_context(LogLevel::Info, "first", "dprint");
     logger.log_stderr_with_context(LogLevel::Info, "second", "dprint");
+    #[cfg(feature = "cli")]
     logger.set_refresh_item(LoggerRefreshItemKind::ProgressBars, vec![LoggerTextItem::Text("progress".to_string())]);
 
     assert_eq!(stdout.write_count(), 0);
@@ -597,6 +633,7 @@ mod test {
       },
       LoggerStream::new(LoggerStreamKind::Stdout, false, Box::new(stdout)),
       LoggerStream::new(LoggerStreamKind::Stderr, false, Box::new(stderr)),
+      Arc::new(AtomicBool::new(false)),
       Box::new({
         let errors = errors.clone();
         move |err| errors.lock().push(err)

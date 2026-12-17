@@ -18,7 +18,6 @@ use crate::configuration::store_process_plugin_decision;
 use crate::configuration::update_editor_approvals;
 use crate::environment::Environment;
 use crate::plugins::PluginResolver;
-use crate::resolution::PluginsScopeAndPathsCollection;
 use crate::resolution::UnapprovedProcessPlugins;
 use crate::resolution::get_process_plugin_approvals;
 use crate::resolution::get_trusted_config_hash;
@@ -189,24 +188,6 @@ pub async fn allow_process_plugins_in_editors<TEnvironment: Environment>(
       config.display(),
       error_to_string(&err)
     );
-  }
-}
-
-/// Allows the editors to run the process plugins of the config files of the
-/// scopes that the user ran dprint with (ex. `dprint fmt`), like
-/// `allow_process_plugins_in_editors`.
-pub async fn allow_process_plugins_of_scopes_in_editors<TEnvironment: Environment>(
-  args: &CliArgs,
-  scopes: &PluginsScopeAndPathsCollection<TEnvironment>,
-  environment: &TEnvironment,
-  plugin_resolver: &PluginResolver<TEnvironment>,
-) {
-  // the plugins provided as arguments aren't the config file's
-  if !args.plugins.is_empty() {
-    return;
-  }
-  for config in scopes.iter().filter_map(|scope| scope.scope.config.as_ref()) {
-    allow_process_plugins_in_editors(environment, config, plugin_resolver).await;
   }
 }
 

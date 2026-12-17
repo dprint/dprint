@@ -1,46 +1,19 @@
 use std::rc::Rc;
 
-use dprint_core::plugins::FormatError;
 use dprint_core::plugins::error_to_string;
-use serde::Serialize;
-use thiserror::Error;
 
+use crate::api::DprintError;
+use crate::api::OutputFilePathsOptions;
+use crate::api::engine::DprintEngine;
 use crate::arg_parser::CliArgParserKind;
 use crate::arg_parser::CliArgs;
-use crate::arg_parser::FilePatternArgs;
 use crate::arg_parser::OutputFilePathsSubCommand;
 use crate::arg_parser::create_cli_parser;
-use crate::commands::process_plugin_approval::allow_process_plugins_of_scopes_in_editors;
-use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
 use crate::plugins::PluginResolver;
-use crate::resolution::ResolvePluginsError;
-use crate::resolution::ResolvePluginsScopeAndPathsOptions;
-use crate::resolution::ResolveScopeAndPathsError;
-use crate::resolution::ValidateScopeError;
 use crate::resolution::get_plugins_scope_from_args;
-use crate::resolution::resolve_plugins_scope_and_paths;
-use crate::utils::PathSource;
 use crate::utils::get_table_text;
 use crate::utils::is_out_of_date;
-
-#[derive(Debug, Error)]
-pub enum OutputLicenseError {
-  #[error(transparent)]
-  ResolvePlugins(#[from] ResolvePluginsError),
-  #[error(transparent)]
-  Format(#[from] FormatError),
-}
-
-#[derive(Debug, Error)]
-pub enum IncrementalStateError {
-  #[error(transparent)]
-  ResolveScopeAndPaths(#[from] ResolveScopeAndPathsError),
-  #[error(transparent)]
-  ValidateScope(#[from] ValidateScopeError),
-  #[error(transparent)]
-  Serialize(#[from] serde_json::Error),
-}
 
 pub fn output_version<TEnvironment: Environment>(environment: &TEnvironment) {
   log_stdout_info!(environment, "{} {}", env!("CARGO_PKG_NAME"), environment.cli_version());
@@ -92,68 +65,26 @@ pub async fn output_license<TEnvironment: Environment>(
   args: &CliArgs,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> Result<(), OutputLicenseError> {
-  log_stdout_info!(environment, "==== DPRINT CLI LICENSE ====");
-  log_stdout_info!(environment, include_str!("../../LICENSE"));
+) -> Result<(), DprintError> {
+  let engine = DprintEngine::new(environment.clone(), plugin_resolver.clone()).with_editor_approvals(true);
+  let licenses = engine.licenses(&args.to_resolve_options()).await?;
 
-  // now check for the plugins
-  for plugin in get_plugins_scope_from_args(args, environment, plugin_resolver).await?.plugins.values() {
-    log_stdout_info!(environment, "\n==== {} LICENSE ====", plugin.name().to_uppercase());
-    let initialized_plugin = plugin.initialize().await?;
-    log_stdout_info!(environment, &initialized_plugin.license_text().await?);
+  log_stdout_info!(environment, "==== DPRINT CLI LICENSE ====");
+  log_stdout_info!(environment, &licenses.dprint_license);
+
+  for plugin in licenses.plugins {
+    log_stdout_info!(environment, "\n==== {} LICENSE ====", plugin.name.to_uppercase());
+    log_stdout_info!(environment, &plugin.text);
   }
 
   Ok(())
 }
 
-pub fn clear_cache(environment: &impl Environment) -> std::io::Result<()> {
-  let cache_dir = environment.get_cache_dir();
-  // the language servers use the cache (ex. their plugins and session files),
-  // so they're stopped and an editor starts them again with nothing from before
-  let killed_count = environment.kill_dprint_processes_using_cache_dir(is_lsp_args);
-  log_debug!(environment, "Killed {} dprint language server processes.", killed_count);
-  remove_cache_dir_killing_processes(environment, &cache_dir)?;
+pub fn clear_cache<TEnvironment: Environment>(environment: &TEnvironment, plugin_resolver: &Rc<PluginResolver<TEnvironment>>) -> Result<(), DprintError> {
+  let engine = DprintEngine::new(environment.clone(), plugin_resolver.clone());
+  let cache_dir = engine.clear_cache()?;
   log_stdout_info!(environment, "Deleted {}", cache_dir.display());
   Ok(())
-}
-
-/// Gets whether the arguments of a dprint process, which start with the
-/// executable, run the language server. They're parsed because a flag before
-/// the subcommand may have a value (ex. `dprint --config dprint.json lsp`).
-fn is_lsp_args(args: &[String]) -> bool {
-  create_cli_parser(CliArgParserKind::Default)
-    .try_get_matches_from(args)
-    .is_ok_and(|matches| matches.subcommand_name() == Some("lsp"))
-}
-
-/// Removes the cache directory, killing running process plugins that block the
-/// deletion. A process plugin's executable can't be deleted while the process is
-/// still running (e.g. on Windows), so on failure we kill any process using a
-/// file in the directory and try again. The retry budget is twice the number of
-/// processes killed (and at least one) so that an editor such as the dprint
-/// VSCode extension restarting its process plugins between attempts is absorbed,
-/// while a process that never stays dead still terminates with the error surfaced.
-fn remove_cache_dir_killing_processes(environment: &impl Environment, cache_dir: &CanonicalizedPathBuf) -> std::io::Result<()> {
-  let mut err = match environment.remove_dir_all(cache_dir) {
-    Ok(()) => return Ok(()),
-    Err(err) => err,
-  };
-  let retries = std::cmp::max(1, environment.kill_processes_using_dir(cache_dir) * 2);
-  for _ in 0..retries {
-    match environment.remove_dir_all(cache_dir) {
-      Ok(()) => return Ok(()),
-      Err(e) => {
-        log_debug!(
-          environment,
-          "Failed deleting cache directory. Killing running processes and retrying. {}",
-          error_to_string(&e)
-        );
-        err = e;
-        environment.kill_processes_using_dir(cache_dir);
-      }
-    }
-  }
-  Err(err)
 }
 
 pub async fn output_file_paths<TEnvironment: Environment>(
@@ -161,100 +92,30 @@ pub async fn output_file_paths<TEnvironment: Environment>(
   args: &CliArgs,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> Result<(), ResolveScopeAndPathsError> {
-  let scopes = resolve_plugins_scope_and_paths(
-    args,
-    &cmd.patterns,
-    environment,
-    plugin_resolver,
-    ResolvePluginsScopeAndPathsOptions { skip_traversal: false },
-  )
-  .await?;
-  // getting what the plugins format runs them
-  allow_process_plugins_of_scopes_in_editors(args, &scopes, environment, plugin_resolver).await;
-  let file_paths = scopes.iter().flat_map(|x| x.file_paths_by_plugins.all_file_paths());
+) -> Result<(), DprintError> {
+  let engine = DprintEngine::new(environment.clone(), plugin_resolver.clone()).with_editor_approvals(true);
+  let file_paths = engine
+    .output_file_paths(
+      OutputFilePathsOptions {
+        patterns: cmd.patterns.clone(),
+      },
+      &args.to_resolve_options(),
+    )
+    .await?;
   for file_path in file_paths {
     log_stdout_info!(environment, "{}", file_path.display())
   }
   Ok(())
 }
 
-/// Outputs the signals that determine whether the incremental cache is invalidated.
-///
-/// The incremental cache for each discovered configuration file is keyed by a
-/// hash of everything that affects formatting output (plugin names, plugin
-/// versions, resolved plugin config, associations, overrides, and global
-/// config). When that hash changes the entire cache for that config is thrown
-/// away. Comparing this output across two revisions tells you, per config,
-/// whether the cache would survive: if every config's hash is unchanged you
-/// only need to format the changed files, otherwise the affected configs need
-/// a full reformat.
 pub async fn incremental_state<TEnvironment: Environment>(
   args: &CliArgs,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> Result<(), IncrementalStateError> {
-  #[derive(Serialize)]
-  #[serde(rename_all = "camelCase")]
-  struct IncrementalState {
-    configs: Vec<ConfigIncrementalState>,
-  }
-
-  #[derive(Serialize)]
-  #[serde(rename_all = "camelCase")]
-  struct ConfigIncrementalState {
-    path: String,
-    hash: String,
-    plugins: Vec<PluginIncrementalState>,
-  }
-
-  #[derive(Serialize)]
-  #[serde(rename_all = "camelCase")]
-  struct PluginIncrementalState {
-    name: String,
-    version: String,
-  }
-
-  // traverse so that descendant config files are included in the state
-  let scopes = resolve_plugins_scope_and_paths(
-    args,
-    &FilePatternArgs::default(),
-    environment,
-    plugin_resolver,
-    ResolvePluginsScopeAndPathsOptions { skip_traversal: false },
-  )
-  .await?;
-  allow_process_plugins_of_scopes_in_editors(args, &scopes, environment, plugin_resolver).await;
-
-  let cwd = environment.cwd();
-  let mut configs = Vec::new();
-  for scope_and_paths in scopes.iter() {
-    let scope = &scope_and_paths.scope;
-    let Some(config) = scope.config.as_ref() else {
-      continue;
-    };
-    scope.ensure_valid_for_cli_args(args)?;
-    configs.push(ConfigIncrementalState {
-      path: display_config_source(&config.source, &cwd),
-      // format as fixed width hex so the value is stable and easy to diff
-      hash: format!("{:016x}", scope.plugins_hash()),
-      plugins: scope
-        .plugins
-        .values()
-        .map(|plugin| PluginIncrementalState {
-          name: plugin.name().to_string(),
-          version: plugin.info().version.to_string(),
-        })
-        .collect(),
-    });
-  }
-
-  // sort by path so the output is deterministic regardless of traversal order
-  configs.sort_by(|a, b| a.path.cmp(&b.path));
-
-  let output = IncrementalState { configs };
+) -> Result<(), DprintError> {
+  let engine = DprintEngine::new(environment.clone(), plugin_resolver.clone()).with_editor_approvals(true);
+  let output = engine.incremental_state(&args.to_resolve_options()).await?;
   environment.log_machine_readable(serde_json::to_string_pretty(&output)?.as_bytes());
-
   Ok(())
 }
 
@@ -266,58 +127,12 @@ pub fn completions<TEnvironment: Environment>(shell: clap_complete::Shell, envir
   environment.log_machine_readable(&buffer);
 }
 
-/// Displays a config source relative to the cwd so the output is the same
-/// regardless of where the repository is checked out.
-fn display_config_source(source: &PathSource, cwd: &CanonicalizedPathBuf) -> String {
-  match source {
-    PathSource::Local(local) => get_relative_path(cwd, &local.path).unwrap_or_else(|| local.path.to_string_lossy().replace('\\', "/")),
-    PathSource::Remote(_) | PathSource::Npm(_) => source.to_string(),
-  }
-}
-
-/// Gets a forward slashed path from `base` to `path`, or `None` when they
-/// don't share a root (ex. different Windows drives).
-fn get_relative_path(base: &CanonicalizedPathBuf, path: &CanonicalizedPathBuf) -> Option<String> {
-  use std::path::Component;
-
-  let mut base_components = base.as_ref().components().peekable();
-  let mut path_components = path.as_ref().components().peekable();
-
-  // skip the common prefix
-  while let (Some(base_component), Some(path_component)) = (base_components.peek(), path_components.peek()) {
-    if base_component != path_component {
-      break;
-    }
-    base_components.next();
-    path_components.next();
-  }
-
-  let mut parts = Vec::new();
-  for base_component in base_components {
-    match base_component {
-      // no common root, so a relative path can't be built
-      Component::Prefix(_) | Component::RootDir => return None,
-      Component::Normal(_) => parts.push(".."),
-      Component::CurDir | Component::ParentDir => {}
-    }
-  }
-  for path_component in path_components {
-    match path_component {
-      Component::Normal(part) => parts.push(part.to_str()?),
-      // the paths are canonicalized so these shouldn't happen, but bail out
-      // rather than risk displaying a wrong relative path
-      Component::Prefix(_) | Component::RootDir | Component::CurDir | Component::ParentDir => return None,
-    }
-  }
-
-  Some(parts.join("/"))
-}
-
 #[cfg(test)]
 mod test {
   use pretty_assertions::assert_eq;
 
-  use super::*;
+  use crate::api::engine::get_relative_path;
+  use crate::environment::CanonicalizedPathBuf;
   use crate::environment::Environment;
   use crate::environment::TestEnvironment;
   use crate::environment::TestEnvironmentBuilder;

@@ -8,6 +8,7 @@ pub use wasm::WASM_CACHE_VERSION;
 pub use wasm::WASM_PLUGIN_THREAD_STACK_SIZE;
 pub use wasm::WasmError;
 pub use wasm::WasmModuleCreator;
+pub use wasm::WasmPlugin;
 pub use wasm::compile as compile_wasm;
 pub use wasm::precompile_compatibility_hash as wasm_precompile_compatibility_hash;
 
@@ -33,9 +34,9 @@ mod test {
   use dprint_core::plugins::HostFormatRequest;
   use tokio_util::sync::CancellationToken;
 
-  use crate::arg_parser::CliArgs;
-  use crate::configuration::resolve_config_from_args;
+  use crate::configuration::resolve_config;
   use crate::environment::TestEnvironmentBuilder;
+  use crate::options::ResolveOptions;
   use crate::plugins::FormatConfig;
   use crate::plugins::PluginCache;
   use crate::plugins::PluginResolver;
@@ -51,8 +52,8 @@ mod test {
       async move {
         let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
         let resolver = Rc::new(PluginResolver::new(environment.clone(), plugin_cache, Default::default()));
-        let cli_args = CliArgs::empty();
-        let config = Rc::new(resolve_config_from_args(&cli_args, &Downloader::for_testing(&environment)).await.unwrap());
+        let options = ResolveOptions::empty();
+        let config = Rc::new(resolve_config(&options, &Downloader::for_testing(&environment)).await.unwrap());
         let plugins = resolver.resolve_plugins(config.plugins.clone()).await.unwrap();
         assert_eq!(
           plugins.iter().map(|p| &p.info().name).collect::<Vec<_>>(),
@@ -116,8 +117,8 @@ mod test {
       async move {
         let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
         let resolver = Rc::new(PluginResolver::new(environment.clone(), plugin_cache, Default::default()));
-        let cli_args = CliArgs::empty();
-        let config = Rc::new(resolve_config_from_args(&cli_args, &Downloader::for_testing(&environment)).await.unwrap());
+        let options = ResolveOptions::empty();
+        let config = Rc::new(resolve_config(&options, &Downloader::for_testing(&environment)).await.unwrap());
         let plugins = resolver.resolve_plugins(config.plugins.clone()).await.unwrap();
         assert_eq!(
           plugins.iter().map(|p| &p.info().name).collect::<Vec<_>>(),

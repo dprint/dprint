@@ -1,22 +1,34 @@
+#[cfg(feature = "cli")]
 use std::cell::RefCell;
 use std::io::Write;
 use std::path::PathBuf;
+#[cfg(feature = "cli")]
 use std::rc::Rc;
 
 use deno_terminal::colors;
 use once_cell::sync::Lazy;
+#[cfg(feature = "cli")]
 use thiserror::Error;
 
-use crate::AppError;
+#[cfg(feature = "cli")]
 use crate::arg_parser::parse_args;
+#[cfg(feature = "cli")]
 use crate::env_settings::EnvSettings;
 use crate::environment::Environment;
 use crate::environment::TestEnvironment;
+#[cfg(feature = "cli")]
 use crate::plugins::PluginCache;
+#[cfg(feature = "cli")]
 use crate::plugins::PluginResolver;
+#[cfg(feature = "cli")]
 use crate::plugins::PluginResolverOptions;
+#[cfg(feature = "cli")]
+use crate::run_cli::AppError;
+#[cfg(feature = "cli")]
 use crate::run_cli::run_cli;
+#[cfg(feature = "cli")]
 use crate::utils::Downloader;
+#[cfg(feature = "cli")]
 use crate::utils::TestStdInReader;
 
 // macro lifted from Deno's codebase
@@ -156,6 +168,7 @@ fn build_tarball(files: &[(&str, &[u8], u32)], mut set_name: impl FnMut(&mut tar
   encoder.finish().unwrap()
 }
 
+#[cfg(feature = "cli")]
 #[derive(Debug, Error)]
 #[error("{inner:#}")]
 pub struct TestAppError {
@@ -163,6 +176,7 @@ pub struct TestAppError {
   inner: AppError,
 }
 
+#[cfg(feature = "cli")]
 impl TestAppError {
   #[track_caller]
   pub fn assert_exit_code(&self, exit_code: i32) {
@@ -171,6 +185,7 @@ impl TestAppError {
   }
 }
 
+#[cfg(feature = "cli")]
 impl From<AppError> for TestAppError {
   fn from(inner: AppError) -> Self {
     Self {
@@ -180,6 +195,7 @@ impl From<AppError> for TestAppError {
   }
 }
 
+#[cfg(feature = "cli")]
 impl Drop for TestAppError {
   fn drop(&mut self) {
     if std::thread::panicking() || self.inner.exit_code <= 1 {
@@ -191,10 +207,12 @@ impl Drop for TestAppError {
   }
 }
 
+#[cfg(feature = "cli")]
 pub fn run_test_cli(args: Vec<&str>, environment: &TestEnvironment) -> Result<(), TestAppError> {
   run_test_cli_with_stdin(args, environment, TestStdInReader::default())
 }
 
+#[cfg(feature = "cli")]
 pub fn run_test_cli_with_stdin(args: Vec<&str>, environment: &TestEnvironment, stdin_reader: TestStdInReader) -> Result<(), TestAppError> {
   let mut args: Vec<String> = args.into_iter().map(String::from).collect();
   args.insert(0, String::from(""));
@@ -207,6 +225,7 @@ pub fn run_test_cli_with_stdin(args: Vec<&str>, environment: &TestEnvironment, s
     PluginResolverOptions {
       reload_plugins: args.reload.plugins,
       auto_install: args.auto_install().plugins,
+      ..Default::default()
     },
   ));
   environment.set_stdout_machine_readable(args.is_stdout_machine_readable());

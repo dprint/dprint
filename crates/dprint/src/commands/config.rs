@@ -12,6 +12,10 @@ use std::rc::Rc;
 use thiserror::Error;
 use url::Url;
 
+use crate::api::DprintError;
+use crate::api::InstallPluginsOptions;
+use crate::api::OutputResolvedConfigOptions;
+use crate::api::engine::DprintEngine;
 use crate::arg_parser::CliArgs;
 use crate::arg_parser::FilePatternArgs;
 use crate::arg_parser::InstallSubCommand;
@@ -23,7 +27,6 @@ use crate::configuration::get_init_config_file_text;
 use crate::configuration::*;
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
-use crate::paths::get_plugin_names_for_file_on_disk;
 use crate::plugins::FetchNpmLatestInfo;
 use crate::plugins::InfoFilePluginInfo;
 use crate::plugins::NpmResolutionError;
@@ -45,11 +48,9 @@ use crate::plugins::read_info_file;
 use crate::plugins::read_update_url;
 use crate::plugins::resolve_dependency_age_cutoff;
 use crate::plugins::resolve_npm_latest_version;
-use crate::resolution::GetPluginResult;
 use crate::resolution::ResolvePluginsError;
 use crate::resolution::ResolvePluginsScopeAndPathsOptions;
 use crate::resolution::ResolveScopeAndPathsError;
-use crate::resolution::resolve_plugins_scope;
 use crate::resolution::resolve_plugins_scope_and_paths;
 use crate::utils::CachedDownloader;
 use crate::utils::DependencyAgeCutoff;
@@ -60,7 +61,6 @@ use crate::utils::PathSource;
 use crate::utils::PluginKind;
 use crate::utils::PromptError;
 use crate::utils::parse_npm_specifier;
-use crate::utils::pretty_print_json_text;
 
 #[derive(Debug, Error)]
 pub enum ConfigCommandError {
@@ -160,8 +160,6 @@ pub enum ConfigCommandError {
   CannotSpecifyPluginsForUpdate,
   #[error("Failed running plugin config updates")]
   RunPluginConfigUpdates(#[source] Box<ConfigCommandError>),
-  #[error("Plugin had {0} diagnostic(s)")]
-  PluginHadDiagnostics(usize),
 }
 
 pub struct InitConfigFileOptions<'a> {
@@ -403,7 +401,7 @@ async fn add_missing_plugins_to_config_file<TEnvironment: Environment>(
 
 pub async fn edit_config_file<TEnvironment: Environment>(args: &CliArgs, downloader: &Downloader<TEnvironment>) -> Result<(), ConfigCommandError> {
   let environment = downloader.environment();
-  let config_path_and_bytes = resolve_main_config_path_and_bytes(args, downloader)
+  let config_path_and_bytes = resolve_main_config_path_and_bytes(&args.to_resolve_options(), downloader)
     .await?
     .ok_or_else(|| ConfigCommandError::ConfigNotFoundForEdit {
       is_global: args.config_discovery(environment).is_global(),
@@ -1109,55 +1107,21 @@ pub async fn install_plugins<TEnvironment: Environment>(
   args: &CliArgs,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> Result<(), ConfigCommandError> {
-  // resolving the plugins is what downloads and sets them up
-  let plugins = if cmd.recursive && args.config_discovery(environment).traverse_descendants() {
-    // the directory tree is searched to find the other config files
-    let scopes = resolve_plugins_scope_and_paths(
-      args,
-      &FilePatternArgs::default(),
-      environment,
-      plugin_resolver,
-      ResolvePluginsScopeAndPathsOptions { skip_traversal: false },
-    )
+) -> Result<(), DprintError> {
+  let engine = DprintEngine::new(environment.clone(), plugin_resolver.clone()).with_editor_approvals(true);
+  let summary = engine
+    .install_plugins(InstallPluginsOptions { recursive: cmd.recursive }, &args.to_resolve_options())
     .await?;
-    if args.plugins.is_empty() {
-      for config in scopes.iter().filter_map(|scope| scope.scope.config.as_ref()) {
-        allow_process_plugins_in_editors(environment, config, plugin_resolver).await;
-      }
-    }
-    scopes
-      .iter()
-      .flat_map(|scope| scope.scope.plugins.values())
-      .map(|plugin| plugin.plugin.clone())
-      .collect::<Vec<_>>()
-  } else {
-    // only resolve the plugins, as there's no need to start them up
-    let config = resolve_config_from_args(args, plugin_resolver.downloader()).await?;
-    let plugins = plugin_resolver
-      .resolve_plugins(config.plugins.clone())
-      .await
-      .map_err(ResolvePluginsError::from)?;
-    // the plugins provided as arguments aren't the config file's
-    if args.plugins.is_empty() {
-      allow_process_plugins_in_editors(environment, &config, plugin_resolver).await;
-    }
-    plugins
-  };
 
-  let mut seen_plugins = HashSet::new();
-  for plugin in &plugins {
-    let info = plugin.info();
-    if seen_plugins.insert((&info.name, &info.version)) {
-      if plugin.was_set_up() {
-        log_stdout_info!(environment, "Installed {} {}", info.name, info.version);
-      } else {
-        // less prominent because nothing was done
-        log_stdout_info!(environment, "{}", colors::gray(format!("Already installed {} {}", info.name, info.version)));
-      }
+  for plugin in &summary.plugins {
+    if plugin.was_set_up {
+      log_stdout_info!(environment, "Installed {} {}", plugin.name, plugin.version);
+    } else {
+      // less prominent because nothing was done
+      log_stdout_info!(environment, "{}", colors::gray(format!("Already installed {} {}", plugin.name, plugin.version)));
     }
   }
-  if seen_plugins.is_empty() {
+  if summary.plugins.is_empty() {
     log_stdout_info!(environment, "No plugins to install.");
   }
 
@@ -2212,56 +2176,18 @@ pub async fn output_resolved_config<TEnvironment: Environment>(
   args: &CliArgs,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
-) -> Result<(), ConfigCommandError> {
-  let config = Rc::new(resolve_config_from_args(args, plugin_resolver.downloader()).await?);
-  let plugins_scope = resolve_plugins_scope(config.clone(), environment, plugin_resolver).await?;
-  plugins_scope.ensure_no_global_config_diagnostics()?;
-  // resolving the configuration of the plugins runs them, and the plugins provided as arguments aren't the config file's
-  if args.plugins.is_empty() {
-    allow_process_plugins_in_editors(environment, &config, plugin_resolver).await;
-  }
+) -> Result<(), DprintError> {
+  let engine = DprintEngine::new(environment.clone(), plugin_resolver.clone()).with_editor_approvals(true);
+  let output = engine
+    .output_resolved_config(
+      OutputResolvedConfigOptions {
+        file_path: cmd.file_path.as_ref().map(PathBuf::from),
+      },
+      &args.to_resolve_options(),
+    )
+    .await?;
 
-  // when a file path is provided, limit the output to only the plugins that
-  // would format that file (resolving associations, file names, and extensions
-  // the same way `dprint fmt` does). this helps debug why a plugin isn't
-  // running on a file (ex. a missing `associations` entry — see issue #794).
-  let included_plugin_names = cmd.file_path.as_ref().map(|file_path| {
-    let file_path = environment.cwd().join(file_path);
-    get_plugin_names_for_file_on_disk(&plugins_scope.plugin_name_maps, &file_path, environment)
-      .iter()
-      .collect::<HashSet<_>>()
-  });
-
-  let mut plugin_jsons = Vec::new();
-  for plugin in plugins_scope.plugins.values() {
-    if let Some(included_plugin_names) = &included_plugin_names
-      && !included_plugin_names.contains(plugin.name())
-    {
-      continue;
-    }
-    let config_key = &plugin.info().config_key;
-
-    // output its diagnostics
-    let plugin = match plugin.get_or_create_checking_config_diagnostics(environment).await? {
-      GetPluginResult::HadDiagnostics(diagnostics) => return Err(ConfigCommandError::PluginHadDiagnostics(diagnostics.len())),
-      GetPluginResult::Success(plugin) => plugin,
-    };
-
-    let text = plugin.resolved_config().await?;
-    let pretty_text = pretty_print_json_text(&text)?;
-    plugin_jsons.push(format!("\"{}\": {}", config_key, pretty_text));
-  }
-
-  environment.log_machine_readable(
-    &if plugin_jsons.is_empty() {
-      "{}".to_string()
-    } else {
-      let text = plugin_jsons.join(",\n").lines().map(|l| format!("  {}", l)).collect::<Vec<_>>().join("\n");
-      format!("{{\n{}\n}}", text)
-    }
-    .into_bytes(),
-  );
-
+  environment.log_machine_readable(output.to_json_string().as_bytes());
   Ok(())
 }
 

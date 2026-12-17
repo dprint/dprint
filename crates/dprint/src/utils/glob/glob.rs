@@ -12,7 +12,6 @@ use sys_traits::FsDirEntry;
 use sys_traits::FsReadDir;
 use thiserror::Error;
 
-use crate::arg_parser::ConfigDiscovery;
 use crate::configuration::DOT_CONFIG_DIR_NAME;
 use crate::configuration::DOT_CONFIG_FILE_NAMES;
 use crate::configuration::POSSIBLE_CONFIG_FILE_NAMES;
@@ -21,6 +20,7 @@ use crate::configuration::is_dot_config_dir;
 use crate::configuration::is_dot_config_dir_name;
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
+use crate::options::ConfigDiscovery;
 use crate::utils::fs::DirEntry;
 use crate::utils::gitignore::DirEntriesHint;
 use crate::utils::gitignore::DirGitIgnores;

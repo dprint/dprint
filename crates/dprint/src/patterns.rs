@@ -3,10 +3,10 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
-use crate::arg_parser::FilePatternArgs;
 use crate::configuration::ResolvedConfig;
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
+use crate::options::FilePatternArgs;
 use crate::utils::ExcludeMatchDetail;
 use crate::utils::GitIgnoreTree;
 use crate::utils::GitIgnoreTreeOptions;

@@ -2,6 +2,7 @@ mod auto_install;
 mod cache;
 mod cache_fs_locks;
 mod cache_meta;
+mod custom;
 mod helpers;
 mod implementations;
 mod name_resolution;
@@ -15,6 +16,8 @@ mod types;
 
 pub use auto_install::*;
 pub use cache::*;
+pub use custom::CustomPlugin;
+pub(crate) use custom::CustomPlugins;
 pub use helpers::*;
 pub use plugin::*;
 pub use plugin_info::*;

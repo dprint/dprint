@@ -6,8 +6,8 @@ use serde::Deserialize;
 use crate::environment::Environment;
 use crate::utils::HostPattern;
 
-use super::get_init_config_file_text::to_cst_input;
 use super::resolve_global_config_dir_path;
+use super::to_cst_input;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsError {

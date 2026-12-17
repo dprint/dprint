@@ -26,8 +26,10 @@ mod pretty_print_json_text;
 mod process;
 mod resolve_url_or_file_path;
 mod shebang;
+#[cfg(feature = "cli")]
 mod stdin_reader;
 mod sync;
+#[cfg(feature = "cli")]
 mod table_text;
 mod terminal;
 mod unsync;
@@ -63,8 +65,10 @@ pub use pretty_print_json_text::*;
 pub use process::*;
 pub use resolve_url_or_file_path::*;
 pub use shebang::*;
+#[cfg(feature = "cli")]
 pub use stdin_reader::*;
 pub use sync::*;
+#[cfg(feature = "cli")]
 pub use table_text::*;
 pub use terminal::*;
 pub use unsync::*;

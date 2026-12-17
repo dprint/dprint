@@ -29,9 +29,9 @@ use thiserror::Error;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::arg_parser::LineRange;
 use crate::environment::Environment;
 use crate::incremental::IncrementalFile;
+use crate::options::LineRange;
 use crate::plugins::FormatThreadFormatter;
 use crate::plugins::ThreadHostFormat;
 use crate::resolution::GetPluginResult;

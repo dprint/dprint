@@ -11,7 +11,7 @@ use jsonc_parser::cst::CstObject;
 use jsonc_parser::cst::CstRootNode;
 use jsonc_parser::json;
 
-use super::get_init_config_file_text::to_cst_input;
+use super::to_cst_input;
 use crate::plugins::PluginSourceReference;
 use crate::utils::PathSource;
 use crate::utils::PluginKind;

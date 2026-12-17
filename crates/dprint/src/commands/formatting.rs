@@ -1,56 +1,28 @@
 use deno_terminal::colors;
-use dprint_core::communication::AtomicFlag;
-use dprint_core::plugins::FormatError;
-use dprint_core::plugins::HostFormatRequest;
-use dprint_core::plugins::NullCancellationToken;
 use dprint_core::plugins::error_to_string;
-use parking_lot::Mutex;
 use serde::Serialize;
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use thiserror::Error;
 
+use crate::api::CheckOptions;
+use crate::api::DprintError;
+use crate::api::FormatOptions;
+use crate::api::FormatTextOptions;
+use crate::api::FormatTextResult;
+use crate::api::OutputFormatTimesOptions;
+use crate::api::engine::DprintEngine;
 use crate::arg_parser::CheckSubCommand;
 use crate::arg_parser::CliArgs;
 use crate::arg_parser::DiffFormat;
-use crate::arg_parser::FileLineRanges;
 use crate::arg_parser::FmtSubCommand;
-use crate::arg_parser::LineRange;
 use crate::arg_parser::OutputFormatTimesSubCommand;
 use crate::arg_parser::StdInFmtSubCommand;
-use crate::commands::process_plugin_approval::allow_process_plugins_of_scopes_in_editors;
-use crate::configuration::ResolveConfigError;
-use crate::configuration::resolve_config_from_args;
 use crate::environment::Environment;
-use crate::format::EnsureStableFormat;
-use crate::format::LineRangesByPath;
-use crate::format::RunForFilePathError;
-use crate::format::RunParallelizedError;
-use crate::format::get_line_range_byte_range;
-use crate::format::merge_line_ranges;
-use crate::format::run_parallelized;
-use crate::incremental::GetIncrementalFileOptions;
-use crate::incremental::get_incremental_file;
-use crate::paths::get_includes_base_dir;
-use crate::patterns::FileMatcher;
-use crate::patterns::FileMatcherOptions;
-use crate::patterns::get_all_file_patterns;
 use crate::plugins::PluginResolver;
-use crate::resolution::NoPluginsFoundError;
-use crate::resolution::PluginsScope;
-use crate::resolution::PluginsScopeAndPathsCollection;
-use crate::resolution::ResolvePluginsError;
-use crate::resolution::ResolvePluginsScopeAndPathsOptions;
-use crate::resolution::ResolveScopeAndPathsError;
-use crate::resolution::ValidateScopeError;
-use crate::resolution::resolve_plugins_scope;
-use crate::resolution::resolve_plugins_scope_and_paths;
-use crate::utils::AtomicCounter;
-use crate::utils::GlobMatcherError;
 use crate::utils::UnifiedDifferenceOptions;
 use crate::utils::get_difference;
 use crate::utils::get_unified_difference;
@@ -58,34 +30,9 @@ use crate::utils::get_unified_difference;
 #[derive(Debug, Error)]
 pub enum FormattingCommandError {
   #[error(transparent)]
-  ResolveConfig(#[from] ResolveConfigError),
-  #[error(transparent)]
-  ResolvePlugins(#[from] ResolvePluginsError),
-  #[error(transparent)]
-  NoPluginsFound(#[from] NoPluginsFoundError),
-  #[error(transparent)]
-  ResolveScopeAndPaths(#[from] ResolveScopeAndPathsError),
-  #[error(transparent)]
-  ValidateScope(#[from] ValidateScopeError),
+  Dprint(#[from] DprintError),
   #[error(transparent)]
   Check(#[from] CheckError),
-  #[error(transparent)]
-  RunParallelized(#[from] RunParallelizedError),
-  #[error(transparent)]
-  GlobMatcher(#[from] GlobMatcherError),
-  #[error(transparent)]
-  Format(#[from] FormatError),
-  #[error(transparent)]
-  Io(#[from] std::io::Error),
-  #[error("Lines can only be specified for a file path, but '{pattern}' is a glob.")]
-  LineRangeForGlob { pattern: String },
-  #[error(
-    "A --lines flag without a file path can only be used when formatting a single file, but {file_count} files were found. \
-    Specify the file each range is for (ex. --lines path/to/file.ts:10-20)."
-  )]
-  LineRangeWithoutPathMultipleFiles { file_count: usize },
-  #[error("Lines can only be specified for a file path, but '{}' is a directory.", path.display())]
-  LineRangeForDirectory { path: PathBuf },
 }
 
 pub async fn stdin_fmt<TEnvironment: Environment>(
@@ -94,88 +41,24 @@ pub async fn stdin_fmt<TEnvironment: Environment>(
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
 ) -> Result<(), FormattingCommandError> {
-  let mut config = resolve_config_from_args(args, plugin_resolver.downloader()).await?;
-  let resolved_file_path = if environment.is_absolute_path(&cmd.file_name_or_path) {
-    // canonicalize the file path, then check if it's in the list of file paths.
-    let resolved_file_path = environment.canonicalize_maybe_not_exists(&cmd.file_name_or_path)?;
-    // an explicitly specified config file governs explicitly specified paths
-    // anywhere, so base it at the path's root directory when the path is
-    // outside the directory its includes are based at the same way a normal
-    // `fmt` does for a path arg
-    if args.config.is_some() {
-      let file_patterns = get_all_file_patterns(&config, &cmd.patterns, &environment.cwd(), environment);
-      if !resolved_file_path.starts_with(&get_includes_base_dir(&config.base_path, &file_patterns)) {
-        let root_dir = environment.canonicalize(resolved_file_path.as_ref().ancestors().last().unwrap())?;
-        config.rebase_for_outside_paths(root_dir, /* is config arg */ true);
-      }
-    }
-    Some(resolved_file_path)
-  } else {
-    None
-  };
-  let plugins_scope = Rc::new(resolve_plugins_scope(Rc::new(config), environment, plugin_resolver).await?);
-  plugins_scope.ensure_plugins_found()?;
-  plugins_scope.ensure_no_global_config_diagnostics()?;
-
-  // if the path is absolute, then apply exclusion rules
-  if let Some(resolved_file_path) = resolved_file_path {
-    let mut file_matcher = FileMatcher::new(
-      environment.clone(),
-      FileMatcherOptions {
-        config: plugins_scope.config.as_ref().unwrap(),
-        args: &cmd.patterns,
-        root_dir: &environment.cwd(),
-        specified_file_path: Some(resolved_file_path.as_ref()),
-        detect_gitignore_changes: false,
+  let engine = DprintEngine::new(environment.clone(), plugin_resolver.clone()).with_editor_approvals(true);
+  let result = engine
+    .format_text(
+      FormatTextOptions {
+        file_path: PathBuf::from(&cmd.file_name_or_path),
+        file_bytes: cmd.file_bytes.clone(),
+        patterns: cmd.patterns.clone(),
+        apply_exclusions: true,
+        enable_stable_format: cmd.enable_stable_format,
+        line_ranges: cmd.line_ranges.clone(),
+        override_config: Default::default(),
       },
-    )?;
-    // log the file text as-is since it's not in the list of files to format
-    // (checking the ancestor directories too so exclusions apply the same
-    // way as a normal `fmt`, ex. a file in an excluded directory)
-    if !file_matcher.matches_and_dir_not_ignored(resolved_file_path.as_ref()) {
-      environment.log_machine_readable(&cmd.file_bytes);
-      return Ok(());
-    }
-  }
-  output_stdin_format(
-    PathBuf::from(&cmd.file_name_or_path),
-    &cmd.file_bytes,
-    plugins_scope,
-    EnsureStableFormat(cmd.enable_stable_format),
-    &cmd.line_ranges,
-    environment,
-  )
-  .await?;
-  Ok(())
-}
-
-async fn output_stdin_format<TEnvironment: Environment>(
-  file_path: PathBuf,
-  file_bytes: &[u8],
-  plugins_scope: Rc<PluginsScope<TEnvironment>>,
-  ensure_stable_format: EnsureStableFormat,
-  line_ranges: &[LineRange],
-  environment: &TEnvironment,
-) -> Result<(), FormatError> {
-  let result = if line_ranges.is_empty() {
-    plugins_scope
-      .format_stable(
-        HostFormatRequest {
-          file_path,
-          file_bytes: file_bytes.to_vec(),
-          range: None,
-          override_config: Default::default(),
-          token: Arc::new(NullCancellationToken),
-        },
-        ensure_stable_format,
-      )
-      .await?
-  } else {
-    format_line_ranges(&file_path, file_bytes, line_ranges, &plugins_scope).await?
-  };
+      &args.to_resolve_options(),
+    )
+    .await?;
   match result {
-    Some(text) => environment.log_machine_readable(&text),
-    None => environment.log_machine_readable(file_bytes),
+    FormatTextResult::Formatted(text) => environment.log_machine_readable(&text),
+    FormatTextResult::Unchanged | FormatTextResult::Ignored => environment.log_machine_readable(&cmd.file_bytes),
   }
   Ok(())
 }
@@ -186,36 +69,19 @@ pub async fn output_format_times<TEnvironment: Environment>(
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
 ) -> Result<(), FormattingCommandError> {
-  let scopes = resolve_plugins_scope_and_paths(
-    args,
-    &cmd.patterns,
-    environment,
-    plugin_resolver,
-    ResolvePluginsScopeAndPathsOptions { skip_traversal: false },
-  )
-  .await?;
-  scopes.ensure_valid_for_cli_args(args)?;
-  allow_process_plugins_of_scopes_in_editors(args, &scopes, environment, plugin_resolver).await;
-  let durations: Arc<Mutex<Vec<(PathBuf, u128)>>> = Arc::new(Mutex::new(Vec::new()));
-
-  for scope_and_paths in scopes.into_iter() {
-    run_parallelized(scope_and_paths, environment, None, EnsureStableFormat(false), Default::default(), {
-      let durations = durations.clone();
-      move |file_path, _, _, start_instant, _| {
-        let duration = start_instant.elapsed().as_millis();
-        durations.lock().push((file_path.to_path_buf(), duration));
-        Ok(())
-      }
-    })
+  let engine = DprintEngine::new(environment.clone(), plugin_resolver.clone()).with_editor_approvals(true);
+  let durations = engine
+    .output_format_times(
+      OutputFormatTimesOptions {
+        patterns: cmd.patterns.clone(),
+        allow_no_files: cmd.allow_no_files,
+      },
+      &args.to_resolve_options(),
+    )
     .await?;
+  for item in durations {
+    log_stdout_info!(environment, "{}ms - {}", item.duration.as_millis(), item.file_path.display());
   }
-
-  let mut durations = durations.lock();
-  durations.sort_by_key(|k| k.1);
-  for (file_path, duration) in durations.iter() {
-    log_stdout_info!(environment, "{}ms - {}", duration, file_path.display());
-  }
-
   Ok(())
 }
 
@@ -240,106 +106,54 @@ pub async fn check<TEnvironment: Environment>(
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
 ) -> Result<(), FormattingCommandError> {
-  let scopes = resolve_plugins_scope_and_paths(
-    args,
-    &cmd.patterns,
-    environment,
-    plugin_resolver,
-    ResolvePluginsScopeAndPathsOptions { skip_traversal: false },
-  )
-  .await?;
-  scopes.ensure_valid_for_cli_args(args)?;
-  allow_process_plugins_of_scopes_in_editors(args, &scopes, environment, plugin_resolver).await;
-  let not_formatted_files_count = Arc::new(AtomicCounter::default());
+  let engine = DprintEngine::new(environment.clone(), plugin_resolver.clone()).with_editor_approvals(true);
   let list_different = cmd.list_different;
   let output_json = cmd.json;
   let diff_format = cmd.diff_format;
-  let fail_fast_flag = cmd.fail_fast.then(|| Arc::new(AtomicFlag::default()));
-
-  for scope_and_paths in scopes.into_iter() {
-    let incremental_file = scope_and_paths
-      .scope
-      .config
-      .as_ref()
-      .and_then(|config| {
-        get_incremental_file(
-          GetIncrementalFileOptions {
-            incremental_cli_arg: cmd.incremental,
-            incremental_env_var: args.env_settings().incremental.value,
-            is_partial_run: cmd.patterns.is_partial_run(),
-          },
-          config,
-          &scope_and_paths.scope,
-          environment,
-        )
-      })
-      .map(Arc::new);
-    run_parallelized(
-      scope_and_paths,
-      environment,
-      incremental_file.clone(),
-      EnsureStableFormat(false),
-      Default::default(),
-      {
-        let not_formatted_files_count = not_formatted_files_count.clone();
-        let incremental_file = incremental_file.clone();
-        let fail_fast_flag = fail_fast_flag.clone();
-        move |file_path, file_bytes, formatted_bytes, _, environment| {
-          if formatted_bytes != file_bytes {
-            not_formatted_files_count.inc();
-            if output_json {
-              output_json_difference(
-                OutputJsonDifferenceOptions {
-                  file_path,
-                  file_bytes,
-                  formatted_bytes,
-                  diff_format,
-                },
-                &environment,
-              );
-            } else if list_different {
-              log_stdout_info!(environment, "{}", file_path.display());
-            } else {
-              output_difference(
-                OutputDifferenceOptions {
-                  file_path,
-                  file_bytes,
-                  formatted_bytes,
-                  diff_format,
-                },
-                &environment,
-              );
-            }
-            if let Some(fail_fast_flag) = &fail_fast_flag {
-              fail_fast_flag.raise();
-              return Err(RunForFilePathError::Stop);
-            }
+  let env_for_cb = environment.clone();
+  let summary = engine
+    .check(
+      CheckOptions {
+        patterns: cmd.patterns.clone(),
+        incremental: cmd.incremental,
+        allow_no_files: cmd.allow_no_files,
+        fail_fast: cmd.fail_fast,
+        collect_diffs: false,
+        on_file: Some(Arc::new(move |event| {
+          if output_json {
+            output_json_difference(
+              OutputJsonDifferenceOptions {
+                file_path: event.file_path,
+                file_bytes: event.original_bytes,
+                formatted_bytes: event.formatted_bytes,
+                diff_format,
+              },
+              &env_for_cb,
+            );
+          } else if list_different {
+            log_stdout_info!(env_for_cb, "{}", event.file_path.display());
           } else {
-            // update the incremental cache when the file is already formatted correctly
-            // so that this runs faster next time, but don't update it with the
-            // correctly formatted file because it hasn't undergone a stable
-            // formatting check
-            if let Some(incremental_file) = &incremental_file {
-              incremental_file.update_unchanged_file(file_path, formatted_bytes);
-            }
+            output_difference(
+              OutputDifferenceOptions {
+                file_path: event.file_path,
+                file_bytes: event.original_bytes,
+                formatted_bytes: event.formatted_bytes,
+                diff_format,
+              },
+              &env_for_cb,
+            );
           }
-          Ok(())
-        }
+        })),
       },
+      &args.to_resolve_options(),
     )
     .await?;
 
-    if fail_fast_flag.as_ref().map(|flag| flag.is_raised()).unwrap_or(false) {
-      return Err(CheckError::DisplayNone.into());
-    }
-
-    if let Some(incremental_file) = &incremental_file {
-      incremental_file.write();
-    }
+  if summary.stopped_early {
+    return Err(CheckError::DisplayNone.into());
   }
 
-  let not_formatted_files_count = not_formatted_files_count.get();
-  if not_formatted_files_count == 0 {
+  if summary.is_formatted() {
     Ok(())
   } else {
     Err(
@@ -347,7 +161,7 @@ pub async fn check<TEnvironment: Environment>(
         CheckError::DisplayNone
       } else {
         CheckError::Files {
-          count: not_formatted_files_count,
+          count: summary.unformatted_count,
         }
       }
       .into(),
@@ -458,205 +272,54 @@ pub async fn format<TEnvironment: Environment>(
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
 ) -> Result<(), FormattingCommandError> {
-  let scopes = resolve_plugins_scope_and_paths(
-    args,
-    &cmd.patterns,
-    environment,
-    plugin_resolver,
-    ResolvePluginsScopeAndPathsOptions { skip_traversal: false },
-  )
-  .await?;
-  scopes.ensure_valid_for_cli_args(args)?;
-  allow_process_plugins_of_scopes_in_editors(args, &scopes, environment, plugin_resolver).await;
+  let engine = DprintEngine::new(environment.clone(), plugin_resolver.clone()).with_editor_approvals(true);
+  let diff_format = cmd.diff_format;
+  let on_file = if cmd.diff {
+    let env_for_cb = environment.clone();
+    Some(Arc::new(move |event: &crate::api::FormattedFileEvent<'_>| {
+      output_difference(
+        OutputDifferenceOptions {
+          file_path: event.file_path,
+          file_bytes: event.original_bytes,
+          formatted_bytes: event.formatted_bytes,
+          diff_format,
+        },
+        &env_for_cb,
+      );
+    }) as crate::api::OnFormattedFile)
+  } else {
+    None
+  };
 
-  let line_ranges = Rc::new(resolve_line_ranges_by_path(&cmd.line_ranges, &scopes, environment)?);
-
-  let formatted_files_count = Arc::new(AtomicCounter::default());
-  for scope_and_paths in scopes.into_iter() {
-    let incremental_file = scope_and_paths
-      .scope
-      .config
-      .as_ref()
-      // a file that only had some of its lines formatted isn't known to be formatted
-      .filter(|_| line_ranges.is_empty())
-      .and_then(|config| {
-        get_incremental_file(
-          GetIncrementalFileOptions {
-            incremental_cli_arg: cmd.incremental,
-            incremental_env_var: args.env_settings().incremental.value,
-            is_partial_run: cmd.patterns.is_partial_run(),
-          },
-          config,
-          &scope_and_paths.scope,
-          environment,
-        )
-      })
-      .map(Arc::new);
-    let output_diff = cmd.diff;
-    let diff_format = cmd.diff_format;
-
-    run_parallelized(
-      scope_and_paths,
-      environment,
-      incremental_file.clone(),
-      EnsureStableFormat(cmd.enable_stable_format),
-      line_ranges.clone(),
-      {
-        let formatted_files_count = formatted_files_count.clone();
-        let incremental_file = incremental_file.clone();
-        move |file_path, file_bytes, formatted_bytes, _, environment| {
-          if let Some(incremental_file) = &incremental_file {
-            if formatted_bytes == file_bytes {
-              incremental_file.update_unchanged_file(file_path, formatted_bytes);
-            } else {
-              incremental_file.update_file(file_path, formatted_bytes);
-            }
-          }
-
-          if formatted_bytes != file_bytes {
-            if output_diff {
-              output_difference(
-                OutputDifferenceOptions {
-                  file_path,
-                  file_bytes,
-                  formatted_bytes,
-                  diff_format,
-                },
-                &environment,
-              );
-            }
-
-            formatted_files_count.inc();
-            environment.write_file_bytes(file_path, formatted_bytes)?;
-          }
-
-          Ok(())
-        }
+  let summary = engine
+    .format(
+      FormatOptions {
+        patterns: cmd.patterns.clone(),
+        incremental: cmd.incremental,
+        enable_stable_format: cmd.enable_stable_format,
+        allow_no_files: cmd.allow_no_files,
+        line_ranges: cmd.line_ranges.clone(),
+        collect_diffs: false,
+        on_file,
       },
+      &args.to_resolve_options(),
     )
     .await?;
 
-    if let Some(incremental_file) = &incremental_file {
-      incremental_file.write();
-    }
-  }
-
-  let formatted_files_count = formatted_files_count.get();
-  if formatted_files_count > 0 {
-    let suffix = if formatted_files_count == 1 { "file" } else { "files" };
-    log_stdout_info!(environment, "Formatted {} {}.", colors::bold(formatted_files_count.to_string()), suffix);
+  if summary.formatted_count > 0 {
+    let suffix = if summary.formatted_count == 1 { "file" } else { "files" };
+    log_stdout_info!(environment, "Formatted {} {}.", colors::bold(summary.formatted_count.to_string()), suffix);
     if cmd.fail_on_change {
-      return Err(CheckError::Files { count: formatted_files_count }.into());
+      return Err(
+        CheckError::Files {
+          count: summary.formatted_count,
+        }
+        .into(),
+      );
     }
   }
 
   Ok(())
-}
-
-/// Resolves the `--lines` ranges to the files that will be formatted.
-fn resolve_line_ranges_by_path<TEnvironment: Environment>(
-  line_ranges: &[FileLineRanges],
-  scopes: &PluginsScopeAndPathsCollection<TEnvironment>,
-  environment: &TEnvironment,
-) -> Result<LineRangesByPath, FormattingCommandError> {
-  let mut result = LineRangesByPath::new();
-  let mut ranges_without_path = Vec::<LineRange>::new();
-  for line_range in line_ranges {
-    match &line_range.path {
-      Some(path) => {
-        // resolve the same way as the file paths to format
-        let path_text = path;
-        let path = environment.cwd().join(path_text);
-        let path = match environment.canonicalize(&path) {
-          Ok(path) => path.into_path_buf(),
-          // the path is also used to find the files to format, so the
-          // files a glob finds would be formatted in their entirety
-          Err(_) if crate::utils::is_pattern(path_text) => {
-            return Err(FormattingCommandError::LineRangeForGlob { pattern: path_text.clone() });
-          }
-          Err(_) => path, // doesn't exist, so it won't be formatted
-        };
-        result.entry(path).or_default().extend(&line_range.ranges);
-      }
-      None => ranges_without_path.extend(&line_range.ranges),
-    }
-  }
-  ensure_no_line_ranges_for_directory(&result, scopes)?;
-
-  if !ranges_without_path.is_empty() {
-    let mut file_paths = scopes.iter().flat_map(|s| s.file_paths_by_plugins.all_file_paths());
-    if let Some(file_path) = file_paths.next() {
-      let remaining_count = file_paths.count();
-      if remaining_count > 0 {
-        return Err(FormattingCommandError::LineRangeWithoutPathMultipleFiles {
-          file_count: remaining_count + 1,
-        });
-      }
-      result.entry(file_path.clone()).or_default().extend(ranges_without_path);
-    }
-  }
-
-  Ok(result)
-}
-
-/// Errors when a path with line ranges is a directory because its files would
-/// be formatted in their entirety. This looks at the files that were found
-/// instead of the file system in order to not make any system calls.
-fn ensure_no_line_ranges_for_directory<TEnvironment: Environment>(
-  line_ranges: &LineRangesByPath,
-  scopes: &PluginsScopeAndPathsCollection<TEnvironment>,
-) -> Result<(), FormattingCommandError> {
-  if line_ranges.is_empty() {
-    return Ok(());
-  }
-  let all_file_paths = || scopes.iter().flat_map(|s| s.file_paths_by_plugins.all_file_paths());
-  let mut paths_not_found = line_ranges.keys().map(|p| p.as_path()).collect::<HashSet<_>>();
-  for file_path in all_file_paths() {
-    paths_not_found.remove(file_path.as_path());
-  }
-  // these are now either directories or files that aren't being formatted
-  if paths_not_found.is_empty() {
-    return Ok(());
-  }
-  for file_path in all_file_paths() {
-    if let Some(dir_path) = file_path.ancestors().skip(1).find(|ancestor| paths_not_found.contains(ancestor)) {
-      return Err(FormattingCommandError::LineRangeForDirectory { path: dir_path.to_path_buf() });
-    }
-  }
-  Ok(())
-}
-
-/// Formats the provided lines of the text, returning `None` when nothing changed.
-///
-/// The ranges are passed on to the plugins, so what's formatted is up to them.
-async fn format_line_ranges<TEnvironment: Environment>(
-  file_path: &Path,
-  file_bytes: &[u8],
-  line_ranges: &[LineRange],
-  plugins_scope: &Rc<PluginsScope<TEnvironment>>,
-) -> Result<Option<Vec<u8>>, FormatError> {
-  let mut formatted_bytes: Option<Vec<u8>> = None;
-  // go from the last range to the first so that formatting a range
-  // doesn't shift the lines of the ranges that are still to be formatted
-  for line_range in merge_line_ranges(line_ranges).into_iter().rev() {
-    let current_bytes = formatted_bytes.as_deref().unwrap_or(file_bytes);
-    let Some(range) = get_line_range_byte_range(current_bytes, line_range) else {
-      continue; // past the end of the text
-    };
-    let result = plugins_scope
-      .format(HostFormatRequest {
-        file_path: file_path.to_path_buf(),
-        file_bytes: current_bytes.to_vec(),
-        range: Some(range),
-        override_config: Default::default(),
-        token: Arc::new(NullCancellationToken),
-      })
-      .await?;
-    if let Some(new_bytes) = result {
-      formatted_bytes = Some(new_bytes);
-    }
-  }
-  Ok(formatted_bytes)
 }
 
 #[cfg(test)]

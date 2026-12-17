@@ -1,14 +1,24 @@
 use std::io;
+#[cfg(feature = "cli")]
 use std::io::IsTerminal;
+#[cfg(feature = "cli")]
 use std::time::Duration;
 
+#[cfg(feature = "cli")]
 use crossterm::event::Event;
+#[cfg(feature = "cli")]
 use crossterm::event::KeyCode;
+#[cfg(feature = "cli")]
 use crossterm::event::KeyEvent;
+#[cfg(feature = "cli")]
 use crossterm::event::KeyEventKind;
+#[cfg(feature = "cli")]
 use crossterm::event::KeyModifiers;
+#[cfg(feature = "cli")]
 use crossterm::event::poll;
+#[cfg(feature = "cli")]
 use crossterm::event::read;
+#[cfg(feature = "cli")]
 use crossterm::terminal;
 use thiserror::Error;
 
@@ -31,6 +41,7 @@ pub struct TerminalSize {
 }
 
 /// Gets the terminal size.
+#[cfg(feature = "cli")]
 pub fn get_terminal_size() -> Option<TerminalSize> {
   match crossterm::terminal::size() {
     Ok(size) => Some(TerminalSize { cols: size.0, rows: size.1 }),
@@ -38,9 +49,22 @@ pub fn get_terminal_size() -> Option<TerminalSize> {
   }
 }
 
+/// Gets the terminal size.
+#[cfg(not(feature = "cli"))]
+pub fn get_terminal_size() -> Option<TerminalSize> {
+  None
+}
+
 /// If the terminal is interactive.
+#[cfg(feature = "cli")]
 pub fn is_terminal_interactive() -> bool {
   std::io::stderr().is_terminal() && get_terminal_size().is_some()
+}
+
+/// If the terminal is interactive.
+#[cfg(not(feature = "cli"))]
+pub fn is_terminal_interactive() -> bool {
+  false
 }
 
 /// Replaces the control characters (other than newlines and tabs) in text
@@ -55,10 +79,12 @@ pub fn replace_control_chars(text: &str) -> String {
 
 /// How long the terminal's size has to stay the same for a resize to be
 /// reported, so dragging its edge is a single resize instead of many.
+#[cfg(feature = "cli")]
 const RESIZE_SETTLE_TIME: Duration = Duration::from_millis(75);
 
 /// Waits for a key to be pressed. This also returns once the terminal was
 /// resized, so what's shown can be drawn again for its new size.
+#[cfg(feature = "cli")]
 pub(crate) fn read_terminal_key_press() -> Result<Event, TerminalReadError> {
   // https://github.com/crossterm-rs/crossterm/issues/521
   let was_raw_mode_enabled = terminal::is_raw_mode_enabled()?;
@@ -90,7 +116,7 @@ pub(crate) fn read_terminal_key_press() -> Result<Event, TerminalReadError> {
   }
 }
 
-#[cfg(not(unix))]
+#[cfg(all(feature = "cli", not(unix)))]
 fn read_unless_terminal_closed(read: impl FnOnce() -> Result<Event, TerminalReadError>) -> Result<Event, TerminalReadError> {
   read()
 }
@@ -101,7 +127,7 @@ fn read_unless_terminal_closed(read: impl FnOnce() -> Result<Event, TerminalRead
 /// never returns and uses all of a core once the terminal is closed. Usually
 /// SIGHUP ends the process then, but that can be ignored (ex. `nohup`) or not
 /// be sent because it's not the process' controlling terminal.
-#[cfg(unix)]
+#[cfg(all(feature = "cli", unix))]
 fn read_unless_terminal_closed(read: impl FnOnce() -> Result<Event, TerminalReadError> + Send + 'static) -> Result<Event, TerminalReadError> {
   use std::os::fd::AsFd;
 
@@ -116,7 +142,7 @@ fn read_unless_terminal_closed(read: impl FnOnce() -> Result<Event, TerminalRead
   }
 }
 
-#[cfg(unix)]
+#[cfg(all(feature = "cli", unix))]
 mod unix {
   use std::io;
   use std::io::Write;
@@ -257,6 +283,7 @@ mod unix {
 }
 
 /// Where the terminal's events are read from, which tests provide their own of.
+#[cfg(feature = "cli")]
 trait TerminalEvents {
   /// Waits for the next event.
   fn read(&mut self) -> io::Result<Event>;
@@ -264,8 +291,10 @@ trait TerminalEvents {
   fn poll(&mut self, timeout: Duration) -> io::Result<bool>;
 }
 
+#[cfg(feature = "cli")]
 struct CrosstermEvents;
 
+#[cfg(feature = "cli")]
 impl TerminalEvents for CrosstermEvents {
   fn read(&mut self) -> io::Result<Event> {
     read()
@@ -276,6 +305,7 @@ impl TerminalEvents for CrosstermEvents {
   }
 }
 
+#[cfg(feature = "cli")]
 fn read_key_press_or_resize(events: &mut impl TerminalEvents) -> Result<Event, TerminalReadError> {
   loop {
     match events.read()? {
@@ -286,6 +316,7 @@ fn read_key_press_or_resize(events: &mut impl TerminalEvents) -> Result<Event, T
   }
 }
 
+#[cfg(feature = "cli")]
 fn read_until_resize_settles(events: &mut impl TerminalEvents, mut resize_event: Event) -> Result<Event, TerminalReadError> {
   while events.poll(RESIZE_SETTLE_TIME)? {
     match events.read()? {
@@ -298,7 +329,7 @@ fn read_until_resize_settles(events: &mut impl TerminalEvents, mut resize_event:
   Ok(resize_event)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cli"))]
 mod test {
   use std::collections::VecDeque;
 

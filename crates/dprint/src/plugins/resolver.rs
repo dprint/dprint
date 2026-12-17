@@ -9,8 +9,10 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use super::CustomPlugins;
 use super::InitializedPlugin;
 use super::implementations::CreatePluginError;
+use super::implementations::CreateWasmPluginError;
 use super::implementations::WasmModuleCreator;
 use super::implementations::create_plugin;
 use crate::environment::Environment;
@@ -61,6 +63,8 @@ pub enum ResolvePluginError {
     err: Box<CreatePluginError>,
     forget_err: PluginCacheError,
   },
+  #[error("Error initializing custom plugin")]
+  CustomPlugin(#[from] CreateWasmPluginError),
 }
 
 impl ResolvePluginError {
@@ -69,7 +73,7 @@ impl ResolvePluginError {
       Self::ForgetForReload { err, .. } => err.as_untrusted_download(),
       Self::ResolvePlugin { err, .. } => err.as_untrusted_download(),
       Self::ResolveAndForget { err, forget_err, .. } => err.as_untrusted_download().or_else(|| forget_err.as_untrusted_download()),
-      Self::Join(_) | Self::CannotReloadAutoInstall { .. } | Self::CannotReloadHostNotAllowed { .. } => None,
+      Self::Join(_) | Self::CannotReloadAutoInstall { .. } | Self::CannotReloadHostNotAllowed { .. } | Self::CustomPlugin(_) => None,
     }
   }
 }
@@ -118,7 +122,7 @@ impl PluginWrapper {
   }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct PluginResolverOptions {
   /// Whether to download remote plugins again instead of using the cached
   /// ones (`--reload`).
@@ -126,12 +130,15 @@ pub struct PluginResolverOptions {
   /// The plugins that may be set up when they're not in the cache, erroring
   /// for the others (`DPRINT_AUTO_INSTALL`).
   pub auto_install: AutoInstallPlugins,
+  /// Custom plugins supplied directly or registered for specific specifiers.
+  pub(crate) custom_plugins: CustomPlugins,
 }
 
 pub struct PluginResolver<TEnvironment: Environment> {
   environment: TEnvironment,
   plugin_cache: PluginCache<TEnvironment>,
   memory_cache: RefCell<HashMap<PluginSourceReference, Rc<tokio::sync::OnceCell<Rc<PluginWrapper>>>>>,
+  direct_plugins_cache: RefCell<Rc<tokio::sync::OnceCell<Vec<Rc<PluginWrapper>>>>>,
   wasm_module_creator: WasmModuleCreator,
   next_config_id: IdGenerator,
   options: PluginResolverOptions,
@@ -148,12 +155,39 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
       environment,
       plugin_cache: plugin_cache.with_auto_install(options.auto_install),
       memory_cache: Default::default(),
+      direct_plugins_cache: RefCell::new(Rc::new(tokio::sync::OnceCell::new())),
       wasm_module_creator: Default::default(),
       next_config_id: Default::default(),
       options,
       reloaded: Default::default(),
       warned_untrusted_config_keys: Default::default(),
     }
+  }
+
+  pub fn has_direct_plugins(&self) -> bool {
+    self.options.custom_plugins.has_direct()
+  }
+
+  pub fn overrides_config_plugins(&self) -> bool {
+    self.options.custom_plugins.overrides_config_plugins()
+  }
+
+  pub async fn resolve_direct_plugins(&self) -> Result<Vec<Rc<PluginWrapper>>, ResolvePluginError> {
+    if !self.has_direct_plugins() {
+      return Ok(Vec::new());
+    }
+    let cell = self.direct_plugins_cache.borrow().clone();
+    let plugins = cell
+      .get_or_try_init(|| async {
+        let mut resolved = Vec::with_capacity(self.options.custom_plugins.direct().len());
+        for custom_plugin in self.options.custom_plugins.direct() {
+          let plugin = custom_plugin.instantiate(self.environment.clone(), &self.wasm_module_creator).await?;
+          resolved.push(Rc::new(PluginWrapper::new(plugin)));
+        }
+        Ok::<_, ResolvePluginError>(resolved)
+      })
+      .await?;
+    Ok(plugins.clone())
   }
 
   pub fn downloader(&self) -> &Downloader<TEnvironment> {
@@ -179,7 +213,13 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
 
   pub async fn clear_and_shutdown_initialized(&self) {
     let plugins = self.memory_cache.borrow_mut().drain().collect::<Vec<_>>();
-    let futures = plugins.iter().filter_map(|p| p.1.get()).map(|p| p.shutdown());
+    let direct_cell = std::mem::replace(&mut *self.direct_plugins_cache.borrow_mut(), Rc::new(tokio::sync::OnceCell::new()));
+    let mut futures: Vec<_> = plugins.iter().filter_map(|p| p.1.get()).map(|p| p.shutdown()).collect();
+    if let Some(direct_plugins) = direct_cell.get() {
+      for plugin in direct_plugins {
+        futures.push(plugin.shutdown());
+      }
+    }
     future::join_all(futures).await;
   }
 
@@ -234,7 +274,9 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
   /// Whether the plugin can be used without downloading it (see
   /// `PluginCache::is_installed`).
   pub fn is_installed(&self, plugin_reference: &PluginSourceReference) -> bool {
-    self.get_resolved_plugin_info(plugin_reference).is_some() || self.plugin_cache.is_installed(plugin_reference)
+    self.options.custom_plugins.find_registered(plugin_reference).is_some()
+      || self.get_resolved_plugin_info(plugin_reference).is_some()
+      || self.plugin_cache.is_installed(plugin_reference)
   }
 
   /// Gets the information of the plugin when it's set up without setting it
@@ -331,6 +373,10 @@ impl<TEnvironment: Environment> PluginResolver<TEnvironment> {
     };
     cell
       .get_or_try_init(|| async {
+        if let Some(custom_plugin) = self.options.custom_plugins.find_registered(&plugin_reference) {
+          let plugin = custom_plugin.instantiate(self.environment.clone(), &self.wasm_module_creator).await?;
+          return Ok(Rc::new(PluginWrapper::new(plugin)));
+        }
         if self.is_reloadable(&plugin_reference) && !self.options.auto_install.allows(&plugin_reference) {
           return Err(ResolvePluginError::CannotReloadAutoInstall {
             display: plugin_reference.display(),
@@ -580,6 +626,7 @@ mod test {
           PluginResolverOptions {
             reload_plugins: true,
             auto_install: AutoInstallPlugins::Never,
+            ..Default::default()
           },
         ));
         assert!(resolver.resolve_plugins(vec![reference]).await.is_err());

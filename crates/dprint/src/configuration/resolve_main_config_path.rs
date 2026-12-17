@@ -4,11 +4,10 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
 
-use crate::arg_parser::CliArgs;
-use crate::arg_parser::ConfigDiscovery;
-use crate::arg_parser::SubCommand;
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
+use crate::options::ConfigDiscovery;
+use crate::options::ResolveOptions;
 use crate::utils::AncestorPaths;
 use crate::utils::Downloader;
 use crate::utils::PathSource;
@@ -142,12 +141,12 @@ impl std::fmt::Display for ConfigFileOnAnotherMachineError {
 impl std::error::Error for ConfigFileOnAnotherMachineError {}
 
 pub async fn resolve_main_config_path_and_bytes<TEnvironment: Environment>(
-  args: &CliArgs,
+  options: &ResolveOptions,
   downloader: &Downloader<TEnvironment>,
 ) -> Result<Option<ResolvedConfigPathWithText>, ResolveMainConfigPathError> {
   let environment = downloader.environment();
-  fn get_default_paths(args: &CliArgs, environment: &impl Environment) -> Result<Option<ResolvedConfigPathWithText>, ResolveMainConfigPathError> {
-    let start_search_dir = get_start_search_directory(args, environment)?;
+  fn get_default_paths(options: &ResolveOptions, environment: &impl Environment) -> Result<Option<ResolvedConfigPathWithText>, ResolveMainConfigPathError> {
+    let start_search_dir = get_start_search_directory(options, environment)?;
     // a `.config` directory is searched as part of its parent directory
     let start_search_dir = match start_search_dir.parent() {
       Some(parent) if is_dot_config_dir(environment, start_search_dir.as_ref()) => parent,
@@ -173,13 +172,13 @@ pub async fn resolve_main_config_path_and_bytes<TEnvironment: Environment>(
     }
   }
 
-  fn get_start_search_directory(args: &CliArgs, environment: &impl Environment) -> std::io::Result<CanonicalizedPathBuf> {
-    if let SubCommand::StdInFmt(command) = &args.sub_command {
-      // When formatting via stdin, resolve the config file based on the
+  fn get_start_search_directory(options: &ResolveOptions, environment: &impl Environment) -> std::io::Result<CanonicalizedPathBuf> {
+    if let Some(file_name_or_path) = &options.stdin_file_path {
+      // When formatting via stdin/memory, resolve the config file based on the
       // file path provided to the command. This is done for people who
       // format files in their editor.
-      if environment.is_absolute_path(&command.file_name_or_path)
-        && let Some(parent) = PathBuf::from(&command.file_name_or_path).parent()
+      if environment.is_absolute_path(file_name_or_path)
+        && let Some(parent) = PathBuf::from(file_name_or_path).parent()
       {
         return environment.canonicalize(parent);
       }
@@ -188,10 +187,10 @@ pub async fn resolve_main_config_path_and_bytes<TEnvironment: Environment>(
     Ok(environment.cwd())
   }
 
-  let config_discovery = args.config_discovery(environment);
-  if let Some(config) = &args.config {
+  let config_discovery = options.config_discovery(environment);
+  if let Some(config) = &options.config {
     let cwd = environment.cwd();
-    let resolved_file = resolve_url_or_file_path_to_file_with_cache(config, &PathSource::new_local(cwd.clone()), args.remote_cache_mode(), downloader)
+    let resolved_file = resolve_url_or_file_path_to_file_with_cache(config, &PathSource::new_local(cwd.clone()), options.remote_cache_mode(), downloader)
       .await?
       .into_text()?;
     // a local config file's patterns are relative to its directory, the same as
@@ -224,11 +223,11 @@ pub async fn resolve_main_config_path_and_bytes<TEnvironment: Environment>(
   } else if matches!(config_discovery, ConfigDiscovery::Global) {
     resolve_global_config_path_or_error(environment).map(Some)
   } else if config_discovery.traverse_ancestors()
-    && let Some(path) = get_default_paths(args, environment)?
+    && let Some(path) = get_default_paths(options, environment)?
   {
     Ok(Some(path))
   } else if matches!(config_discovery, ConfigDiscovery::Default)
-    && args.plugins.is_empty()
+    && !options.has_explicit_plugins()
     && let ResolveGlobalConfigPathResult::Found(path) = resolve_global_config_path_and_text_detail(environment)?
   {
     Ok(Some(*path))

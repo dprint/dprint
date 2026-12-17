@@ -33,6 +33,7 @@ use crate::utils::NpmrcProxy;
 use crate::utils::OutputSink;
 use crate::utils::ProgressBars;
 use crate::utils::PromptError;
+#[cfg(feature = "cli")]
 use crate::utils::PromptTerminal;
 use crate::utils::ShowConfirmStrategy;
 
@@ -429,6 +430,7 @@ pub trait Environment:
   fn set_download_policy(&self, policy: DownloadPolicy);
   /// Watches the files for changes, which may not exist yet. Their
   /// directories need to exist.
+  #[cfg(feature = "cli")]
   fn watch_files(&self, file_paths: &[PathBuf]) -> io::Result<FilesWatcher>;
   /// Information to force output when the environment is in "machine readable mode".
   fn log_machine_readable(&self, bytes: &[u8]);
@@ -459,6 +461,7 @@ pub trait Environment:
   /// The terminal that an interactive prompt draws itself on and reads keys
   /// from, which is all a prompt uses of the terminal (ex. see
   /// `show_multi_select`).
+  #[cfg(feature = "cli")]
   fn prompt_terminal(&self) -> Box<dyn PromptTerminal + '_>;
   fn confirm(&self, prompt_message: &str, default_value: bool) -> Result<bool, PromptError> {
     self.confirm_with_strategy(&BasicShowConfirmStrategy {
@@ -481,9 +484,9 @@ pub trait Environment:
   fn progress_bars(&self) -> Option<Arc<ProgressBars>> {
     None
   }
-  #[cfg(windows)]
+  #[cfg(all(windows, feature = "cli"))]
   fn ensure_system_path(&self, directory_path: &str) -> io::Result<()>;
-  #[cfg(windows)]
+  #[cfg(all(windows, feature = "cli"))]
   fn remove_system_path(&self, directory_path: &str) -> io::Result<()>;
 }
 
@@ -535,6 +538,7 @@ fn canonicalize_path_maybe_not_exists(mut path: &Path, canonicalize: impl Fn(&Pa
 
 /// Watches files for changes (see `Environment::watch_files`), which stops
 /// once it's dropped.
+#[cfg(feature = "cli")]
 pub struct FilesWatcher {
   /// Receives a message when one of the files may have changed, which may be
   /// several messages for one change (ex. an atomic write).
@@ -542,6 +546,7 @@ pub struct FilesWatcher {
   _watcher: Box<dyn std::any::Any>,
 }
 
+#[cfg(feature = "cli")]
 impl FilesWatcher {
   pub fn new(changes: tokio::sync::mpsc::UnboundedReceiver<()>, watcher: impl std::any::Any) -> Self {
     Self {

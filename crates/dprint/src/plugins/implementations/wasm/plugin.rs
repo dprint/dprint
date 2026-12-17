@@ -547,9 +547,9 @@ mod test {
   use dprint_core::plugins::NullCancellationToken;
 
   use super::*;
-  use crate::arg_parser::CliArgs;
-  use crate::configuration::resolve_config_from_args;
+  use crate::configuration::resolve_config;
   use crate::environment::TestEnvironmentBuilder;
+  use crate::options::ResolveOptions;
   use crate::plugins::PluginCache;
   use crate::plugins::PluginResolver;
   use crate::utils::Downloader;
@@ -562,9 +562,7 @@ mod test {
       async move {
         let plugin_cache = PluginCache::new(Downloader::for_testing(&environment));
         let resolver = Rc::new(PluginResolver::new(environment.clone(), plugin_cache, Default::default()));
-        let config = resolve_config_from_args(&CliArgs::empty(), &Downloader::for_testing(&environment))
-          .await
-          .unwrap();
+        let config = resolve_config(&ResolveOptions::empty(), &Downloader::for_testing(&environment)).await.unwrap();
         let plugins = resolver.resolve_plugins(config.plugins.clone()).await.unwrap();
         let instance = plugins[0].initialize().await.unwrap();
         let run_job = |job: FormatThreadJob| {

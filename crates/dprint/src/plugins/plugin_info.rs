@@ -41,6 +41,38 @@ pub struct ReceivedPluginInfo {
   pub allow_plugin_override_config: Option<bool>,
 }
 
+impl From<dprint_core::plugins::PluginInfo> for ReceivedPluginInfo {
+  fn from(info: dprint_core::plugins::PluginInfo) -> Self {
+    Self {
+      name: info.name,
+      version: info.version,
+      config_key: info.config_key,
+      help_url: info.help_url,
+      config_schema_url: info.config_schema_url,
+      update_url: info.update_url,
+      supports_range_formatting: Some(info.supports_range_formatting),
+      skip_stable_format: info.skip_stable_format,
+      allow_plugin_override_config: None,
+    }
+  }
+}
+
+impl From<dprint_core::plugins::ProcessPluginInfo> for ReceivedPluginInfo {
+  fn from(info: dprint_core::plugins::ProcessPluginInfo) -> Self {
+    Self {
+      name: info.info.name,
+      version: info.info.version,
+      config_key: info.info.config_key,
+      help_url: info.info.help_url,
+      config_schema_url: info.info.config_schema_url,
+      update_url: info.info.update_url,
+      supports_range_formatting: Some(info.info.supports_range_formatting),
+      skip_stable_format: info.info.skip_stable_format,
+      allow_plugin_override_config: Some(info.allow_plugin_override_config),
+    }
+  }
+}
+
 #[cfg(test)]
 mod test {
   use super::*;

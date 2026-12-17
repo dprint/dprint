@@ -54,6 +54,7 @@ use super::DownloadedFile;
 use super::Environment;
 use super::FileLock;
 use super::FilePermissions;
+#[cfg(feature = "cli")]
 use super::FilesWatcher;
 use super::PathKind;
 use super::UrlDownloader;
@@ -68,8 +69,11 @@ use crate::utils::OutputSink;
 use crate::utils::ProgressBars;
 use crate::utils::ProgressBarsCell;
 use crate::utils::PromptError;
+#[cfg(feature = "cli")]
 use crate::utils::PromptScreen;
+#[cfg(feature = "cli")]
 use crate::utils::PromptTerminal;
+#[cfg(feature = "cli")]
 use crate::utils::ScriptedPromptTerminal;
 use crate::utils::ShowConfirmStrategy;
 use crate::utils::TerminalSize;
@@ -191,6 +195,7 @@ pub struct TestEnvironment {
   /// The keys to press in the multi-selection prompts and settings editors,
   /// which are then really shown instead of being answered with the result
   /// above.
+  #[cfg(feature = "cli")]
   prompt_terminal: Arc<Mutex<Option<ScriptedPromptTerminal>>>,
   /// The items of the last multi-selection prompt, rendered for assertions.
   confirm_results: Arc<Mutex<Vec<Result<Option<bool>, PromptError>>>>,
@@ -264,6 +269,7 @@ impl TestEnvironment {
       automount_points: Default::default(),
       unresponsive_remote_files: Default::default(),
       selection_result: Arc::new(Mutex::new(0)),
+      #[cfg(feature = "cli")]
       prompt_terminal: Default::default(),
       confirm_results: Default::default(),
       is_stdout_machine_readable: Arc::new(Mutex::new(false)),
@@ -476,22 +482,26 @@ impl TestEnvironment {
   /// Gives the prompts that use `prompt_terminal` a terminal of the provided
   /// size that presses the keys of the steps. See
   /// `ScriptedPromptTerminal::new` for what a step is.
+  #[cfg(feature = "cli")]
   pub fn set_prompt_keys(&self, steps: &[&str], terminal_size: Option<TerminalSize>) -> Result<(), PromptError> {
     *self.prompt_terminal.lock() = Some(ScriptedPromptTerminal::new(steps, terminal_size)?);
     Ok(())
   }
 
   /// What was on the screen after each step of `set_prompt_keys`.
+  #[cfg(feature = "cli")]
   pub fn take_prompt_screens(&self) -> Vec<PromptScreen> {
     self.prompt_terminal.lock().as_ref().map(|terminal| terminal.take_screens()).unwrap_or_default()
   }
 
   /// Whether a prompt wanted a key after the last step of `set_prompt_keys`.
+  #[cfg(feature = "cli")]
   pub fn is_out_of_prompt_keys(&self) -> bool {
     self.prompt_terminal.lock().as_ref().is_some_and(|terminal| terminal.is_out_of_steps())
   }
 
   /// The steps of `set_prompt_keys` that nothing asked for.
+  #[cfg(feature = "cli")]
   pub fn remaining_prompt_keys(&self) -> Vec<String> {
     self
       .prompt_terminal
@@ -1180,6 +1190,7 @@ impl Environment for TestEnvironment {
     std::mem::take(&mut *self.read_paths.lock())
   }
 
+  #[cfg(feature = "cli")]
   fn watch_files(&self, file_paths: &[PathBuf]) -> io::Result<FilesWatcher> {
     let (sender, changes) = tokio::sync::mpsc::unbounded_channel();
     let file_paths = file_paths.iter().map(|path| self.clean_path(path)).collect();
@@ -1242,6 +1253,7 @@ impl Environment for TestEnvironment {
     Ok(*self.selection_result.lock())
   }
 
+  #[cfg(feature = "cli")]
   fn prompt_terminal(&self) -> Box<dyn PromptTerminal + '_> {
     match self.prompt_terminal.lock().clone() {
       Some(prompt_terminal) => Box::new(prompt_terminal),
@@ -1335,7 +1347,7 @@ impl Environment for TestEnvironment {
     Box::new(self.std_in_pipe.lock().1.clone())
   }
 
-  #[cfg(windows)]
+  #[cfg(all(windows, feature = "cli"))]
   fn ensure_system_path(&self, directory_path: &str) -> io::Result<()> {
     let mut path_dirs = self.path_dirs.lock();
     let directory_path = PathBuf::from(directory_path);
@@ -1345,7 +1357,7 @@ impl Environment for TestEnvironment {
     Ok(())
   }
 
-  #[cfg(windows)]
+  #[cfg(all(windows, feature = "cli"))]
   fn remove_system_path(&self, directory_path: &str) -> io::Result<()> {
     let mut path_dirs = self.path_dirs.lock();
     let directory_path = PathBuf::from(directory_path);

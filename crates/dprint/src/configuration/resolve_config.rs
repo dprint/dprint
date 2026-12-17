@@ -14,9 +14,8 @@ use dprint_core::plugins::error_to_string;
 use indexmap::IndexMap;
 use thiserror::Error;
 
+#[cfg(feature = "cli")]
 use crate::arg_parser::CliArgs;
-use crate::arg_parser::ConfigDiscovery;
-use crate::arg_parser::SubCommand;
 use crate::cache::RemoteCacheMode;
 use crate::configuration::ConfigMap;
 use crate::configuration::ConfigMapValue;
@@ -25,6 +24,8 @@ use crate::configuration::deserialize_config;
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
 use crate::incremental::IncrementalMode;
+use crate::options::ConfigDiscovery;
+use crate::options::ResolveOptions;
 use crate::patterns::ConfigPatternBases;
 use crate::patterns::new_config_glob_pattern;
 use crate::patterns::process_config_pattern;
@@ -302,7 +303,12 @@ impl ResolveConfigError {
   }
 }
 
+#[cfg(feature = "cli")]
 pub async fn resolve_config_from_args(args: &CliArgs, downloader: &Downloader<impl Environment>) -> Result<ResolvedConfig, ResolveConfigError> {
+  resolve_config(&args.to_resolve_options(), downloader).await
+}
+
+pub async fn resolve_config(options: &ResolveOptions, downloader: &Downloader<impl Environment>) -> Result<ResolvedConfig, ResolveConfigError> {
   let environment = downloader.environment();
   struct ConfirmFormatGlobalConfigStrategy<'a> {
     directory: &'a Path,
@@ -331,15 +337,12 @@ pub async fn resolve_config_from_args(args: &CliArgs, downloader: &Downloader<im
     }
   }
 
-  let config_path_and_bytes = resolve_main_config_path_and_bytes(args, downloader).await?;
+  let config_path_and_bytes = resolve_main_config_path_and_bytes(options, downloader).await?;
   let mut resolved_config = match config_path_and_bytes {
     Some(resolved_config_path) => {
       if resolved_config_path.is_global_config
-        && let SubCommand::Fmt(fmt) = &args.sub_command
-        && !fmt.allow_no_files
-        && fmt.patterns.include_patterns.is_none()
-        && fmt.patterns.include_pattern_overrides.is_none()
-        && !(args.config_discovery_arg_set() && matches!(args.config_discovery(environment), ConfigDiscovery::Global))
+        && options.confirm_global_config_fmt
+        && !(options.config_discovery_arg_set() && matches!(options.config_discovery(environment), ConfigDiscovery::Global))
       {
         if !environment.is_terminal_interactive() {
           return Err(ResolveConfigErrorKind::NonInteractiveGlobalConfig.into_box());
@@ -349,10 +352,10 @@ pub async fn resolve_config_from_args(args: &CliArgs, downloader: &Downloader<im
           return Err(ResolveConfigErrorKind::ConfirmationCancelled.into_box());
         }
       }
-      resolve_config_from_path_with_ancestors(&resolved_config_path, args.extends_remote_cache_mode(), downloader).await?
+      resolve_config_from_path_with_ancestors(&resolved_config_path, options.extends_remote_cache_mode(), downloader).await?
     }
     None => {
-      if !args.plugins.is_empty() {
+      if options.has_explicit_plugins() {
         // allow no config file when plugins are specified
         ResolvedConfig {
           config_map: ConfigMap::new(),
@@ -371,7 +374,7 @@ pub async fn resolve_config_from_args(args: &CliArgs, downloader: &Downloader<im
           inherit: None,
           plugins: Vec::new(),
         }
-      } else if args.config_discovery(environment).traverse_ancestors() {
+      } else if options.config_discovery(environment).traverse_ancestors() {
         return Err(
           ResolveConfigErrorKind::NotFound {
             config_path: environment.cwd().join_panic_relative("dprint.json"),
@@ -384,10 +387,10 @@ pub async fn resolve_config_from_args(args: &CliArgs, downloader: &Downloader<im
     }
   };
 
-  if !args.plugins.is_empty() {
+  if !options.plugins.is_empty() {
     let base_path = PathSource::new_local(environment.cwd());
-    let mut plugins = Vec::with_capacity(args.plugins.len());
-    for url_or_file_path in args.plugins.iter() {
+    let mut plugins = Vec::with_capacity(options.plugins.len());
+    for url_or_file_path in options.plugins.iter() {
       plugins.push(parse_plugin_source_reference(url_or_file_path, &base_path, environment)?);
     }
 
@@ -1613,7 +1616,7 @@ fn add_local_dependency(config: &mut ResolvedConfig, path: &Path) {
   }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cli"))]
 mod tests {
   use std::path::PathBuf;
 

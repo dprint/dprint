@@ -137,7 +137,7 @@ fn display_url(url: &Url) -> String {
   url.to_string()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cli"))]
 mod test {
   use pretty_assertions::assert_eq;
 

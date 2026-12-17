@@ -924,17 +924,7 @@ fn render_config_file(selected_plugins: &[SelectedPlugin]) -> String {
 }
 
 /// Converts an owned `serde_json::Value` into the CST's input value type.
-pub(super) fn to_cst_input(value: serde_json::Value) -> CstInputValue {
-  use serde_json::Value;
-  match value {
-    Value::Null => CstInputValue::Null,
-    Value::Bool(value) => CstInputValue::Bool(value),
-    Value::Number(value) => CstInputValue::Number(value.to_string()),
-    Value::String(value) => CstInputValue::String(value),
-    Value::Array(values) => CstInputValue::Array(values.into_iter().map(to_cst_input).collect()),
-    Value::Object(entries) => CstInputValue::Object(entries.into_iter().map(|(key, value)| (key, to_cst_input(value))).collect()),
-  }
-}
+use super::to_cst_input;
 
 /// The files found while scanning the current directory, used to decide which
 /// plugins to pre-select.

@@ -28,9 +28,8 @@ use dprint_core::plugins::process::HostFormatCallback;
 use indexmap::IndexMap;
 use thiserror::Error;
 
+#[cfg(feature = "cli")]
 use crate::arg_parser::CliArgs;
-use crate::arg_parser::ConfigDiscovery;
-use crate::arg_parser::FilePatternArgs;
 use crate::configuration::ConfigMap;
 use crate::configuration::ConfigMapValue;
 use crate::configuration::GetPluginConfigMapError;
@@ -47,14 +46,17 @@ use crate::configuration::get_config_file_found_path;
 use crate::configuration::get_default_config_file_in_ancestor_directories;
 use crate::configuration::get_global_config;
 use crate::configuration::get_plugin_config_map;
+use crate::configuration::resolve_config;
 use crate::configuration::resolve_config_file_dirs_at_path;
-use crate::configuration::resolve_config_from_args;
 use crate::configuration::resolve_config_from_path_with_ancestors;
 use crate::configuration::resolve_global_config_path_and_text_at_path_root;
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
 use crate::format::EnsureStableFormat;
 use crate::format::stabilize_format_text;
+use crate::options::ConfigDiscovery;
+use crate::options::FilePatternArgs;
+use crate::options::ResolveOptions;
 use crate::paths::FilesPathsByPlugins;
 use crate::paths::GetFilePathsError;
 use crate::paths::IncludeScope;
@@ -466,13 +468,12 @@ impl<TEnvironment: Environment> PluginsScope<TEnvironment> {
     })
   }
 
-  pub fn ensure_valid_for_cli_args(&self, cli_args: &CliArgs) -> Result<(), ValidateScopeError> {
+  pub fn ensure_valid(&self, options: &ResolveOptions) -> Result<(), ValidateScopeError> {
     self.ensure_no_global_config_diagnostics()?;
     self.ensure_plugins_found()?;
-    // Skip checking these diagnostics when the user provides
-    // plugins from the CLI args. They may be doing this to filter
-    // to only specific plugins.
-    if cli_args.plugins.is_empty() {
+    // Skip checking these diagnostics when explicit plugins are provided.
+    // Callers may be filtering to only specific plugins.
+    if !options.has_explicit_plugins() {
       self.ensure_no_unknown_config_property_diagnostics()?;
     }
     Ok(())
@@ -936,19 +937,18 @@ pub struct PluginsScopeAndPathsCollection<TEnvironment: Environment> {
 }
 
 impl<TEnvironment: Environment> PluginsScopeAndPathsCollection<TEnvironment> {
-  pub fn ensure_valid_for_cli_args(&self, cli_args: &CliArgs) -> Result<(), ValidateScopeError> {
+  pub fn ensure_valid(&self, options: &ResolveOptions) -> Result<(), ValidateScopeError> {
     for scope in &self.inner {
-      scope.scope.ensure_valid_for_cli_args(cli_args)?;
+      scope.scope.ensure_valid(options)?;
     }
 
     // ensure we found some files
-    if !cli_args.sub_command.allow_no_files() {
-      let cli_file_patterns = cli_args.sub_command.file_patterns().and_then(|p| p.include_patterns.as_ref());
-      match cli_file_patterns {
-        // the user explicitly specified no files to format (ex. `--stdin-files`
+    if !options.allow_no_files {
+      match options.include_patterns.as_ref() {
+        // the caller explicitly specified no files to format (ex. `--stdin-files`
         // with no lines), so there's nothing to format and that's ok
         Some(patterns) if patterns.is_empty() => {}
-        // when the user specifies a pattern on the command line, just ensure that one scope matched
+        // when the caller specifies a pattern, just ensure that one scope matched
         Some(_) => {
           let all_empty = self.iter().all(|s| s.file_paths_by_plugins.is_empty());
           if all_empty {
@@ -996,6 +996,7 @@ pub struct ResolvePluginsScopeAndPathsOptions {
   pub skip_traversal: bool,
 }
 
+#[cfg(feature = "cli")]
 pub async fn resolve_plugins_scope_and_paths<TEnvironment: Environment>(
   args: &CliArgs,
   patterns: &FilePatternArgs,
@@ -1003,8 +1004,18 @@ pub async fn resolve_plugins_scope_and_paths<TEnvironment: Environment>(
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
   options: ResolvePluginsScopeAndPathsOptions,
 ) -> Result<PluginsScopeAndPathsCollection<TEnvironment>, ResolveScopeAndPathsError> {
+  resolve_plugins_scope_and_paths_for_options(&args.to_resolve_options(), patterns, environment, plugin_resolver, options).await
+}
+
+pub async fn resolve_plugins_scope_and_paths_for_options<TEnvironment: Environment>(
+  resolve_options: &ResolveOptions,
+  patterns: &FilePatternArgs,
+  environment: &TEnvironment,
+  plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
+  options: ResolvePluginsScopeAndPathsOptions,
+) -> Result<PluginsScopeAndPathsCollection<TEnvironment>, ResolveScopeAndPathsError> {
   let resolver = PluginsAndPathsResolver {
-    args,
+    options: resolve_options,
     patterns,
     environment,
     plugin_resolver,
@@ -1015,7 +1026,7 @@ pub async fn resolve_plugins_scope_and_paths<TEnvironment: Environment>(
 }
 
 struct PluginsAndPathsResolver<'a, TEnvironment: Environment> {
-  args: &'a CliArgs,
+  options: &'a ResolveOptions,
   patterns: &'a FilePatternArgs,
   environment: &'a TEnvironment,
   plugin_resolver: &'a Rc<PluginResolver<TEnvironment>>,
@@ -1024,9 +1035,9 @@ struct PluginsAndPathsResolver<'a, TEnvironment: Environment> {
 
 impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
   pub async fn resolve_for_config(&'a self) -> Result<PluginsScopeAndPathsCollection<TEnvironment>, ResolveScopeAndPathsError> {
-    let config = Rc::new(resolve_config_from_args(self.args, self.plugin_resolver.downloader()).await?);
+    let config = Rc::new(resolve_config(self.options, self.plugin_resolver.downloader()).await?);
     let scope = resolve_plugins_scope(config.clone(), self.environment, self.plugin_resolver).await?;
-    let config_discovery = self.args.config_discovery(self.environment);
+    let config_discovery = self.options.config_discovery(self.environment);
     let mut glob_output = if self.skip_traversal {
       GlobOutput::default()
     } else {
@@ -1117,12 +1128,12 @@ impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
     config: &ResolvedConfig,
     config_discovery: ConfigDiscovery,
   ) -> Result<Option<OutsideScopeConfig>, ResolveScopeAndPathsError> {
-    let discover_tree_configs = self.args.config.is_none() && config_discovery.traverse_ancestors();
+    let discover_tree_configs = self.options.config.is_none() && config_discovery.traverse_ancestors();
     if discover_tree_configs && let Some(config_path) = get_default_config_file_in_ancestor_directories(self.environment, &outside_path.config_search_dir)? {
       return Ok(Some(OutsideScopeConfig::ConfigFile(config_path)));
     }
 
-    if self.args.config.is_some() || config.is_global {
+    if self.options.config.is_some() || config.is_global {
       // an explicitly specified config file or the global config file
       // governs explicitly specified paths anywhere
       let root_dir = self.canonical_path_root_dir(&outside_path.config_search_dir)?;
@@ -1137,7 +1148,7 @@ impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
       return Ok(Some(OutsideScopeConfig::ConfigFile(config_path)));
     }
 
-    if self.args.sub_command.allow_skipping_paths() {
+    if self.options.allow_skipping_paths {
       log_warn!(
         self.environment,
         "WARNING: Skipping '{}' because no dprint config file was found for it.",
@@ -1185,7 +1196,7 @@ impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
       OutsideScopeConfig::RebasedCurrentConfig(base_path) => {
         // with an explicitly specified config file, don't let other config
         // files take over parts of the scope
-        let config_discovery = if self.args.config.is_some() {
+        let config_discovery = if self.options.config.is_some() {
           ConfigDiscovery::IgnoreDescendants
         } else {
           config_discovery
@@ -1209,7 +1220,7 @@ impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
     patterns: Rc<FilePatternArgs>,
   ) -> Result<Vec<PluginsScopeAndPaths<TEnvironment>>, ResolveScopeAndPathsError> {
     let mut rebased_config = (**config).clone();
-    rebased_config.rebase_for_outside_paths(base_path, self.args.config.is_some());
+    rebased_config.rebase_for_outside_paths(base_path, self.options.config.is_some());
     self
       .resolve_scope_and_descendants(Rc::new(rebased_config), config_discovery, root_config_path, patterns)
       .await
@@ -1273,8 +1284,9 @@ impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
     async move {
       // a config file that opts into inheriting does so from the config
       // files in its own ancestor directories
-      let mut config = resolve_config_from_path_with_ancestors(&config_path, self.args.extends_remote_cache_mode(), self.plugin_resolver.downloader()).await?;
-      if !self.args.plugins.is_empty() {
+      let mut config =
+        resolve_config_from_path_with_ancestors(&config_path, self.options.extends_remote_cache_mode(), self.plugin_resolver.downloader()).await?;
+      if !self.options.plugins.is_empty() {
         config.plugins.clone_from(&parent_config.plugins);
       }
       self
@@ -1358,12 +1370,21 @@ enum OutsideScopeConfigKey {
 
 /// Gets the plugins for a command that only outputs information, so failing to
 /// resolve the configuration is reported without failing the command.
+#[cfg(feature = "cli")]
 pub async fn get_plugins_scope_from_args<TEnvironment: Environment>(
   args: &CliArgs,
   environment: &TEnvironment,
   plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
 ) -> Result<PluginsScope<TEnvironment>, ResolvePluginsError> {
-  match resolve_config_from_args(args, plugin_resolver.downloader()).await {
+  get_plugins_scope_for_options(&args.to_resolve_options(), environment, plugin_resolver).await
+}
+
+pub async fn get_plugins_scope_for_options<TEnvironment: Environment>(
+  options: &ResolveOptions,
+  environment: &TEnvironment,
+  plugin_resolver: &Rc<PluginResolver<TEnvironment>>,
+) -> Result<PluginsScope<TEnvironment>, ResolvePluginsError> {
+  match resolve_config(options, plugin_resolver.downloader()).await {
     Ok(config) => resolve_plugins_scope(Rc::new(config), environment, plugin_resolver).await,
     Err(err) => {
       match err.as_kind() {
@@ -1545,31 +1566,41 @@ pub async fn resolve_plugins_scope_with_approval<TEnvironment: Environment>(
   // resolved because formatting with only some of them would format differently
   // than the CLI.
   let mut untrusted_downloads = Vec::new();
-  for download in config.plugins.iter().flat_map(|plugin| plugin_resolver.get_disallowed_downloads(plugin)) {
-    if !untrusted_downloads.contains(&download) {
-      untrusted_downloads.push(download);
-    }
-  }
-  // IMPORTANT: This needs to be checked before resolving the plugins because
-  // setting up a process plugin runs it to get its information.
-  let mut unapproved_process_plugins = get_unapproved_process_plugins_of_config(&config, plugin_resolver, environment, permissions);
-  let plugin_references = if untrusted_downloads.is_empty() && unapproved_process_plugins.is_none() {
-    config.plugins.clone()
+  let mut unapproved_process_plugins = None;
+  let plugins = if plugin_resolver.overrides_config_plugins() {
+    filter_duplicate_plugin_names(plugin_resolver.resolve_direct_plugins().await?)
   } else {
-    Vec::new()
-  };
-
-  // resolve the plugins
-  let mut plugins = filter_duplicate_plugin_names(plugin_resolver.resolve_plugins(plugin_references).await?);
-  // IMPORTANT: A process plugin that wasn't set up may have been allowed by a decision for the
-  // configuration of another config key, because its own isn't known until it's set up (see
-  // `is_allowed_before_set_up`), so check it with its own before it runs with its configuration.
-  if !plugins.is_empty() {
-    unapproved_process_plugins = get_unapproved_process_plugins_of_config(&config, plugin_resolver, environment, permissions);
-    if unapproved_process_plugins.is_some() {
-      plugins.clear();
+    for download in config.plugins.iter().flat_map(|plugin| plugin_resolver.get_disallowed_downloads(plugin)) {
+      if !untrusted_downloads.contains(&download) {
+        untrusted_downloads.push(download);
+      }
     }
-  }
+    // IMPORTANT: This needs to be checked before resolving the plugins because
+    // setting up a process plugin runs it to get its information.
+    unapproved_process_plugins = get_unapproved_process_plugins_of_config(&config, plugin_resolver, environment, permissions);
+    let plugin_references = if untrusted_downloads.is_empty() && unapproved_process_plugins.is_none() {
+      config.plugins.clone()
+    } else {
+      Vec::new()
+    };
+
+    // resolve the plugins
+    let mut resolved = plugin_resolver.resolve_plugins(plugin_references).await?;
+    if untrusted_downloads.is_empty() && unapproved_process_plugins.is_none() && plugin_resolver.has_direct_plugins() {
+      resolved.extend(plugin_resolver.resolve_direct_plugins().await?);
+    }
+    let mut plugins = filter_duplicate_plugin_names(resolved);
+    // IMPORTANT: A process plugin that wasn't set up may have been allowed by a decision for the
+    // configuration of another config key, because its own isn't known until it's set up (see
+    // `is_allowed_before_set_up`), so check it with its own before it runs with its configuration.
+    if !plugins.is_empty() {
+      unapproved_process_plugins = get_unapproved_process_plugins_of_config(&config, plugin_resolver, environment, permissions);
+      if unapproved_process_plugins.is_some() {
+        plugins.clear();
+      }
+    }
+    plugins
+  };
   let mut config_map = config.config_map.clone();
   let mut trusted_config_map = config.trusted_config_map.clone();
 

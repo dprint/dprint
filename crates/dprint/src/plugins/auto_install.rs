@@ -129,7 +129,7 @@ pub fn config_file_reload_error(specifier: &str) -> AutoInstallError {
   }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cli"))]
 mod test {
   use crate::utils::Downloader;
   use std::path::PathBuf;

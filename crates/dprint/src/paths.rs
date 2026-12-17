@@ -6,11 +6,11 @@ use std::path::PathBuf;
 use std::str::Split;
 use thiserror::Error;
 
-use crate::arg_parser::ConfigDiscovery;
-use crate::arg_parser::FilePatternArgs;
 use crate::configuration::ResolvedConfig;
 use crate::environment::CanonicalizedPathBuf;
 use crate::environment::Environment;
+use crate::options::ConfigDiscovery;
+use crate::options::FilePatternArgs;
 use crate::patterns::get_all_file_patterns;
 use crate::patterns::new_config_glob_patterns;
 use crate::patterns::process_cli_path_args;
