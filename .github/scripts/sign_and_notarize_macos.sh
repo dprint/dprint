@@ -59,12 +59,21 @@ sign_and_notarize() {
   security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
   security unlock-keychain -p "$keychain_password" "$KEYCHAIN_PATH"
 
+  echo "Importing Developer ID certificate into temporary keychain..."
   security import "$cert_path" \
     -P "$APPLE_CERTIFICATE_PASSWORD" \
     -A -t cert -f pkcs12 \
     -k "$KEYCHAIN_PATH"
-  security import "$ca_path" \
-    -k "$KEYCHAIN_PATH"
+
+  # SecPKCS12Import may already add DeveloperIDG2CA.cer to the temporary
+  # keychain if the system trust store already has it; ignore only duplicates
+  local ca_import_out
+  if ! ca_import_out="$(security import "$ca_path" -k "$KEYCHAIN_PATH" 2>&1)"; then
+    if [[ "$ca_import_out" != *"already exists in the keychain"* ]]; then
+      echo "$ca_import_out" >&2
+      exit 1
+    fi
+  fi
   security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$KEYCHAIN_PATH" >/dev/null
 
   local existing_keychains=()
@@ -101,11 +110,16 @@ sign_and_notarize() {
 
   zip -j "$notarize_zip" "$binary"
 
+  echo "Submitting $notarize_zip for Apple notarization..."
+  local api_key_id api_issuer_id
+  api_key_id="$(printf '%s' "$APPLE_API_KEY_ID" | tr -d '[:space:]')"
+  api_issuer_id="$(printf '%s' "$APPLE_API_ISSUER_ID" | tr -d '[:space:]')"
+
   local notary_output notary_status notary_id
   notary_output="$(xcrun notarytool submit "$notarize_zip" \
     --key "$api_key_path" \
-    --key-id "$APPLE_API_KEY_ID" \
-    --issuer "$APPLE_API_ISSUER_ID" \
+    --key-id "$api_key_id" \
+    --issuer "$api_issuer_id" \
     --wait \
     --output-format json)"
   echo "$notary_output"
@@ -118,8 +132,8 @@ sign_and_notarize() {
     if [ -n "$notary_id" ]; then
       xcrun notarytool log "$notary_id" \
         --key "$api_key_path" \
-        --key-id "$APPLE_API_KEY_ID" \
-        --issuer "$APPLE_API_ISSUER_ID" || true
+        --key-id "$api_key_id" \
+        --issuer "$api_issuer_id" || true
     fi
     exit 1
   fi
