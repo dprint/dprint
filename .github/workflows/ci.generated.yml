@@ -41,6 +41,22 @@ on:
         type: string
         description: Version being released
         default: ""
+    secrets:
+      APPLE_CERTIFICATE_BASE64:
+        description: Base64-encoded Developer ID Application .p12 certificate
+        required: true
+      APPLE_CERTIFICATE_PASSWORD:
+        description: Password for the Developer ID Application .p12 certificate
+        required: true
+      APPLE_API_KEY_BASE64:
+        description: Base64-encoded App Store Connect API .p8 private key
+        required: true
+      APPLE_API_KEY_ID:
+        description: App Store Connect API key ID
+        required: true
+      APPLE_API_ISSUER_ID:
+        description: App Store Connect API issuer ID
+        required: true
 permissions: {}
 concurrency:
   group: "${{ github.workflow }}-${{ github.ref }}"
@@ -176,6 +192,9 @@ jobs:
           max_glibc=$(objdump -T target/${{ matrix.target }}/debug/dprint | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/GLIBC_//' | sort -uV | tail -1)
           echo "Binary requires glibc $max_glibc (max allowed: ${{ matrix.zigbuild_glibc }})"
           test "$(printf '%s\n%s\n' "$max_glibc" "${{ matrix.zigbuild_glibc }}" | sort -V | tail -1)" = "${{ matrix.zigbuild_glibc }}"
+      - name: Test hardened runtime (macOS Debug)
+        if: matrix.run_tests == 'true' && (matrix.os == 'macos-latest' || matrix.os == 'macos-15-intel')
+        run: "./.github/scripts/sign_and_notarize_macos.sh --ad-hoc-smoke-test target/${{ matrix.target }}/debug/dprint"
       - name: Test (Debug)
         if: matrix.run_tests == 'true'
         run: "${{ matrix.cargo }} test --locked --target ${{ matrix.cargo_target }} --all-features"
@@ -207,6 +226,15 @@ jobs:
           max_glibc=$(objdump -T target/${{ matrix.target }}/release/dprint | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/GLIBC_//' | sort -uV | tail -1)
           echo "Binary requires glibc $max_glibc (max allowed: ${{ matrix.zigbuild_glibc }})"
           test "$(printf '%s\n%s\n' "$max_glibc" "${{ matrix.zigbuild_glibc }}" | sort -V | tail -1)" = "${{ matrix.zigbuild_glibc }}"
+      - name: Sign and notarize (macOS)
+        if: inputs.release == true && (matrix.target == 'x86_64-apple-darwin' || matrix.target == 'aarch64-apple-darwin') && (matrix.os == 'macos-latest' || matrix.os == 'macos-15-intel')
+        env:
+          APPLE_CERTIFICATE_BASE64: "${{ secrets.APPLE_CERTIFICATE_BASE64 }}"
+          APPLE_CERTIFICATE_PASSWORD: "${{ secrets.APPLE_CERTIFICATE_PASSWORD }}"
+          APPLE_API_KEY_BASE64: "${{ secrets.APPLE_API_KEY_BASE64 }}"
+          APPLE_API_KEY_ID: "${{ secrets.APPLE_API_KEY_ID }}"
+          APPLE_API_ISSUER_ID: "${{ secrets.APPLE_API_ISSUER_ID }}"
+        run: "./.github/scripts/sign_and_notarize_macos.sh target/${{ matrix.target }}/release/dprint"
       - name: Pre-release (x86_64-apple-darwin)
         id: pre_release_x86_64_apple_darwin
         if: matrix.target == 'x86_64-apple-darwin' && inputs.release == true

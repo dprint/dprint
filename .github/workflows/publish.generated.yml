@@ -50,6 +50,12 @@ jobs:
       release: true
       ref: "${{ needs.prepare.outputs.sha }}"
       version: "${{ needs.prepare.outputs.version }}"
+    secrets:
+      APPLE_CERTIFICATE_BASE64: "${{ secrets.APPLE_CERTIFICATE_BASE64 }}"
+      APPLE_CERTIFICATE_PASSWORD: "${{ secrets.APPLE_CERTIFICATE_PASSWORD }}"
+      APPLE_API_KEY_BASE64: "${{ secrets.APPLE_API_KEY_BASE64 }}"
+      APPLE_API_KEY_ID: "${{ secrets.APPLE_API_KEY_ID }}"
+      APPLE_API_ISSUER_ID: "${{ secrets.APPLE_API_ISSUER_ID }}"
   verify-cargo:
     name: cargo publish (dry run)
     needs:
