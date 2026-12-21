@@ -65,6 +65,7 @@
       },
       { "slug": "ruff", "info": "dprint-plugin-ruff", "playground": true, "name": "Ruff", "ext": "Python" },
       { "slug": "rustfmt", "info": "dprint-plugin-rustfmt", "playground": true, "name": "rustfmt", "ext": "Rust" },
+      { "slug": "apfmt", "info": "dprint-plugin-apfmt", "playground": true, "name": "apfmt", "ext": "Rust" },
       { "slug": "mago", "info": "dprint-plugin-mago", "playground": true, "name": "Mago", "ext": "PHP" },
       { "slug": "roslyn", "info": "dprint-plugin-roslyn", "playground": true, "name": "Roslyn", "ext": "C# · VB" },
       { "slug": "csharpier", "info": "dprint-plugin-csharpier", "playground": true, "name": "CSharpier", "ext": "C# · XML" },

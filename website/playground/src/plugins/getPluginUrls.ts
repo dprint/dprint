@@ -46,6 +46,7 @@ export function getPluginShortNameFromPluginUrl(url: string) {
     case "mago":
     case "ruff":
     case "rustfmt":
+    case "apfmt":
     case "roslyn":
     case "csharpier":
     case "fantomas":
@@ -108,6 +109,7 @@ export function getLanguageFromPluginUrl(url: string) {
       // todo: specify python here eventually (probably need to upgrade the code editor)
       return "plaintext";
     case "rustfmt":
+    case "apfmt":
       return "rust";
     case "roslyn":
       return "csharp";
