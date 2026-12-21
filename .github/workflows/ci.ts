@@ -212,6 +212,7 @@ const isCross = matrix.cross.equals("true");
 const isMuslImage = matrix.musl_image.notEquals("");
 const isZigbuild = matrix.zigbuild_glibc.notEquals("");
 const isLinuxGnu = matrix.target.equals("x86_64-unknown-linux-gnu");
+const isMac = matrix.os.equals(OperatingSystem.Mac).or(matrix.os.equals(OperatingSystem.MacX86));
 
 // === build job ===
 
@@ -385,6 +386,13 @@ const tests = step.if(runTests).dependsOn(setupRust)(
     run: glibcCheckRun("debug"),
   }),
   step({
+    // verify the entitlements plist lets wasmtime compile and load cached
+    // plugins under macOS hardened runtime on PRs too
+    name: "Test hardened runtime (macOS Debug)",
+    if: isMac,
+    run: `./.github/scripts/sign_and_notarize_macos.sh --ad-hoc-smoke-test target/${matrix.target}/debug/dprint`,
+  }),
+  step({
     name: "Test (Debug)",
     run: `${matrix.cargo} test --locked --target ${matrix.cargo_target} --all-features`,
   }),
@@ -441,6 +449,19 @@ const createInstaller = step.dependsOn(buildRelease)({
   with: { "script-file": `${expr("github.workspace")}/deployment/installer/dprint-installer.nsi` },
 });
 
+const signAndNotarizeMac = step.dependsOn(buildRelease)({
+  name: "Sign and notarize (macOS)",
+  if: isMac.and(isRelease),
+  env: {
+    APPLE_CERTIFICATE_BASE64: expr("secrets.APPLE_CERTIFICATE_BASE64"),
+    APPLE_CERTIFICATE_PASSWORD: expr("secrets.APPLE_CERTIFICATE_PASSWORD"),
+    APPLE_API_KEY_BASE64: expr("secrets.APPLE_API_KEY_BASE64"),
+    APPLE_API_KEY_ID: expr("secrets.APPLE_API_KEY_ID"),
+    APPLE_API_ISSUER_ID: expr("secrets.APPLE_API_ISSUER_ID"),
+  },
+  run: `./.github/scripts/sign_and_notarize_macos.sh target/${matrix.target}/release/dprint`,
+});
+
 function getPreReleaseStepForProfile(profile: typeof profiles[0]) {
   function getRunstep(): string[] {
     switch (profile.os) {
@@ -482,6 +503,8 @@ function getPreReleaseStepForProfile(profile: typeof profiles[0]) {
   }).dependsOn(buildRelease).dependsOn(buildZigbuildRelease);
   if (profile.os === OperatingSystem.Windows) {
     return result.dependsOn(createInstaller);
+  } else if (profile.os === OperatingSystem.Mac || profile.os === OperatingSystem.MacX86) {
+    return result.dependsOn(signAndNotarizeMac);
   } else {
     return result;
   }
@@ -894,6 +917,28 @@ workflow({
         },
         ref: { type: "string", description: "Commit to build", default: "" },
         version: { type: "string", description: "Version being released", default: "" },
+      },
+      secrets: {
+        APPLE_CERTIFICATE_BASE64: {
+          description: "Base64-encoded Developer ID Application .p12 certificate",
+          required: true,
+        },
+        APPLE_CERTIFICATE_PASSWORD: {
+          description: "Password for the Developer ID Application .p12 certificate",
+          required: true,
+        },
+        APPLE_API_KEY_BASE64: {
+          description: "Base64-encoded App Store Connect API .p8 private key",
+          required: true,
+        },
+        APPLE_API_KEY_ID: {
+          description: "App Store Connect API key ID",
+          required: true,
+        },
+        APPLE_API_ISSUER_ID: {
+          description: "App Store Connect API issuer ID",
+          required: true,
+        },
       },
     },
   },

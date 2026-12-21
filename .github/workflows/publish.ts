@@ -82,6 +82,13 @@ const ciJob = job("ci", {
     ref: releaseSha,
     version,
   },
+  secrets: {
+    APPLE_CERTIFICATE_BASE64: expr("secrets.APPLE_CERTIFICATE_BASE64"),
+    APPLE_CERTIFICATE_PASSWORD: expr("secrets.APPLE_CERTIFICATE_PASSWORD"),
+    APPLE_API_KEY_BASE64: expr("secrets.APPLE_API_KEY_BASE64"),
+    APPLE_API_KEY_ID: expr("secrets.APPLE_API_KEY_ID"),
+    APPLE_API_ISSUER_ID: expr("secrets.APPLE_API_ISSUER_ID"),
+  },
   // the most any job in the CI workflow needs (see its draft_release job)
   permissions: {
     contents: "write",
