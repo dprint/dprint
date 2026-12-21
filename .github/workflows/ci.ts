@@ -640,6 +640,8 @@ const createPackslip = step({
   with: {
     artifacts: profiles.map(profile => `${profile.artifactsName}/${profile.zipFileName}`).join(" "),
     bin: "dprint",
+    tag: expr("inputs.version"),
+    commit: expr("inputs.ref"),
     // the draft_release job attests the zips (see SHASUMS256.txt)
     attest: "link",
     upload: false,
