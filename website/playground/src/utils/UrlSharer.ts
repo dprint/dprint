@@ -16,6 +16,7 @@ export const knownPlugins = new Set([
   "mago",
   "ruff",
   "rustfmt",
+  "apfmt",
   "roslyn",
   "csharpier",
   "fantomas",
