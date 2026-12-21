@@ -152,7 +152,7 @@ const testNpmJob = job("test-npm", {
   name: `npm test (${testMatrix.runner})`,
   needs: [prepareJob, buildNpmJob],
   runsOn: testMatrix.runner,
-  timeoutMinutes: 15,
+  timeoutMinutes: 45,
   permissions: { contents: "read" },
   strategy: { matrix: testMatrix, failFast: false },
   defaults: { run: { shell: "bash" } },

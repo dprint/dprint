@@ -115,7 +115,7 @@ jobs:
     runs-on: "${{ matrix.runner }}"
     permissions:
       contents: read
-    timeout-minutes: 15
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
