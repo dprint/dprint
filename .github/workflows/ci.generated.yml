@@ -525,6 +525,8 @@ jobs:
         with:
           artifacts: x86_64-apple-darwin-artifacts/dprint-x86_64-apple-darwin.zip aarch64-apple-darwin-artifacts/dprint-aarch64-apple-darwin.zip x86_64-pc-windows-msvc-artifacts/dprint-x86_64-pc-windows-msvc.zip aarch64-pc-windows-msvc-artifacts/dprint-aarch64-pc-windows-msvc.zip x86_64-unknown-linux-gnu-artifacts/dprint-x86_64-unknown-linux-gnu.zip x86_64-unknown-linux-musl-artifacts/dprint-x86_64-unknown-linux-musl.zip aarch64-unknown-linux-gnu-artifacts/dprint-aarch64-unknown-linux-gnu.zip aarch64-unknown-linux-musl-artifacts/dprint-aarch64-unknown-linux-musl.zip riscv64gc-unknown-linux-gnu-artifacts/dprint-riscv64gc-unknown-linux-gnu.zip riscv64gc-unknown-linux-musl-artifacts/dprint-riscv64gc-unknown-linux-musl.zip s390x-unknown-linux-gnu-artifacts/dprint-s390x-unknown-linux-gnu.zip loongarch64-unknown-linux-gnu-artifacts/dprint-loongarch64-unknown-linux-gnu.zip loongarch64-unknown-linux-musl-artifacts/dprint-loongarch64-unknown-linux-musl.zip powerpc64le-unknown-linux-gnu-artifacts/dprint-powerpc64le-unknown-linux-gnu.zip powerpc64le-unknown-linux-musl-artifacts/dprint-powerpc64le-unknown-linux-musl.zip aarch64-linux-android-artifacts/dprint-aarch64-linux-android.zip x86_64-linux-android-artifacts/dprint-x86_64-linux-android.zip x86_64-unknown-freebsd-artifacts/dprint-x86_64-unknown-freebsd.zip aarch64-unknown-freebsd-artifacts/dprint-aarch64-unknown-freebsd.zip
           bin: dprint
+          tag: "${{ inputs.version }}"
+          commit: "${{ inputs.ref }}"
           attest: link
           upload: false
       - name: Upload packslip
