@@ -98,12 +98,12 @@ repos:
 `dprint fmt --staged` formats staged files that match your dprint configuration, so dprint's own `includes` and `excludes` rules decide which files it handles. If your configuration only formats certain file types, you can add a pre-commit `files` pattern to skip unrelated commits:
 
 ```yaml
-      - id: dprint
-        name: dprint
-        entry: dprint fmt --staged
-        language: system
-        pass_filenames: false
-        files: \.(ts|tsx|js|json|md)$
+- id: dprint
+  name: dprint
+  entry: dprint fmt --staged
+  language: system
+  pass_filenames: false
+  files: \.(ts|tsx|js|json|md)$
 ```
 
 The hook uses the dprint executable available on the machine (`language: system`), so install dprint in your development environment and in CI. On [pre-commit.ci](https://pre-commit.ci/), hooks run without network access; install any Wasm plugins or npm-based process plugins ahead of time (for example as project dependencies in `node_modules`) instead of relying on automatic downloads during the hook.
