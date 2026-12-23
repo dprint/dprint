@@ -56,6 +56,7 @@ export function getPluginShortNameFromPluginUrl(url: string) {
     case "ini":
     case "asciidoc":
     case "dlang":
+    case "blood":
     case "typstyle":
     case "nix":
     case "alejandra":
@@ -149,6 +150,8 @@ export function getLanguageFromPluginUrl(url: string) {
     case "asciidoc":
     // monaco has no d language
     case "dlang":
+    // monaco has no blood language
+    case "blood":
       return "plaintext";
     case "jupyter":
       return "json";
