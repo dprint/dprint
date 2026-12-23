@@ -136,4 +136,20 @@ Each release also has a `SHASUMS256.txt` file and a table of SHA-256 checksums i
 - Neovim with [nvim-lspconfig](https://github.com/neovim/nvim-lspconfig/blob/master/doc/configs.md#dprint)
 - The `dprint lsp` subcommand provides code formatting over the language server protocol. This can be used to format in other editors such as Neovim, Helix, and Zed. See [Language Server](/lsp).
 
+## Code Signing Policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+### Scope
+
+Official Windows release binaries (`dprint.exe`) and the Windows installer (`dprint-x86_64-pc-windows-msvc-installer.exe`) are signed during automated GitHub Actions release builds from the [dprint/dprint](https://github.com/dprint/dprint) repository.
+
+### Team roles
+
+- **Committers, reviewers, and approvers:** [@dsherret](https://github.com/dsherret)
+
+### Privacy statement
+
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
 Next step: [Setup](/setup)

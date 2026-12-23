@@ -78,18 +78,4 @@ Repos:
 
 I do a lot of this development in my spare time. Please consider [sponsoring](https://dprint.dev/sponsor) if you are a commercial company using this.
 
-## Code Signing Policy
-
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-
-### Scope
-
-Official Windows release binaries (`dprint.exe`) and the Windows installer (`dprint-x86_64-pc-windows-msvc-installer.exe`) are signed during automated GitHub Actions release builds from this repository.
-
-### Team roles
-
-- **Committers, reviewers, and approvers:** [@dsherret](https://github.com/dsherret)
-
-### Privacy statement
-
-This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+See the [Code Signing Policy](https://dprint.dev/install#code-signing-policy) for details on signed Windows release binaries.
