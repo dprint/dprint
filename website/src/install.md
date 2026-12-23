@@ -148,8 +148,12 @@ Official Windows release binaries (`dprint.exe`) and the Windows installer (`dpr
 
 - **Committers, reviewers, and approvers:** [@dsherret](https://github.com/dsherret)
 
-### Privacy statement
+### Privacy policy
 
-This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+dprint does not collect telemetry or upload source code or user data. It only makes read-only HTTP `GET` requests (including a `dprint/<version>` `User-Agent` header) to:
+
+- Download configured plugins, remote configuration files, and package metadata requested by the user or configuration.
+- Download plugin configuration schemas for editor completions and hover in `dprint lsp`.
+- Check `https://plugins.dprint.dev/cli.json` for newer CLI versions when running `dprint help`.
 
 Next step: [Setup](/setup)
