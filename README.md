@@ -74,6 +74,10 @@ Repos:
 - [cmakefmt](https://github.com/cmakefmt/cmakefmt) - CMake formatter.
 - [cmakefmt (azais-corentin)](https://github.com/azais-corentin/cmakefmt) - CMake formatter.
 
+## Notes
+
+I do a lot of this development in my spare time. Please consider [sponsoring](https://dprint.dev/sponsor) if you are a commercial company using this.
+
 ## Code Signing Policy
 
 Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
@@ -89,7 +93,3 @@ Official Windows release binaries (`dprint.exe`) and the Windows installer (`dpr
 ### Privacy statement
 
 This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
-
-## Notes
-
-I do a lot of this development in my spare time. Please consider [sponsoring](https://dprint.dev/sponsor) if you are a commercial company using this.
