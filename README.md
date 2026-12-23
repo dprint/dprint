@@ -77,3 +77,5 @@ Repos:
 ## Notes
 
 I do a lot of this development in my spare time. Please consider [sponsoring](https://dprint.dev/sponsor) if you are a commercial company using this.
+
+See the [Code Signing Policy](https://dprint.dev/install#code-signing-policy) for details on signed Windows release binaries.

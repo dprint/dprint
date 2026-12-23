@@ -171,6 +171,13 @@ const profiles = profileDataItems.map(profile => {
 // test the release commit before anything is tagged or published
 const isRelease = expr("inputs.release").equals(true);
 const isNotRelease = isRelease.not();
+// set when manually testing SignPath Windows signing via workflow_dispatch
+// using SignPath's self-signed test-signing policy
+const isTestWindowsSigning = expr("github.event_name").equals("workflow_dispatch")
+  .and(expr("inputs.test_windows_signing").equals(true));
+const isNotTestWindowsSigning = isTestWindowsSigning.not();
+const isWindowsSigning = isRelease.or(isTestWindowsSigning);
+const windowsSigningPolicy = isRelease.then("release-signing").else("test-signing");
 // the commit to build, which for a release is the version bump commit pushed
 // after the release workflow started. Empty otherwise, which checks out the
 // commit that triggered the run.
@@ -199,11 +206,16 @@ const matrix = defineMatrix({ include: matrixEntries });
 // expression rather than by skipping steps so the other targets don't take
 // up runners, which is what slows CI down when several runs are queued.
 const prTargets = new Set(profileDataItems.filter(profile => profile.pr).map(profile => profile.target));
+const windowsEntries = matrixEntries.filter(entry => entry.os === OperatingSystem.Windows || entry.os === OperatingSystem.WindowsArm);
 const buildJobMatrix = {
   include: fromJSON(
-    isFullCi
-      .then(JSON.stringify(matrixEntries))
-      .else(JSON.stringify(matrixEntries.filter(entry => prTargets.has(entry.target)))),
+    isTestWindowsSigning
+      .then(JSON.stringify(windowsEntries))
+      .else(
+        isFullCi
+          .then(JSON.stringify(matrixEntries))
+          .else(JSON.stringify(matrixEntries.filter(entry => prTargets.has(entry.target)))),
+      ),
   ),
 };
 
@@ -213,6 +225,7 @@ const isMuslImage = matrix.musl_image.notEquals("");
 const isZigbuild = matrix.zigbuild_glibc.notEquals("");
 const isLinuxGnu = matrix.target.equals("x86_64-unknown-linux-gnu");
 const isMac = matrix.os.equals(OperatingSystem.Mac).or(matrix.os.equals(OperatingSystem.MacX86));
+const isWindows = matrix.os.equals(OperatingSystem.Windows).or(matrix.os.equals(OperatingSystem.WindowsArm));
 
 // === build job ===
 
@@ -345,7 +358,7 @@ function glibcCheckRun(profileDir: "debug" | "release"): string[] {
 // none of it would be reused.
 // Skipped for releases since only the release build is published, and the
 // cross tests build what they need themselves.
-const buildDebug = step.if(isNotRelease).dependsOn(setupRust)({
+const buildDebug = step.if(isNotRelease.and(isNotTestWindowsSigning)).dependsOn(setupRust)({
   name: "Build (Debug)",
   if: runTests.not().and(isCross.not()).and(isMuslImage.not()),
   env: aarch64LinkerEnv,
@@ -373,7 +386,7 @@ function testBuildRun(): string {
 
 // Also run for releases so nothing is tagged or published before the release
 // commit passes them.
-const tests = step.if(runTests).dependsOn(setupRust)(
+const tests = step.if(runTests.and(isNotTestWindowsSigning)).dependsOn(setupRust)(
   step({
     name: "Build tests (Debug)",
     run: testBuildRun(),
@@ -442,12 +455,123 @@ const buildZigbuildRelease = step({
   run: glibcCheckRun("release"),
 }).dependsOn(setupRust);
 
-const createInstaller = step.dependsOn(buildRelease)({
+function verifySignedWindowsExeRun(sourceDir: string, destinationPath: string): string[] {
+  return [
+    `$files = @(Get-ChildItem -Path "${sourceDir}" -Filter "*.exe" -File)`,
+    `if ($files.Count -ne 1) { throw "Expected 1 signed exe, found $($files.Count)" }`,
+    `$sig = Get-AuthenticodeSignature -FilePath $files[0].FullName`,
+    `if ($env:SIGNPATH_ALLOW_UNTRUSTED_ROOT -eq "true") {`,
+    `  if ($null -eq $sig.SignerCertificate -or $sig.Status -notin @("Valid", "UnknownError")) {`,
+    `    throw "Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))"`,
+    `  }`,
+    `} elseif ($sig.Status -ne "Valid") {`,
+    `  throw "Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))"`,
+    `}`,
+    `Write-Host "Verified signature ($($sig.Status)): $($sig.SignerCertificate.Subject)"`,
+    `Move-Item -Force -Path $files[0].FullName -Destination "${destinationPath}"`,
+  ];
+}
+
+const uploadUnsignedWindowsBinary = step({
+  name: "Upload unsigned binary for signing (Windows)",
+  id: "upload_unsigned_windows_binary",
+  uses: "actions/upload-artifact@v7",
+  with: {
+    path: `${expr("runner.temp")}/signpath-dprint-in/dprint-${matrix.target}.exe`,
+    archive: false,
+    "retention-days": 1,
+    "if-no-files-found": "error",
+  },
+  outputs: ["artifact-id"] as const,
+});
+
+const signWindowsBinary = step.if(isWindows.and(isWindowsSigning)).dependsOn(buildRelease)(
+  {
+    // upload-artifact with archive: false names the artifact after the file,
+    // so include the target triple to prevent collisions across Windows arches
+    name: "Stage unsigned binary for signing (Windows)",
+    run: [
+      `mkdir -p "$RUNNER_TEMP/signpath-dprint-in"`,
+      `cp "target/${matrix.target}/release/dprint.exe" "$RUNNER_TEMP/signpath-dprint-in/dprint-${matrix.target}.exe"`,
+    ],
+  },
+  uploadUnsignedWindowsBinary,
+  {
+    name: "Sign binary with SignPath (Windows)",
+    uses: "signpath/github-action-submit-signing-request@v2",
+    with: {
+      "api-token": expr("secrets.SIGNPATH_API_TOKEN"),
+      "organization-id": expr("secrets.SIGNPATH_ORGANIZATION_ID"),
+      "project-slug": "dprint",
+      "signing-policy-slug": windowsSigningPolicy,
+      "artifact-configuration-slug": "initial",
+      "github-artifact-id": uploadUnsignedWindowsBinary.outputs["artifact-id"],
+      "wait-for-completion": true,
+      "wait-for-completion-timeout-in-seconds": 1800,
+      "output-artifact-directory": `${expr("runner.temp")}/signpath-dprint-out`,
+      "skip-decompress": true,
+    },
+  },
+  {
+    name: "Install and verify signed binary (Windows)",
+    shell: "pwsh",
+    env: {
+      SIGNPATH_ALLOW_UNTRUSTED_ROOT: isTestWindowsSigning.then("true").else("false"),
+    },
+    run: verifySignedWindowsExeRun("$env:RUNNER_TEMP/signpath-dprint-out", `target/${matrix.target}/release/dprint.exe`),
+  },
+);
+
+const createInstaller = step.dependsOn(signWindowsBinary)({
   name: "Create installer (Windows x86_64)",
   uses: "joncloud/makensis-action@v2.0",
-  if: matrix.target.equals("x86_64-pc-windows-msvc").and(isRelease),
+  if: matrix.target.equals("x86_64-pc-windows-msvc").and(isWindowsSigning),
   with: { "script-file": `${expr("github.workspace")}/deployment/installer/dprint-installer.nsi` },
 });
+
+const uploadUnsignedWindowsInstaller = step({
+  name: "Upload unsigned installer for signing (Windows x86_64)",
+  id: "upload_unsigned_windows_installer",
+  uses: "actions/upload-artifact@v7",
+  with: {
+    path: "deployment/installer/dprint-x86_64-pc-windows-msvc-installer.exe",
+    archive: false,
+    "retention-days": 1,
+    "if-no-files-found": "error",
+  },
+  outputs: ["artifact-id"] as const,
+});
+
+const signWindowsInstaller = step.if(matrix.target.equals("x86_64-pc-windows-msvc").and(isWindowsSigning)).dependsOn(createInstaller)(
+  uploadUnsignedWindowsInstaller,
+  {
+    name: "Sign installer with SignPath (Windows x86_64)",
+    uses: "signpath/github-action-submit-signing-request@v2",
+    with: {
+      "api-token": expr("secrets.SIGNPATH_API_TOKEN"),
+      "organization-id": expr("secrets.SIGNPATH_ORGANIZATION_ID"),
+      "project-slug": "dprint",
+      "signing-policy-slug": windowsSigningPolicy,
+      "artifact-configuration-slug": "initial",
+      "github-artifact-id": uploadUnsignedWindowsInstaller.outputs["artifact-id"],
+      "wait-for-completion": true,
+      "wait-for-completion-timeout-in-seconds": 1800,
+      "output-artifact-directory": `${expr("runner.temp")}/signpath-installer-out`,
+      "skip-decompress": true,
+    },
+  },
+  {
+    name: "Install and verify signed installer (Windows x86_64)",
+    shell: "pwsh",
+    env: {
+      SIGNPATH_ALLOW_UNTRUSTED_ROOT: isTestWindowsSigning.then("true").else("false"),
+    },
+    run: verifySignedWindowsExeRun(
+      "$env:RUNNER_TEMP/signpath-installer-out",
+      "deployment/installer/dprint-x86_64-pc-windows-msvc-installer.exe",
+    ),
+  },
+);
 
 const signAndNotarizeMac = step.dependsOn(buildRelease)({
   name: "Sign and notarize (macOS)",
@@ -502,7 +626,9 @@ function getPreReleaseStepForProfile(profile: typeof profiles[0]) {
     outputs: ["ZIP_CHECKSUM", "INSTALLER_CHECKSUM"] as const,
   }).dependsOn(buildRelease).dependsOn(buildZigbuildRelease);
   if (profile.os === OperatingSystem.Windows) {
-    return result.dependsOn(createInstaller);
+    return result.dependsOn(signWindowsInstaller);
+  } else if (profile.os === OperatingSystem.WindowsArm) {
+    return result.dependsOn(signWindowsBinary);
   } else if (profile.os === OperatingSystem.Mac || profile.os === OperatingSystem.MacX86) {
     return result.dependsOn(signAndNotarizeMac);
   } else {
@@ -536,7 +662,7 @@ const uploadArtifacts = step(...profiles.map((profile) => {
   });
 }));
 
-const installerTests = step.if(runTests)(
+const installerTests = step.if(runTests.and(isNotTestWindowsSigning))(
   {
     name: "Test shell installer",
     run: [
@@ -581,6 +707,7 @@ const buildJob = job("build", {
   strategy: { matrix: buildJobMatrix },
   defaults: { run: { shell: "bash" } },
   permissions: {
+    actions: "read",
     contents: "read",
   },
   env: {
@@ -597,6 +724,8 @@ const buildJob = job("build", {
     buildDebug,
     tests,
     crossTests,
+    signWindowsBinary,
+    signWindowsInstaller,
     uploadArtifacts,
     installerTests,
   ),
@@ -615,7 +744,7 @@ const testKnownPluginsJob = job("test_known_plugins", {
   name: "test_known_plugins",
   runsOn: "ubuntu-latest",
   timeoutMinutes: 35,
-  if: isFullCi.and(isNotRelease),
+  if: isFullCi.and(isNotRelease).and(isNotTestWindowsSigning),
   permissions: {
     contents: "read",
   },
@@ -900,6 +1029,15 @@ const paths = [
 workflow({
   name: "CI",
   on: {
+    workflow_dispatch: {
+      inputs: {
+        test_windows_signing: {
+          description: "Build and sign Windows binaries and installer using SignPath's test-signing policy",
+          type: "boolean",
+          default: false,
+        },
+      },
+    },
     pull_request: {
       branches: ["main"],
       // labeled so that adding the full CI label starts a run
@@ -937,6 +1075,14 @@ workflow({
         },
         APPLE_API_ISSUER_ID: {
           description: "App Store Connect API issuer ID",
+          required: true,
+        },
+        SIGNPATH_API_TOKEN: {
+          description: "SignPath CI user API token for Windows code signing",
+          required: true,
+        },
+        SIGNPATH_ORGANIZATION_ID: {
+          description: "SignPath organization ID for Windows code signing",
           required: true,
         },
       },
