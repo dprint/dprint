@@ -171,6 +171,13 @@ const profiles = profileDataItems.map(profile => {
 // test the release commit before anything is tagged or published
 const isRelease = expr("inputs.release").equals(true);
 const isNotRelease = isRelease.not();
+// set when manually testing SignPath Windows signing via workflow_dispatch
+// using SignPath's self-signed test-signing policy
+const isTestWindowsSigning = expr("github.event_name").equals("workflow_dispatch")
+  .and(expr("inputs.test_windows_signing").equals(true));
+const isNotTestWindowsSigning = isTestWindowsSigning.not();
+const isWindowsSigning = isRelease.or(isTestWindowsSigning);
+const windowsSigningPolicy = isRelease.then("release-signing").else("test-signing");
 // the commit to build, which for a release is the version bump commit pushed
 // after the release workflow started. Empty otherwise, which checks out the
 // commit that triggered the run.
@@ -199,11 +206,16 @@ const matrix = defineMatrix({ include: matrixEntries });
 // expression rather than by skipping steps so the other targets don't take
 // up runners, which is what slows CI down when several runs are queued.
 const prTargets = new Set(profileDataItems.filter(profile => profile.pr).map(profile => profile.target));
+const windowsEntries = matrixEntries.filter(entry => entry.os === OperatingSystem.Windows || entry.os === OperatingSystem.WindowsArm);
 const buildJobMatrix = {
   include: fromJSON(
-    isFullCi
-      .then(JSON.stringify(matrixEntries))
-      .else(JSON.stringify(matrixEntries.filter(entry => prTargets.has(entry.target)))),
+    isTestWindowsSigning
+      .then(JSON.stringify(windowsEntries))
+      .else(
+        isFullCi
+          .then(JSON.stringify(matrixEntries))
+          .else(JSON.stringify(matrixEntries.filter(entry => prTargets.has(entry.target)))),
+      ),
   ),
 };
 
@@ -346,7 +358,7 @@ function glibcCheckRun(profileDir: "debug" | "release"): string[] {
 // none of it would be reused.
 // Skipped for releases since only the release build is published, and the
 // cross tests build what they need themselves.
-const buildDebug = step.if(isNotRelease).dependsOn(setupRust)({
+const buildDebug = step.if(isNotRelease.and(isNotTestWindowsSigning)).dependsOn(setupRust)({
   name: "Build (Debug)",
   if: runTests.not().and(isCross.not()).and(isMuslImage.not()),
   env: aarch64LinkerEnv,
@@ -374,7 +386,7 @@ function testBuildRun(): string {
 
 // Also run for releases so nothing is tagged or published before the release
 // commit passes them.
-const tests = step.if(runTests).dependsOn(setupRust)(
+const tests = step.if(runTests.and(isNotTestWindowsSigning)).dependsOn(setupRust)(
   step({
     name: "Build tests (Debug)",
     run: testBuildRun(),
@@ -443,6 +455,23 @@ const buildZigbuildRelease = step({
   run: glibcCheckRun("release"),
 }).dependsOn(setupRust);
 
+function verifySignedWindowsExeRun(sourceDir: string, destinationPath: string): string[] {
+  return [
+    `$files = @(Get-ChildItem -Path "${sourceDir}" -Filter "*.exe" -File)`,
+    `if ($files.Count -ne 1) { throw "Expected 1 signed exe, found $($files.Count)" }`,
+    `$sig = Get-AuthenticodeSignature -FilePath $files[0].FullName`,
+    `if ($env:SIGNPATH_ALLOW_UNTRUSTED_ROOT -eq "true") {`,
+    `  if ($null -eq $sig.SignerCertificate -or $sig.Status -notin @("Valid", "UnknownError")) {`,
+    `    throw "Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))"`,
+    `  }`,
+    `} elseif ($sig.Status -ne "Valid") {`,
+    `  throw "Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))"`,
+    `}`,
+    `Write-Host "Verified signature ($($sig.Status)): $($sig.SignerCertificate.Subject)"`,
+    `Move-Item -Force -Path $files[0].FullName -Destination "${destinationPath}"`,
+  ];
+}
+
 const uploadUnsignedWindowsBinary = step({
   name: "Upload unsigned binary for signing (Windows)",
   id: "upload_unsigned_windows_binary",
@@ -456,7 +485,7 @@ const uploadUnsignedWindowsBinary = step({
   outputs: ["artifact-id"] as const,
 });
 
-const signWindowsBinary = step.if(isWindows.and(isRelease)).dependsOn(buildRelease)(
+const signWindowsBinary = step.if(isWindows.and(isWindowsSigning)).dependsOn(buildRelease)(
   {
     // upload-artifact with archive: false names the artifact after the file,
     // so include the target triple to prevent collisions across Windows arches
@@ -474,7 +503,7 @@ const signWindowsBinary = step.if(isWindows.and(isRelease)).dependsOn(buildRelea
       "api-token": expr("secrets.SIGNPATH_API_TOKEN"),
       "organization-id": expr("secrets.SIGNPATH_ORGANIZATION_ID"),
       "project-slug": "dprint",
-      "signing-policy-slug": "release-signing",
+      "signing-policy-slug": windowsSigningPolicy,
       "artifact-configuration-slug": "initial",
       "github-artifact-id": uploadUnsignedWindowsBinary.outputs["artifact-id"],
       "wait-for-completion": true,
@@ -486,21 +515,17 @@ const signWindowsBinary = step.if(isWindows.and(isRelease)).dependsOn(buildRelea
   {
     name: "Install and verify signed binary (Windows)",
     shell: "pwsh",
-    run: [
-      `$files = @(Get-ChildItem -Path "$env:RUNNER_TEMP/signpath-dprint-out" -Filter "*.exe" -File)`,
-      `if ($files.Count -ne 1) { throw "Expected 1 signed exe, found $($files.Count)" }`,
-      `$sig = Get-AuthenticodeSignature -FilePath $files[0].FullName`,
-      `if ($sig.Status -ne "Valid") { throw "Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))" }`,
-      `Write-Host "Verified signature: $($sig.SignerCertificate.Subject)"`,
-      `Move-Item -Force -Path $files[0].FullName -Destination "target/${matrix.target}/release/dprint.exe"`,
-    ],
+    env: {
+      SIGNPATH_ALLOW_UNTRUSTED_ROOT: isTestWindowsSigning.then("true").else("false"),
+    },
+    run: verifySignedWindowsExeRun("$env:RUNNER_TEMP/signpath-dprint-out", `target/${matrix.target}/release/dprint.exe`),
   },
 );
 
 const createInstaller = step.dependsOn(signWindowsBinary)({
   name: "Create installer (Windows x86_64)",
   uses: "joncloud/makensis-action@v2.0",
-  if: matrix.target.equals("x86_64-pc-windows-msvc").and(isRelease),
+  if: matrix.target.equals("x86_64-pc-windows-msvc").and(isWindowsSigning),
   with: { "script-file": `${expr("github.workspace")}/deployment/installer/dprint-installer.nsi` },
 });
 
@@ -517,7 +542,7 @@ const uploadUnsignedWindowsInstaller = step({
   outputs: ["artifact-id"] as const,
 });
 
-const signWindowsInstaller = step.if(matrix.target.equals("x86_64-pc-windows-msvc").and(isRelease)).dependsOn(createInstaller)(
+const signWindowsInstaller = step.if(matrix.target.equals("x86_64-pc-windows-msvc").and(isWindowsSigning)).dependsOn(createInstaller)(
   uploadUnsignedWindowsInstaller,
   {
     name: "Sign installer with SignPath (Windows x86_64)",
@@ -526,7 +551,7 @@ const signWindowsInstaller = step.if(matrix.target.equals("x86_64-pc-windows-msv
       "api-token": expr("secrets.SIGNPATH_API_TOKEN"),
       "organization-id": expr("secrets.SIGNPATH_ORGANIZATION_ID"),
       "project-slug": "dprint",
-      "signing-policy-slug": "release-signing",
+      "signing-policy-slug": windowsSigningPolicy,
       "artifact-configuration-slug": "initial",
       "github-artifact-id": uploadUnsignedWindowsInstaller.outputs["artifact-id"],
       "wait-for-completion": true,
@@ -538,14 +563,13 @@ const signWindowsInstaller = step.if(matrix.target.equals("x86_64-pc-windows-msv
   {
     name: "Install and verify signed installer (Windows x86_64)",
     shell: "pwsh",
-    run: [
-      `$files = @(Get-ChildItem -Path "$env:RUNNER_TEMP/signpath-installer-out" -Filter "*.exe" -File)`,
-      `if ($files.Count -ne 1) { throw "Expected 1 signed installer exe, found $($files.Count)" }`,
-      `$sig = Get-AuthenticodeSignature -FilePath $files[0].FullName`,
-      `if ($sig.Status -ne "Valid") { throw "Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))" }`,
-      `Write-Host "Verified signature: $($sig.SignerCertificate.Subject)"`,
-      `Move-Item -Force -Path $files[0].FullName -Destination "deployment/installer/dprint-x86_64-pc-windows-msvc-installer.exe"`,
-    ],
+    env: {
+      SIGNPATH_ALLOW_UNTRUSTED_ROOT: isTestWindowsSigning.then("true").else("false"),
+    },
+    run: verifySignedWindowsExeRun(
+      "$env:RUNNER_TEMP/signpath-installer-out",
+      "deployment/installer/dprint-x86_64-pc-windows-msvc-installer.exe",
+    ),
   },
 );
 
@@ -638,7 +662,7 @@ const uploadArtifacts = step(...profiles.map((profile) => {
   });
 }));
 
-const installerTests = step.if(runTests)(
+const installerTests = step.if(runTests.and(isNotTestWindowsSigning))(
   {
     name: "Test shell installer",
     run: [
@@ -700,6 +724,8 @@ const buildJob = job("build", {
     buildDebug,
     tests,
     crossTests,
+    signWindowsBinary,
+    signWindowsInstaller,
     uploadArtifacts,
     installerTests,
   ),
@@ -718,7 +744,7 @@ const testKnownPluginsJob = job("test_known_plugins", {
   name: "test_known_plugins",
   runsOn: "ubuntu-latest",
   timeoutMinutes: 35,
-  if: isFullCi.and(isNotRelease),
+  if: isFullCi.and(isNotRelease).and(isNotTestWindowsSigning),
   permissions: {
     contents: "read",
   },
@@ -1003,6 +1029,15 @@ const paths = [
 workflow({
   name: "CI",
   on: {
+    workflow_dispatch: {
+      inputs: {
+        test_windows_signing: {
+          description: "Build and sign Windows binaries and installer using SignPath's test-signing policy",
+          type: "boolean",
+          default: false,
+        },
+      },
+    },
     pull_request: {
       branches: ["main"],
       // labeled so that adding the full CI label starts a run
