@@ -82,31 +82,16 @@ dprint init --config path/to/dprint.json
 
 ## Pre-commit
 
-You can run dprint from [pre-commit](https://pre-commit.com/) with a local hook that uses the `dprint` executable installed in your project environment. Add a `.pre-commit-config.yaml` entry like:
+You can run dprint from [pre-commit](https://pre-commit.com/) with [trim21/dprint-pre-commit](https://github.com/trim21/dprint-pre-commit). The hook is updated automatically:
 
 ```yaml
-repos:
-  - repo: local
+  - repo: https://github.com/trim21/dprint-pre-commit
+    rev: 8aa8c3692542dd7cbb666fb5a3fc2fb11dbe0cf9 # frozen: v0.56.0.0
     hooks:
       - id: dprint
-        name: dprint
-        entry: dprint fmt --staged
-        language: system
-        pass_filenames: false
 ```
 
-`dprint fmt --staged` formats staged files that match your dprint configuration, so dprint's own `includes` and `excludes` rules decide which files it handles. If your configuration only formats certain file types, you can add a pre-commit `files` pattern to skip unrelated commits:
-
-```yaml
-- id: dprint
-  name: dprint
-  entry: dprint fmt --staged
-  language: system
-  pass_filenames: false
-  files: \.(ts|tsx|js|json|md)$
-```
-
-The hook uses the dprint executable available on the machine (`language: system`), so install dprint in your development environment and in CI. On [pre-commit.ci](https://pre-commit.ci/), hooks run without network access; install any Wasm plugins or npm-based process plugins ahead of time (for example as project dependencies in `node_modules`) instead of relying on automatic downloads during the hook.
+See [dprint#442](https://github.com/dprint/dprint/issues/442) for background.
 
 ## Global Config File
 
