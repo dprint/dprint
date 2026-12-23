@@ -142,7 +142,7 @@ Free code signing provided by [SignPath.io](https://about.signpath.io/), certifi
 
 ### Scope
 
-Official Windows release binaries (`dprint.exe`) and the Windows installer (`dprint-x86_64-pc-windows-msvc-installer.exe`) are signed during automated GitHub Actions release builds from the [dprint/dprint](https://github.com/dprint/dprint) repository.
+Official Windows release binaries (`dprint.exe`) and the Windows installer (`dprint-x86_64-pc-windows-msvc-installer.exe`) for versions 0.68+ are signed during automated GitHub Actions release builds from the [dprint/dprint](https://github.com/dprint/dprint) repository.
 
 ### Team roles
 
