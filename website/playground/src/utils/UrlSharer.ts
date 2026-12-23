@@ -13,6 +13,7 @@ export const knownPlugins = new Set([
   "ini",
   "asciidoc",
   "dlang",
+  "blood",
   "mago",
   "ruff",
   "rustfmt",

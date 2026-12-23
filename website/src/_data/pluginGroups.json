@@ -14,6 +14,7 @@
       { "slug": "ini", "info": "dprint-plugin-ini", "playground": true, "name": "INI", "ext": ".ini · .gitconfig · .editorconfig" },
       { "slug": "asciidoc", "info": "dprint-plugin-asciidoc", "playground": true, "name": "AsciiDoc", "ext": ".adoc" },
       { "slug": "dlang", "info": "dprint-plugin-dlang", "playground": true, "name": "D", "ext": ".d" },
+      { "slug": "blood", "info": "dprint-plugin-blood", "playground": true, "name": "Blood", "ext": ".blood" },
       { "slug": "jupyter", "info": "dprint-plugin-jupyter", "playground": true, "name": "Jupyter", "ext": ".ipynb" }
     ]
   },
