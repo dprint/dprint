@@ -498,7 +498,7 @@ const signWindowsBinary = step.if(isWindows.and(isWindowsSigning)).dependsOn(bui
   uploadUnsignedWindowsBinary,
   {
     name: "Sign binary with SignPath (Windows)",
-    uses: "signpath/github-action-submit-signing-request@v2",
+    uses: "signpath/github-action-submit-signing-request@v3",
     with: {
       "api-token": expr("secrets.SIGNPATH_API_TOKEN"),
       "organization-id": expr("secrets.SIGNPATH_ORGANIZATION_ID"),
@@ -546,7 +546,7 @@ const signWindowsInstaller = step.if(matrix.target.equals("x86_64-pc-windows-msv
   uploadUnsignedWindowsInstaller,
   {
     name: "Sign installer with SignPath (Windows x86_64)",
-    uses: "signpath/github-action-submit-signing-request@v2",
+    uses: "signpath/github-action-submit-signing-request@v3",
     with: {
       "api-token": expr("secrets.SIGNPATH_API_TOKEN"),
       "organization-id": expr("secrets.SIGNPATH_ORGANIZATION_ID"),
