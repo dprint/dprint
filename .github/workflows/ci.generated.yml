@@ -57,6 +57,12 @@ on:
       APPLE_API_ISSUER_ID:
         description: App Store Connect API issuer ID
         required: true
+      SIGNPATH_API_TOKEN:
+        description: SignPath CI user API token for Windows code signing
+        required: true
+      SIGNPATH_ORGANIZATION_ID:
+        description: SignPath organization ID for Windows code signing
+        required: true
 permissions: {}
 concurrency:
   group: "${{ github.workflow }}-${{ github.ref }}"
@@ -66,6 +72,7 @@ jobs:
     name: "${{ matrix.target }}"
     runs-on: "${{ matrix.os }}"
     permissions:
+      actions: read
       contents: read
     timeout-minutes: 60
     defaults:
@@ -261,11 +268,82 @@ jobs:
         with:
           name: aarch64-apple-darwin-artifacts
           path: target/aarch64-apple-darwin/release/dprint-aarch64-apple-darwin.zip
+      - name: Stage unsigned binary for signing (Windows)
+        if: inputs.release == true && (matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm') && (matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'aarch64-pc-windows-msvc')
+        run: |-
+          mkdir -p "$RUNNER_TEMP/signpath-dprint-in"
+          cp "target/${{ matrix.target }}/release/dprint.exe" "$RUNNER_TEMP/signpath-dprint-in/dprint-${{ matrix.target }}.exe"
+      - name: Upload unsigned binary for signing (Windows)
+        id: upload_unsigned_windows_binary
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: inputs.release == true && (matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm') && (matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'aarch64-pc-windows-msvc')
+        with:
+          path: "${{ runner.temp }}/signpath-dprint-in/dprint-${{ matrix.target }}.exe"
+          archive: false
+          retention-days: 1
+          if-no-files-found: error
+      - name: Sign binary with SignPath (Windows)
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
+        if: inputs.release == true && (matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm') && (matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'aarch64-pc-windows-msvc')
+        with:
+          api-token: "${{ secrets.SIGNPATH_API_TOKEN }}"
+          organization-id: "${{ secrets.SIGNPATH_ORGANIZATION_ID }}"
+          project-slug: dprint
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: initial
+          github-artifact-id: "${{ steps.upload_unsigned_windows_binary.outputs.artifact-id }}"
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: "${{ runner.temp }}/signpath-dprint-out"
+          skip-decompress: true
+      - name: Install and verify signed binary (Windows)
+        if: inputs.release == true && (matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm') && (matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'aarch64-pc-windows-msvc')
+        shell: pwsh
+        run: |-
+          $files = @(Get-ChildItem -Path "$env:RUNNER_TEMP/signpath-dprint-out" -Filter "*.exe" -File)
+          if ($files.Count -ne 1) { throw "Expected 1 signed exe, found $($files.Count)" }
+          $sig = Get-AuthenticodeSignature -FilePath $files[0].FullName
+          if ($sig.Status -ne "Valid") { throw "Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))" }
+          Write-Host "Verified signature: $($sig.SignerCertificate.Subject)"
+          Move-Item -Force -Path $files[0].FullName -Destination "target/${{ matrix.target }}/release/dprint.exe"
       - name: Create installer (Windows x86_64)
         uses: joncloud/makensis-action@17c8b36ed8d0f7c6781259241b8be151657bf739 # v2.0
         if: matrix.target == 'x86_64-pc-windows-msvc' && inputs.release == true
         with:
           script-file: "${{ github.workspace }}/deployment/installer/dprint-installer.nsi"
+      - name: Upload unsigned installer for signing (Windows x86_64)
+        id: upload_unsigned_windows_installer
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: matrix.target == 'x86_64-pc-windows-msvc' && inputs.release == true
+        with:
+          path: deployment/installer/dprint-x86_64-pc-windows-msvc-installer.exe
+          archive: false
+          retention-days: 1
+          if-no-files-found: error
+      - name: Sign installer with SignPath (Windows x86_64)
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
+        if: matrix.target == 'x86_64-pc-windows-msvc' && inputs.release == true
+        with:
+          api-token: "${{ secrets.SIGNPATH_API_TOKEN }}"
+          organization-id: "${{ secrets.SIGNPATH_ORGANIZATION_ID }}"
+          project-slug: dprint
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: initial
+          github-artifact-id: "${{ steps.upload_unsigned_windows_installer.outputs.artifact-id }}"
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: "${{ runner.temp }}/signpath-installer-out"
+          skip-decompress: true
+      - name: Install and verify signed installer (Windows x86_64)
+        if: matrix.target == 'x86_64-pc-windows-msvc' && inputs.release == true
+        shell: pwsh
+        run: |-
+          $files = @(Get-ChildItem -Path "$env:RUNNER_TEMP/signpath-installer-out" -Filter "*.exe" -File)
+          if ($files.Count -ne 1) { throw "Expected 1 signed installer exe, found $($files.Count)" }
+          $sig = Get-AuthenticodeSignature -FilePath $files[0].FullName
+          if ($sig.Status -ne "Valid") { throw "Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))" }
+          Write-Host "Verified signature: $($sig.SignerCertificate.Subject)"
+          Move-Item -Force -Path $files[0].FullName -Destination "deployment/installer/dprint-x86_64-pc-windows-msvc-installer.exe"
       - name: Pre-release (x86_64-pc-windows-msvc)
         id: pre_release_x86_64_pc_windows_msvc
         if: matrix.target == 'x86_64-pc-windows-msvc' && inputs.release == true

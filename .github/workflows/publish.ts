@@ -88,9 +88,12 @@ const ciJob = job("ci", {
     APPLE_API_KEY_BASE64: expr("secrets.APPLE_API_KEY_BASE64"),
     APPLE_API_KEY_ID: expr("secrets.APPLE_API_KEY_ID"),
     APPLE_API_ISSUER_ID: expr("secrets.APPLE_API_ISSUER_ID"),
+    SIGNPATH_API_TOKEN: expr("secrets.SIGNPATH_API_TOKEN"),
+    SIGNPATH_ORGANIZATION_ID: expr("secrets.SIGNPATH_ORGANIZATION_ID"),
   },
-  // the most any job in the CI workflow needs (see its draft_release job)
+  // the most any job in the CI workflow needs (see its build and draft_release jobs)
   permissions: {
+    actions: "read",
     contents: "write",
     "id-token": "write",
     attestations: "write",
