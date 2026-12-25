@@ -37,6 +37,17 @@ To test the package without publishing it:
 
 Once you [publish the package](https://docs.npmjs.com/cli/v11/commands/npm-publish/), users can pin it with `npm:@example/plugin@0.1.0`. See [npm plugin specifiers](/config/#plugins) for registry and local resolution details.
 
+## Listing your plugin on dprint.dev
+
+Release plugins from a public GitHub repository through [plugins.dprint.dev](https://plugins.dprint.dev). Create a GitHub release that contains a `plugin.wasm` asset (or `plugin.json` for a process plugin) and, when your plugin has configuration options, a `schema.json` asset. Plugin tags cannot contain a dash; use a tag like `0.1.0` so the plugin URL has the same shape as other plugins:
+
+```text
+https://plugins.dprint.dev/<username>/<repo_name>-<tag_name>.wasm
+https://plugins.dprint.dev/<username>/<repo_name>/<tag_name>/schema.json
+```
+
+Once the release exists, request approval by opening a pull request to the [`dprint/plugins` repository](https://github.com/dprint/plugins) with your GitHub username and plugin repository. Its README covers release-asset serving for approved repositories and URL conventions. Adding `x-plugin` metadata to your schema (below) also gives the plugins site the display name, description, config key, and file types it uses when listing your plugin on [dprint.dev/plugins](https://dprint.dev/plugins/).
+
 ## Your plugin's page on dprint.dev
 
 A plugin listed on [dprint.dev](/plugins/) can write the overview on its page. Add an `x-overview` property with markdown to the root of the `schema.json` of a release (or, when your configuration is nested under a key, to the schema of that key):
