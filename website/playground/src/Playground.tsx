@@ -1,10 +1,9 @@
 import type { FileMatchingInfo, PluginInfo } from "@dprint/formatter";
 import JSON5 from "json5";
 import React, { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CodeEditor } from "./components";
-import { Spinner } from "./components";
+import { CodeEditor, PluginPicker, Spinner } from "./components";
 import * as formatterWorker from "./FormatterWorker";
-import { getLanguageFromPluginUrl, getPluginDisplayNameFromPluginUrl } from "./plugins";
+import { getLanguageFromPluginUrl, getPluginDisplayNameFromPluginUrl, type PlaygroundPlugin } from "./plugins";
 
 import "./Playground.css";
 
@@ -22,9 +21,7 @@ export interface PlaygroundProps {
   selectedPluginInfo: PluginInfo;
   fileMatchingInfo: FileMatchingInfo;
   selectedPluginUrl: string;
-  pluginUrls: string[];
-  /** The text to show for a plugin url, which falls back to the url. */
-  pluginDisplayTexts: Map<string, string>;
+  plugins: PlaygroundPlugin[];
   onSelectPluginUrl: (pluginUrl: string) => void;
   isLoading: boolean;
 }
@@ -40,8 +37,7 @@ export function Playground({
   fileMatchingInfo,
   selectedPluginUrl,
   selectedPluginInfo,
-  pluginUrls,
-  pluginDisplayTexts,
+  plugins,
   onSelectPluginUrl,
   isLoading,
 }: PlaygroundProps) {
@@ -108,19 +104,6 @@ export function Playground({
   const startColumnResize = useDividerDrag(panesRef, "x", setLeftFrac);
   const startRowResize = useDividerDrag(leftColRef, "y", setInputFrac);
 
-  const onSelectPlugin = useCallback((event: ChangeEvent<HTMLSelectElement>) => {
-    if (event.target.selectedIndex >= pluginUrls.length) {
-      const url = prompt("Please provide a Wasm plugin url:", "");
-      if (url != null && url.trim().length > 0) {
-        onSelectPluginUrl(url);
-      } else {
-        event.preventDefault();
-      }
-    } else {
-      onSelectPluginUrl(pluginUrls[event.target.selectedIndex]);
-    }
-  }, [pluginUrls, onSelectPluginUrl]);
-
   return (
     <div id="App" style={{ "--accent": ACCENT } as React.CSSProperties}>
       <nav id="AppNav">
@@ -140,21 +123,18 @@ export function Playground({
 
       <div className="page">
         <div className="toolbar">
-          <div className="toolbarGroup">
+          <div className="toolbarGroup toolbarPluginGroup">
             <span className="toolbarLabel">plugin</span>
-            <select className="control" value={selectedPluginUrl} onChange={onSelectPlugin}>
-              {pluginUrls.map((pluginUrl, i) => (
-                <option key={i} value={pluginUrl}>
-                  {pluginDisplayTexts.get(pluginUrl) ?? pluginUrl}
-                </option>
-              ))}
-              <option key="custom">Custom…</option>
-            </select>
-            <select className="control" value={fileExtension} onChange={onFileExtensionChange}>
+            <PluginPicker
+              plugins={plugins}
+              selectedPluginUrl={selectedPluginUrl}
+              onSelectPluginUrl={onSelectPluginUrl}
+            />
+            <select className="control extSelect" aria-label="File extension" value={fileExtension} onChange={onFileExtensionChange}>
               {fileMatchingInfo.fileExtensions.map((ext, i) => <option key={i} value={ext}>.{ext}</option>)}
             </select>
           </div>
-          <div className="toolbarGroup">
+          <div className="toolbarGroup toolbarActionsGroup">
             <button className="btn btnGhost" onClick={() => onTextChanged("")}>Reset</button>
             <button
               className="btn btnPrimary"
