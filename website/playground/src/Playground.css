@@ -136,14 +136,26 @@ body,
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.toolbarPluginGroup {
+  flex: 1 1 360px;
+}
+
+.toolbarActionsGroup {
+  flex-shrink: 0;
 }
 
 .toolbarLabel {
   font-size: 13px;
   color: #6e7681;
+  flex-shrink: 0;
 }
 
 .control {
+  box-sizing: border-box;
   background: #181a1e;
   border: 1px solid #2f333b;
   border-radius: 9px;
@@ -154,6 +166,10 @@ body,
   cursor: pointer;
   max-width: 560px;
   transition: border-color 0.15s, color 0.15s;
+}
+
+.extSelect {
+  flex-shrink: 0;
 }
 
 .control:hover {
@@ -368,5 +384,30 @@ body,
 
   .divider {
     display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .toolbar {
+    padding: 12px 0;
+    gap: 10px;
+  }
+
+  .toolbarPluginGroup {
+    width: 100%;
+    gap: 8px;
+  }
+
+  .toolbarLabel {
+    display: none;
+  }
+
+  .toolbarActionsGroup {
+    width: 100%;
+  }
+
+  .toolbarActionsGroup .btn {
+    flex: 1;
+    justify-content: center;
   }
 }

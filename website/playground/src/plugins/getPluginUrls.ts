@@ -1,34 +1,10 @@
-export interface PluginUrls {
-  /** The urls of the Wasm plugins, which are what the plugins are loaded from. */
-  urls: string[];
-  /** The text to show for a plugin url, which is the plugin's npm specifier when it has one. */
-  displayTexts: Map<string, string>;
-}
+import { buildPlaygroundPlugins, type PlaygroundPlugin, RE_PLUGIN_URL } from "./pluginSearch";
 
-export async function getPluginUrls(signal: AbortSignal): Promise<PluginUrls> {
+export async function getPlaygroundPlugins(signal: AbortSignal): Promise<PlaygroundPlugin[]> {
   const response = await fetch("https://plugins.dprint.dev/info.json", { signal });
   const json = await response.json();
-  const expectedSchemaVersion = 4;
-
-  if (json.schemaVersion !== expectedSchemaVersion) {
-    throw new Error(`Expected schema version ${expectedSchemaVersion}, but found ${json.schemaVersion}.`);
-  }
-
-  // every Wasm plugin, since process plugins can't run in the browser
-  const plugins = json.latest.filter((p: any) => (p.url as string).endsWith(".wasm"));
-  const displayTexts = new Map<string, string>();
-  for (const plugin of plugins) {
-    if (plugin.npm != null) {
-      displayTexts.set(plugin.url, `npm:${plugin.npm.name}@${plugin.npm.version}`);
-    }
-  }
-  return {
-    urls: plugins.map((p: any) => p.url as string),
-    displayTexts,
-  };
+  return buildPlaygroundPlugins(json);
 }
-
-const RE_PLUGIN_URL = /https:\/\/plugins\.dprint\.dev\/(?:[a-z_-]+\/)?([a-z_-]+)-v?[0-9]+\.[0-9]+\.[0-9]+\.wasm$/;
 
 export function getPluginShortNameFromPluginUrl(url: string) {
   const result = RE_PLUGIN_URL.exec(url);
@@ -80,12 +56,6 @@ export function getPluginShortNameFromPluginUrl(url: string) {
     default:
       return undefined;
   }
-}
-
-// the name to show for a plugin, which unlike its short name isn't
-// limited to the plugins that have a short name in shared urls
-export function getPluginDisplayNameFromPluginUrl(url: string) {
-  return RE_PLUGIN_URL.exec(url)?.[1];
 }
 
 export function getLanguageFromPluginUrl(url: string) {
