@@ -23,6 +23,11 @@
       }],
       "default": true
     },
+    "incrementalCacheDir": {
+      "description": "Directory for this project's incremental cache, relative to the local configuration file (ex. \".cache/dprint\"). Use forward slashes and a directory below the configuration file. This setting isn't inherited.",
+      "type": "string",
+      "minLength": 1
+    },
     "inherit": {
       "description": "Whether to inherit the plugins and configuration of the closest configuration file in an ancestor directory. When there is no configuration file in an ancestor directory, a warning is shown and the configuration file is used on its own. The global configuration file is never inherited from and may not specify this.",
       "type": "boolean",

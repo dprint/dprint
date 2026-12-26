@@ -1124,8 +1124,9 @@ ENVIRONMENT VARIABLES:
   DPRINT_INCREMENTAL   Sets the incremental mode. Possible values: "true"/"1",
                        "false"/"0", "content", and "metadata".
   DPRINT_NODE_MODULES_CACHE
-                       Set to "0" to store the incremental cache in the dprint
-                       cache directory instead of in the node_modules folder.
+                       Set to "0" or "false" to always use dprint's cache directory
+                       for incremental files, overriding incrementalCacheDir and
+                       automatic storage in node_modules.
   DPRINT_CONFIG_DIR    Global config directory to store a global dprint.json file.
                        Defaults to the dprint sub folder in the system configuration
                        directory.

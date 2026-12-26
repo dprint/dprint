@@ -5683,6 +5683,119 @@ text2"
   }
 
   #[test]
+  fn should_use_configured_incremental_cache_dir_after_moving_project() {
+    let environment = TestEnvironmentBuilder::with_remote_wasm_plugin()
+      .with_local_config("/one/.config/dprint.json", |c| {
+        c.add_remote_wasm_plugin()
+          .add_config_section("incremental", r#""content""#)
+          .add_config_section("incrementalCacheDir", r#""./.cache/dprint""#);
+      })
+      .write_file("/one/src/file.txt", "text")
+      .set_cwd("/one/src")
+      .build();
+    environment.mk_dir_all("/one/node_modules").unwrap();
+    run_test_cli(vec!["fmt", "--incremental=false"], &environment).unwrap();
+    assert!(!environment.path_exists("/one/.config/.cache"));
+    environment.clear_logs();
+
+    run_test_cli(vec!["check"], &environment).unwrap();
+    let files = get_dir_file_paths(&environment, "/one/.config/.cache/dprint");
+    assert_eq!(files.len(), 1);
+    assert!(files[0].ends_with("-v2"));
+    assert!(!environment.path_exists("/one/node_modules/.cache"));
+    assert!(!environment.path_exists(environment.get_cache_dir().join_panic_relative("incremental")));
+
+    // restore just the config, formatted input and incremental file in another checkout
+    environment.mk_dir_all("/two/.config/.cache/dprint").unwrap();
+    environment.mk_dir_all("/two/src").unwrap();
+    for path in ["/one/.config/dprint.json", "/one/src/file.txt", &files[0]] {
+      let bytes = environment.read_file_bytes(path).unwrap();
+      environment.write_file_bytes(path.replacen("/one/", "/two/", 1), &bytes).unwrap();
+    }
+    environment.set_cwd("/two");
+    environment.clear_logs();
+    run_test_cli(vec!["fmt", "--log-level=debug"], &environment).unwrap();
+    assert!(
+      environment
+        .take_stderr_messages()
+        .iter()
+        .any(|msg| msg.contains("No change: /two/src/file.txt"))
+    );
+    environment.clear_logs();
+  }
+
+  #[test]
+  fn should_respect_ci_override_with_configured_incremental_cache_dir() {
+    for value in ["0", "false", " FALSE "] {
+      let environment = TestEnvironmentBuilder::with_remote_wasm_plugin()
+        .with_default_config(|c| {
+          c.add_remote_wasm_plugin().add_config_section("incrementalCacheDir", r#""artifacts/dprint""#);
+        })
+        .write_file("/file.txt", "text_formatted")
+        .initialize()
+        .build();
+      environment.mk_dir_all("/node_modules").unwrap();
+      environment.set_env_var("DPRINT_NODE_MODULES_CACHE", Some(value));
+      run_test_cli(vec!["check"], &environment).unwrap();
+      let dir = environment.get_cache_dir().join_panic_relative("incremental");
+      assert_eq!(get_dir_file_paths(&environment, &dir.to_string_lossy()).len(), 1);
+      assert!(!environment.path_exists("/artifacts"));
+      assert!(!environment.path_exists("/node_modules/.cache"));
+      environment.clear_logs();
+    }
+  }
+
+  #[test]
+  fn should_not_format_its_own_files_in_configured_incremental_cache_dir() {
+    // Even an extensionless file with a similar name is still a formatting target.
+    let neighbor = "/artifacts/dprint/incremental-7-v2";
+    let environment = TestEnvironmentBuilder::with_remote_wasm_plugin()
+      .with_default_config(|c| {
+        c.add_remote_wasm_plugin()
+          .add_config_section("incremental", r#""content""#)
+          .add_config_section("incrementalCacheDir", r#""artifacts/dprint""#)
+          .add_config_section("test-plugin", r#"{ "associations": ["artifacts/**"] }"#);
+      })
+      .write_file(neighbor, "text")
+      .initialize()
+      .build();
+    run_test_cli(vec!["fmt", "--no-gitignore"], &environment).unwrap();
+    assert_eq!(environment.read_file(neighbor).unwrap(), "text_formatted");
+    let files = get_dir_file_paths(&environment, "/artifacts/dprint");
+    assert_eq!(files.len(), 2);
+    let cache = files.iter().find(|path| path.as_str() != neighbor).unwrap();
+    let bytes = environment.read_file_bytes(cache).unwrap();
+    // A metadata cache may already exist even on systems that only use content.
+    let stats = format!("{cache}-stats");
+    environment.write_file_bytes(&stats, &[0; 8]).unwrap();
+    environment.clear_logs();
+
+    run_test_cli(vec!["file-paths", "--no-gitignore"], &environment).unwrap();
+    assert_eq!(environment.take_stdout_messages(), vec![neighbor]);
+    run_test_cli(vec!["fmt", "--no-gitignore"], &environment).unwrap();
+    run_test_cli(vec!["check", "--no-gitignore", "--incremental=false"], &environment).unwrap();
+    assert_eq!(environment.read_file_bytes(cache).unwrap(), bytes);
+    assert_eq!(environment.read_file_bytes(&stats).unwrap(), vec![0; 8]);
+    environment.clear_logs();
+  }
+
+  #[test]
+  fn should_not_follow_symlinks_in_configured_incremental_cache_dir() {
+    let environment = TestEnvironmentBuilder::with_remote_wasm_plugin()
+      .with_default_config(|c| {
+        c.add_remote_wasm_plugin().add_config_section("incrementalCacheDir", r#""link/cache""#);
+      })
+      .write_file("/file.txt", "text")
+      .build();
+    environment.mk_dir_all("/other").unwrap();
+    environment.symlink("/other", "/link").unwrap();
+    run_test_cli(vec!["fmt"], &environment).unwrap();
+    assert!(!environment.path_exists("/other/cache"));
+    assert!(environment.path_exists(environment.get_cache_dir().join_panic_relative("incremental")));
+    environment.clear_logs();
+  }
+
+  #[test]
   fn should_store_incremental_file_in_node_modules_when_exists() {
     let no_change_msg = "No change: /file1.txt";
     let environment = TestEnvironmentBuilder::with_remote_wasm_plugin()

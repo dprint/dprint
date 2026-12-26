@@ -192,9 +192,9 @@ dprint check --fail-fast
 
 By default, dprint will only format files that have changed since the last time you formatted the code in order to drastically improve performance.
 
-The information about what was formatted is stored in the `.cache/dprint` folder of the nearest `node_modules` folder, which is the one beside the configuration file or, within a git repository, the closest one in an ancestor directory (ex. the root of a monorepo). Otherwise, it's stored in dprint's [cache directory](/setup#custom-cache-directory).
+You can [choose an incremental cache directory](/config#incremental-cache-directory) for a project. By default, the information about what was formatted is stored in the `.cache/dprint` folder of the nearest `node_modules` folder, which is the one beside the configuration file or, within a git repository, the closest one in an ancestor directory (ex. the root of a monorepo). Otherwise, it's stored in dprint's [cache directory](/setup#custom-cache-directory).
 
-To always store it in the cache directory, set the `DPRINT_NODE_MODULES_CACHE` environment variable to `0`:
+To always store incremental files in dprint's cache directory, even when a project sets `incrementalCacheDir`, set the `DPRINT_NODE_MODULES_CACHE` environment variable to `0` or `false`.
 
 ```sh
 DPRINT_NODE_MODULES_CACHE=0 dprint fmt

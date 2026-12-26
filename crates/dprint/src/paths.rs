@@ -119,6 +119,13 @@ impl FilesPathsByPlugins {
   pub fn all_file_paths(&self) -> impl Iterator<Item = &PathBuf> {
     self.0.values().flatten()
   }
+
+  pub fn remove_paths(&mut self, excluded: &HashSet<PathBuf>) {
+    self.0.retain(|_, paths| {
+      paths.retain(|path| !excluded.contains(path));
+      !paths.is_empty()
+    });
+  }
 }
 
 pub fn get_file_paths_by_plugins(

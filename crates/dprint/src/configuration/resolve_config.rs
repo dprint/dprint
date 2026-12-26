@@ -84,6 +84,8 @@ pub struct ResolvedConfig {
   pub excludes: Option<Vec<String>>,
   pub plugins: Vec<PluginSourceReference>,
   pub incremental: Option<IncrementalMode>,
+  /// The incremental cache directory resolved relative to this project's own configuration file.
+  pub incremental_cache_dir: Option<PathBuf>,
   /// Maps a shebang line (ex. `#!/usr/bin/env bash`) to a file extension so
   /// extensionless scripts can be routed to a plugin.
   pub shebangs: Option<IndexMap<String, String>>,
@@ -137,6 +139,8 @@ impl ResolvedConfig {
   /// depth (ex. `**/*.ts`) then apply to those paths, while its anchored
   /// patterns (ex. `src/**/*.ts`) stay relative to the config file's directory.
   pub fn rebase_for_outside_paths(&mut self, root_dir: CanonicalizedPathBuf, is_config_arg: bool) {
+    // Paths hashed relative to another root must not share the project's incremental file.
+    self.incremental_cache_dir = None;
     let previous_base_path = std::mem::replace(&mut self.base_path, root_dir);
     if is_config_arg && self.anchored_patterns_base_path.is_none() {
       self.anchored_patterns_base_path = Some(previous_base_path);
@@ -238,6 +242,8 @@ pub enum ResolveConfigErrorKind {
   ExpectedShebangsObject,
   #[error("Expected a boolean, \"content\", or \"metadata\" in 'incremental' property.")]
   InvalidIncrementalProperty,
+  #[error("Expected 'incrementalCacheDir' to be a subdirectory relative to the configuration file, using forward slashes (ex. \".cache/dprint\").")]
+  InvalidIncrementalCacheDir,
   #[error("Expected boolean in '{property_name}' property.")]
   ExpectedBoolProperty { property_name: String },
   #[error("{0}")]
@@ -283,6 +289,7 @@ impl ResolveConfigError {
       | ResolveConfigErrorKind::ExpectedShebangExtensionString { .. }
       | ResolveConfigErrorKind::ExpectedShebangsObject
       | ResolveConfigErrorKind::InvalidIncrementalProperty
+      | ResolveConfigErrorKind::InvalidIncrementalCacheDir
       | ResolveConfigErrorKind::ExpectedBoolProperty { .. }
       | ResolveConfigErrorKind::ConfigDiagnostics(_) => None,
     }
@@ -367,6 +374,7 @@ pub async fn resolve_config_from_args(args: &CliArgs, downloader: &Downloader<im
           excludes: None,
           includes: None,
           incremental: None,
+          incremental_cache_dir: None,
           shebangs: None,
           inherit: None,
           plugins: Vec::new(),
@@ -513,6 +521,7 @@ async fn resolve_config_from_path_with_bytes_inner<TEnvironment: Environment>(
   let excludes = take_array_from_config_map(&mut config_map, "excludes").map_err(with_source)?;
 
   let incremental = take_incremental_from_config_map(&mut config_map).map_err(with_source)?;
+  let incremental_cache_dir = take_incremental_cache_dir_from_config_map(&mut config_map, config_path_and_text).map_err(with_source)?;
   let shebangs = take_shebangs_from_config_map(&mut config_map).map_err(with_source)?;
   let inherit = take_bool_from_config_map(&mut config_map, "inherit").map_err(with_source)?;
   if inherit == Some(true) && config_path_and_text.is_global_config {
@@ -543,6 +552,7 @@ async fn resolve_config_from_path_with_bytes_inner<TEnvironment: Environment>(
     excludes,
     plugins,
     incremental,
+    incremental_cache_dir,
     shebangs,
     inherit,
   };
@@ -569,7 +579,7 @@ async fn resolve_config_from_path_with_bytes_inner<TEnvironment: Environment>(
 /// are combined with the nested config's excludes, and plugin configurations are
 /// merged with the nested config winning on conflicts.
 ///
-/// Note: `includes` are not inherited.
+/// Note: `includes` and `incrementalCacheDir` are not inherited.
 pub fn inherit_config(mut config: ResolvedConfig, parent: &ResolvedConfig) -> Result<ResolvedConfig, ResolveConfigError> {
   // plugins specified in the nested config have precedence over the ancestor's
   config.plugins.extend(parent.plugins.iter().cloned());
@@ -968,6 +978,8 @@ async fn handle_config_file<TEnvironment: Environment>(
   })?;
   let extends = take_extends(&mut new_config_map)?;
   let inherit = take_bool_from_config_map(&mut new_config_map, "inherit")?;
+  // Only the project's own config file can choose where dprint writes its cache.
+  new_config_map.shift_remove("incrementalCacheDir");
 
   let is_remote = extends_context.is_remote(&config_path_and_text.source);
   // IMPORTANT: Remote configuration that trusted configuration extended with a
@@ -1420,6 +1432,28 @@ fn take_incremental_from_config_map(config_map: &mut ConfigMap) -> Result<Option
     ConfigMapValue::KeyValue(ConfigKeyValue::String(value)) if value == "content" || value == "metadata" => Ok(IncrementalMode::parse(&value)),
     _ => Err(ResolveConfigErrorKind::InvalidIncrementalProperty.into_box()),
   }
+}
+
+fn take_incremental_cache_dir_from_config_map(config_map: &mut ConfigMap, config: &ResolvedConfigPathWithText) -> Result<Option<PathBuf>, ResolveConfigError> {
+  let Some(value) = config_map.shift_remove("incrementalCacheDir") else {
+    return Ok(None);
+  };
+  if !config.source.is_local() || config.is_global_config {
+    return Ok(None);
+  }
+  if let ConfigMapValue::KeyValue(ConfigKeyValue::String(value)) = value {
+    // Use the same relative paths on every system. Exclude drive prefixes,
+    // parent directories and components Windows may trim to a parent directory.
+    let dir = value.strip_prefix("./").unwrap_or(&value).trim_end_matches('/');
+    if dir
+      .split('/')
+      .all(|part| !part.is_empty() && !part.ends_with(['.', ' ']) && !part.contains(['\\', ':', '\0']))
+    {
+      let config_dir = config.anchored_patterns_base_path.as_ref().unwrap_or(&config.base_path);
+      return Ok(Some(config_dir.join(dir)));
+    }
+  }
+  Err(ResolveConfigErrorKind::InvalidIncrementalCacheDir.into_box())
 }
 
 fn take_bool_from_config_map(config_map: &mut ConfigMap, property_name: &str) -> Result<Option<bool>, ResolveConfigError> {
@@ -2461,6 +2495,7 @@ mod tests {
         excludes: None,
         plugins: Vec::new(),
         incremental: None,
+        incremental_cache_dir: None,
         shebangs: None,
         inherit: Some(true),
         config_map: plugin_config_keys
@@ -3628,6 +3663,44 @@ mod tests {
   }
 
   #[test]
+  fn should_validate_incremental_cache_dir() {
+    let environment = TestEnvironment::new();
+    environment.clone().run_in_runtime(async move {
+      for value in [
+        r#""""#,
+        r#"".""#,
+        r#""/cache""#,
+        r#""../cache""#,
+        r#""cache/..""#,
+        r#""C:/cache""#,
+        r#""..\\cache""#,
+        "true",
+      ] {
+        let text = format!(r#"{{ "incrementalCacheDir": {value} }}"#);
+        environment.write_file("/test.json", &text).unwrap();
+        let err = get_result("/test.json", &environment).await.unwrap_err();
+        assert!(format!("{err:#}").contains("incrementalCacheDir"), "{value}: {err:#}");
+      }
+    });
+  }
+
+  #[test]
+  fn should_only_use_incremental_cache_dir_from_the_local_project_config() {
+    let environment = TestEnvironment::new();
+    let url = "https://dprint.dev/test.json";
+    environment.add_remote_file(url, br#"{ "incrementalCacheDir": "remote" }"#);
+    environment.write_file("/base.json", r#"{ "incrementalCacheDir": "shared" }"#).unwrap();
+    environment.write_file("/dprint.json", r#"{ "extends": "./base.json" }"#).unwrap();
+    environment.clone().run_in_runtime(async move {
+      for path in [url, "/dprint.json"] {
+        let config = get_result(path, &environment).await.unwrap();
+        assert_eq!(config.incremental_cache_dir, None);
+        assert!(!config.config_map.contains_key("incrementalCacheDir"));
+      }
+    });
+  }
+
+  #[test]
   fn should_handle_incremental_modes() {
     let environment = TestEnvironment::new();
     environment.clone().run_in_runtime(async move {
@@ -3882,6 +3955,7 @@ mod tests {
         PluginSourceReference::new_remote_from_str("https://plugins.dprint.dev/json.wasm"),
       ],
       incremental: Some(IncrementalMode::Auto),
+      incremental_cache_dir: Some(PathBuf::from("/.cache/dprint")),
       shebangs: None,
       inherit: None,
       config_map: ConfigMap::from([
@@ -3914,6 +3988,7 @@ mod tests {
       // a plugin specified in the child has precedence over the ancestor's
       plugins: vec![PluginSourceReference::new_remote_from_str("https://plugins.dprint.dev/test-plugin.wasm")],
       incremental: None,
+      incremental_cache_dir: None,
       shebangs: None,
       inherit: Some(true),
       config_map: ConfigMap::from([(
@@ -3948,6 +4023,7 @@ mod tests {
     assert_eq!(result.includes, None);
     // incremental is inherited when not specified
     assert_eq!(result.incremental, Some(IncrementalMode::Auto));
+    assert_eq!(result.incremental_cache_dir, None);
     assert_eq!(
       result.config_map,
       ConfigMap::from([
@@ -4069,6 +4145,7 @@ mod tests {
       excludes: None,
       plugins: Vec::new(),
       incremental: None,
+      incremental_cache_dir: None,
       shebangs: None,
       inherit: None,
       config_map: ConfigMap::from([(
@@ -4094,6 +4171,7 @@ mod tests {
       excludes: None,
       plugins: Vec::new(),
       incremental: None,
+      incremental_cache_dir: None,
       shebangs: None,
       inherit: Some(true),
       config_map: ConfigMap::from([(
