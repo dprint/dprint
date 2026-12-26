@@ -3,7 +3,15 @@ import { useEffect, useRef, useState } from "react";
 import { Spinner } from "./components";
 import * as formatterWorker from "./FormatterWorker";
 import { Playground } from "./Playground";
-import { getHostPluginUrls, getPluginSchemaDefaults, getPluginShortNameFromPluginUrl, getPluginUrls, type PlaygroundSample } from "./plugins";
+import {
+  createCustomPlugin,
+  getHostPluginUrls,
+  getPlaygroundPlugins,
+  getPluginSchemaDefaults,
+  getPluginShortNameFromPluginUrl,
+  type PlaygroundPlugin,
+  type PlaygroundSample,
+} from "./plugins";
 import { UrlSaver } from "./utils";
 
 const urlSaver = new UrlSaver();
@@ -11,8 +19,7 @@ const initialUrl = urlSaver.getUrlInfo();
 let isFirstLoad = true;
 
 export default function App() {
-  const [pluginUrls, setPluginUrls] = useState<string[]>([]);
-  const [pluginDisplayTexts, setPluginDisplayTexts] = useState(() => new Map<string, string>());
+  const [plugins, setPlugins] = useState<PlaygroundPlugin[]>([]);
   const [pluginUrl, setPluginUrl] = useState(initialUrl.pluginUrl);
   const [pluginInfo, setPluginInfo] = useState<PluginInfo | undefined>();
   const [fileMatchingInfo, setFileMatchingInfo] = useState<FileMatchingInfo | undefined>();
@@ -31,11 +38,16 @@ export default function App() {
   // initialization
   useEffect(() => {
     const abortController = new AbortController();
-    getPluginUrls(abortController.signal).then(({ urls: pluginUrls, displayTexts }) => {
-      setPluginUrls(pluginUrls.concat(initialUrl.pluginUrl ?? []));
-      setPluginDisplayTexts(displayTexts);
+    getPlaygroundPlugins(abortController.signal).then(loadedPlugins => {
+      const nextPlugins = initialUrl.pluginUrl != null && !loadedPlugins.some(p => p.url === initialUrl.pluginUrl)
+        ? [...loadedPlugins, createCustomPlugin(initialUrl.pluginUrl)]
+        : loadedPlugins;
+      setPlugins(nextPlugins);
       if (initialUrl.pluginUrl == null) {
-        setPluginUrl(pluginUrls.find(url => getPluginShortNameFromPluginUrl(url) === (initialUrl.pluginName ?? "typescript"))!);
+        const targetName = initialUrl.pluginName ?? "typescript";
+        const defaultPlugin = nextPlugins.find(p => getPluginShortNameFromPluginUrl(p.url) === targetName)
+          ?? nextPlugins[0];
+        setPluginUrl(defaultPlugin?.url);
       }
     }).catch(err => {
       if (!abortController.signal.aborted) {
@@ -97,7 +109,7 @@ export default function App() {
   }, [text, configText, pluginUrl, defaultConfigText, fileExtension, fileMatchingInfo]);
 
   // the plugins that format the code the selected plugin embeds
-  const hostPluginUrls = pluginUrl == null ? "" : getHostPluginUrls(pluginUrl, pluginUrls).join(" ");
+  const hostPluginUrls = pluginUrl == null ? "" : getHostPluginUrls(pluginUrl, plugins.map(p => p.url)).join(" ");
   useEffect(() => {
     setIsLoading(true);
 
@@ -160,15 +172,14 @@ export default function App() {
       fileExtension={fileExtension}
       onFileExtensionChanged={setFileExtension}
       formattedText={formattedText}
-      pluginUrls={pluginUrls}
-      pluginDisplayTexts={pluginDisplayTexts}
+      plugins={plugins}
       selectedPluginUrl={pluginUrl}
       selectedPluginInfo={pluginInfo}
       fileMatchingInfo={fileMatchingInfo}
       onSelectPluginUrl={url => {
         setPluginInfo(undefined);
-        if (!pluginUrls.includes(url)) {
-          setPluginUrls([...pluginUrls, url]);
+        if (!plugins.some(p => p.url === url)) {
+          setPlugins([...plugins, createCustomPlugin(url)]);
         }
         setPluginUrl(url);
       }}

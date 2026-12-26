@@ -1,0 +1,535 @@
+.pluginPicker {
+  position: relative;
+  min-width: 0;
+  flex: 0 1 auto;
+  max-width: 560px;
+}
+
+.pluginPickerTrigger {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+  text-align: left;
+  line-height: 1.3;
+}
+
+.pluginPickerTrigger:focus-visible,
+.pluginPickerClose:focus-visible,
+.pluginPickerSearchClear:focus-visible,
+.pluginPickerCustomToggle:focus-visible,
+.pluginPickerCustomSubmit:focus-visible,
+.pluginPickerCustomCancel:focus-visible,
+.pluginPickerUseUrl:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.pluginPickerTrigger.open {
+  border-color: #4d5564;
+  color: #fff;
+}
+
+.pluginPickerTriggerText {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.pluginPickerTriggerName {
+  color: #e8e8ea;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 0;
+  max-width: 100%;
+}
+
+.pluginPickerTriggerName:only-child {
+  flex-shrink: 1;
+}
+
+.pluginPickerTriggerSpecifier {
+  color: #6e7681;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.pluginPickerChevron {
+  color: #8b93a1;
+  flex-shrink: 0;
+  transition: transform 0.15s;
+}
+
+.pluginPickerTrigger.open .pluginPickerChevron {
+  transform: rotate(180deg);
+}
+
+.pluginPickerSwatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+  background: var(--accent);
+}
+
+.pluginPickerSwatch.muted {
+  background: #4d5564;
+}
+
+.pluginPickerBackdrop {
+  display: none;
+}
+
+.pluginPickerPanel {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 100;
+  width: min(460px, calc(100vw - 32px));
+  max-height: min(520px, calc(100dvh - 140px));
+  display: flex;
+  flex-direction: column;
+  background: #1b1d21;
+  border: 1px solid #383d47;
+  border-radius: 12px;
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.6);
+  overflow: hidden;
+}
+
+.pluginPickerMobileHeader {
+  display: none;
+}
+
+.pluginPickerSearchWrap {
+  position: relative;
+  padding: 10px 10px 8px;
+  border-bottom: 1px solid #2a2e35;
+  flex-shrink: 0;
+}
+
+.pluginPickerSearch {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  font-family: inherit;
+  font-size: 13.5px;
+  color: #e8e8ea;
+  background: #181a1e;
+  border: 1px solid #33373f;
+  border-radius: 8px;
+  padding: 9px 32px 9px 12px;
+  outline: none;
+  transition: border-color 0.15s;
+}
+
+.pluginPickerSearch::placeholder {
+  color: #6e7681;
+}
+
+.pluginPickerSearch:focus {
+  border-color: #4d5564;
+}
+
+.pluginPickerSearch::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.pluginPickerSearchClear {
+  position: absolute;
+  top: 50%;
+  right: 16px;
+  transform: translateY(-50%);
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: #8b93a1;
+  font-family: inherit;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: color 0.15s, background 0.15s;
+}
+
+.pluginPickerSearchClear:hover {
+  color: #fff;
+  background: #282c34;
+}
+
+.pluginPickerList {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 8px 10px 10px;
+  scrollbar-width: thin;
+  scrollbar-color: #3a3f49 transparent;
+}
+
+.pluginPickerList::-webkit-scrollbar {
+  width: 8px;
+}
+
+.pluginPickerList::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.pluginPickerList::-webkit-scrollbar-thumb {
+  background: #3a3f49;
+  border-radius: 4px;
+}
+
+.pluginPickerGroup {
+  margin-bottom: 14px;
+}
+
+.pluginPickerGroup:last-child {
+  margin-bottom: 0;
+}
+
+.pluginPickerGroupHeading {
+  margin: 2px 2px 6px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: #6e7681;
+}
+
+.pluginPickerGroupItems,
+.pluginPickerFlatList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pluginPickerOption {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  text-align: left;
+  font-family: inherit;
+  padding: 10px 12px;
+  background: #23262d;
+  border: 1px solid #2f333b;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.pluginPickerOption.active {
+  background: #282c34;
+  border-color: #4d5564;
+}
+
+.pluginPickerOption.selected {
+  border-color: #5b626d;
+}
+
+.pluginPickerOptionMeta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.pluginPickerOptionHeader {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pluginPickerOptionName {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #e8e8ea;
+  overflow-wrap: anywhere;
+}
+
+.pluginPickerOptionRight {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.pluginPickerOptionVersion {
+  font-size: 11px;
+  color: #6e7681;
+}
+
+.pluginPickerOptionCheck {
+  font-size: 12px;
+  color: #98c379;
+  font-weight: 600;
+}
+
+.pluginPickerOptionExt {
+  font-size: 11.5px;
+  color: #8b93a1;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.pluginPickerEmptyWrap {
+  padding: 20px 10px;
+  text-align: center;
+}
+
+.pluginPickerEmpty {
+  margin: 0;
+  font-size: 13px;
+  color: #8b93a1;
+}
+
+.pluginPickerUseUrl {
+  margin-top: 12px;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #1a1a1a;
+  background: #e8e8ea;
+  border: none;
+  border-radius: 8px;
+  padding: 7px 14px;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+.pluginPickerUseUrl:hover {
+  background: #fff;
+}
+
+.pluginPickerFooter {
+  padding: 8px 10px;
+  border-top: 1px solid #2a2e35;
+  background: #181a1e;
+  flex-shrink: 0;
+}
+
+.pluginPickerCustomToggle {
+  width: 100%;
+  font-family: inherit;
+  font-size: 12.5px;
+  color: #9aa1ad;
+  background: transparent;
+  border: 1px dashed #33373f;
+  border-radius: 8px;
+  padding: 8px 12px;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+
+.pluginPickerCustomToggle:hover {
+  border-color: #4d5564;
+  color: #fff;
+  background: #202329;
+}
+
+.pluginPickerCustomForm {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pluginPickerCustomInput {
+  box-sizing: border-box;
+  flex: 1;
+  min-width: 0;
+  font-family: inherit;
+  font-size: 13px;
+  color: #e8e8ea;
+  background: #141619;
+  border: 1px solid #33373f;
+  border-radius: 7px;
+  padding: 7px 10px;
+  outline: none;
+  transition: border-color 0.15s;
+}
+
+.pluginPickerCustomInput::placeholder {
+  color: #6e7681;
+}
+
+.pluginPickerCustomInput:focus {
+  border-color: #4d5564;
+}
+
+.pluginPickerCustomSubmit {
+  flex-shrink: 0;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #1a1a1a;
+  background: #e8e8ea;
+  border: none;
+  border-radius: 7px;
+  padding: 7px 12px;
+  cursor: pointer;
+  transition: background 0.15s, opacity 0.15s;
+}
+
+.pluginPickerCustomSubmit:hover:not(:disabled) {
+  background: #fff;
+}
+
+.pluginPickerCustomSubmit:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.pluginPickerCustomCancel {
+  flex-shrink: 0;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  font-family: inherit;
+  font-size: 16px;
+  line-height: 1;
+  color: #8b93a1;
+  background: transparent;
+  border: 1px solid #33373f;
+  border-radius: 7px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: border-color 0.15s, color 0.15s;
+}
+
+.pluginPickerCustomCancel:hover {
+  border-color: #4d5564;
+  color: #fff;
+}
+
+@media (max-width: 640px) {
+  .pluginPicker {
+    flex: 1 1 auto;
+    max-width: none;
+  }
+
+  .pluginPickerTrigger {
+    width: 100%;
+    max-width: none;
+  }
+
+  .pluginPickerTriggerName {
+    flex-shrink: 1;
+  }
+
+  .pluginPickerTriggerSpecifier {
+    display: none;
+  }
+}
+
+@media (max-width: 640px), (max-height: 500px) and (pointer: coarse) {
+  .pluginPickerBackdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 99;
+    background: rgba(0, 0, 0, 0.65);
+    backdrop-filter: blur(2px);
+  }
+
+  .pluginPickerPanel {
+    position: fixed;
+    top: 12px;
+    left: 12px;
+    right: 12px;
+    width: auto;
+    max-width: 560px;
+    margin: 0 auto;
+    max-height: calc(100dvh - 24px);
+    border-radius: 14px;
+  }
+
+  .pluginPickerMobileHeader {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 12px 2px 14px;
+    flex-shrink: 0;
+  }
+
+  .pluginPickerMobileTitle {
+    font-size: 11.5px;
+    font-weight: 500;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: #8b93a1;
+  }
+
+  .pluginPickerClose {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: #9aa1ad;
+    font-family: inherit;
+    font-size: 20px;
+    line-height: 1;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .pluginPickerClose:hover {
+    color: #fff;
+    background: #23262d;
+  }
+
+  /* 16px avoids iOS Safari auto-zooming the page when focusing the input */
+  .pluginPickerSearch,
+  .pluginPickerCustomInput {
+    font-size: 16px;
+  }
+
+  .pluginPickerSearch {
+    padding: 10px 36px 10px 12px;
+  }
+
+  .pluginPickerSearchClear {
+    width: 30px;
+    height: 30px;
+    font-size: 18px;
+  }
+
+  .pluginPickerOption {
+    padding: 11px 12px;
+  }
+
+  .pluginPickerCustomToggle {
+    padding: 10px 12px;
+    font-size: 13px;
+  }
+
+  .pluginPickerFooter {
+    padding-bottom: max(8px, env(safe-area-inset-bottom));
+  }
+}
