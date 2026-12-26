@@ -316,7 +316,6 @@ const lint = step.if(isLinuxGnu)(
       "./.github/workflows/ci.ts --lint",
       "./.github/workflows/publish.ts --lint",
       "./.github/workflows/publish_crate_core.ts --lint",
-      "./.github/workflows/publish_crate_core-macros.ts --lint",
       "./.github/workflows/publish_crate_dev.ts --lint",
       "./.github/workflows/website.ts --lint",
       "./.github/workflows/release.ts --lint",

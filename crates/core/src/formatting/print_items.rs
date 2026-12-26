@@ -73,20 +73,18 @@ impl<'a> PrintItems<'a> {
   /// as long as the arena, such as the text of the file being formatted.
   ///
   /// Instead of using this, prefer to use `push_sc` where possible
-  /// with the `sc!` macro from the dprint-core-macros crate.
+  /// with the [`sc!`] macro.
   pub fn push_str_runtime_width_computed(&mut self, item: &'a str) {
     let string_container = self.arena.alloc_string_container(item);
     self.push_item_internal(PrintItem::String(string_container));
   }
 
   pub fn push_force_current_line_indentation(&mut self) {
-    const STR_EMPTY: StringContainer = StringContainer { text: "", char_count: 0 };
-    self.push_item_internal(PrintItem::String(&STR_EMPTY))
+    self.push_item_internal(PrintItem::String(sc!("")))
   }
 
   pub fn push_space(&mut self) {
-    const STR_SPACE: StringContainer = StringContainer { text: " ", char_count: 1 };
-    self.push_item_internal(PrintItem::String(&STR_SPACE))
+    self.push_item_internal(PrintItem::String(sc!(" ")))
   }
 
   /// Pushes a string that's had its width computed at compile time.
@@ -102,7 +100,7 @@ impl<'a> PrintItems<'a> {
   /// Pushes a borrowed string, copying it into the arena, and computes its width at
   /// runtime.
   ///
-  /// Prefer `push_sc` with the `sc!` macro for text known at compile time, and
+  /// Prefer `push_sc` with the [`sc!`] macro for text known at compile time, and
   /// `push_str_runtime_width_computed` for text that lives as long as the arena, since
   /// neither copies. Use this for other text the caller doesn't own: it avoids building
   /// a `String` only for it to be copied and thrown away.
@@ -1392,6 +1390,54 @@ impl<'a, 'b> ConditionResolverContext<'a, 'b> {
   }
 }
 
+/// Creates a static [`StringContainer`](crate::formatting::StringContainer) at compile time
+/// for a printable ASCII string, suitable for passing to
+/// [`PrintItems::push_sc`](crate::formatting::PrintItems::push_sc).
+///
+/// ```
+/// use dprint_core::formatting::Arena;
+/// use dprint_core::formatting::PrintItems;
+/// use dprint_core::formatting::sc;
+///
+/// let arena = Arena::new();
+/// let mut items = PrintItems::new(&arena);
+/// items.push_sc(sc!("async"));
+/// ```
+///
+/// Non-printable-ASCII characters fail at compile time:
+///
+/// ```compile_fail
+/// use dprint_core::formatting::sc;
+///
+/// let _ = sc!("é");
+/// ```
+///
+/// ```compile_fail
+/// use dprint_core::formatting::sc;
+///
+/// let _ = sc!("\n");
+/// ```
+///
+/// Non-constant strings fail at compile time:
+///
+/// ```compile_fail
+/// use dprint_core::formatting::sc;
+///
+/// let text = String::from("async");
+/// let _ = sc!(text.as_str());
+/// ```
+#[macro_export]
+macro_rules! sc {
+  ($value:expr) => {{
+    // a const item (rather than an inline `const { ... }`) is evaluated even in
+    // uninstantiated generic functions, so invalid strings always fail to compile
+    const STRING_CONTAINER: $crate::formatting::StringContainer<'static> = $crate::formatting::StringContainer::new_printable_ascii($value);
+    &STRING_CONTAINER
+  }};
+}
+
+pub use crate::sc;
+
 /// A container that holds the string's value and character count.
 #[derive(Clone)]
 pub struct StringContainer<'a> {
@@ -1414,8 +1460,31 @@ impl<'a> StringContainer<'a> {
     Self { text, char_count }
   }
 
-  /// This is used by the sc! proc macro and should not be used otherwise
+  /// Creates a new string container from a printable ASCII string (`0x20..=0x7e`).
+  ///
+  /// Panics if `text` contains any character outside printable ASCII or is longer
+  /// than `u32::MAX` bytes. Prefer the [`sc!`] macro so the value is evaluated at
+  /// compile time.
+  pub const fn new_printable_ascii(text: &'a str) -> Self {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+      assert!(
+        matches!(bytes[i], 0x20..=0x7e),
+        "Unsupported character. Only printable ASCII characters (0x20..=0x7e) are known to have a Unicode width of 1."
+      );
+      i += 1;
+    }
+    assert!(bytes.len() as u64 <= u32::MAX as u64, "String length exceeds u32::MAX.");
+    Self {
+      text,
+      char_count: bytes.len() as u32,
+    }
+  }
+
+  /// Used by the `dprint-core-macros` crate; callers should use [`sc!`] instead
   /// because the character count is pre-computed.
+  #[doc(hidden)]
   pub const fn proc_macro_new_with_char_count(text: &'a str, char_count: u32) -> Self {
     Self { text, char_count }
   }
@@ -1520,6 +1589,59 @@ mod test {
     }
     for text in ["", "const a = 5;", "a\u{1F600}b", "\u{4E2D}\u{6587}", "e\u{301}", "tab\tafter"] {
       assert_eq!(StringContainer::new(text).char_count, width(text), "{:?}", text);
+    }
+  }
+
+  #[test]
+  fn sc_macro_creates_static_string_container() {
+    const CONST_TEXT: &str = "const_text";
+    const CONST_SC: &StringContainer<'static> = crate::formatting::sc!("const_sc");
+    static STATIC_SC: &StringContainer<'static> = crate::sc!("static_sc");
+
+    let empty = crate::sc!("");
+    assert_eq!(empty.text, "");
+    assert_eq!(empty.char_count, 0);
+
+    let raw = crate::formatting::sc!(r"a\b");
+    assert_eq!(raw.text, r"a\b");
+    assert_eq!(raw.char_count, 3);
+
+    let concatenated = crate::sc!(concat!("foo", "bar"));
+    assert_eq!(concatenated.text, "foobar");
+    assert_eq!(concatenated.char_count, 6);
+
+    let from_const = crate::sc!(CONST_TEXT);
+    assert_eq!(from_const.text, "const_text");
+    assert_eq!(from_const.char_count, 10);
+
+    assert_eq!(CONST_SC.text, "const_sc");
+    assert_eq!(CONST_SC.char_count, 8);
+    assert_eq!(STATIC_SC.text, "static_sc");
+    assert_eq!(STATIC_SC.char_count, 9);
+
+    let all_printable = crate::sc!(" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~");
+    assert_eq!(all_printable.char_count, StringContainer::new(all_printable.text).char_count);
+    assert_eq!(all_printable.char_count, 95);
+  }
+
+  #[test]
+  fn new_printable_ascii_validates_every_ascii_byte() {
+    for byte in 0u8..=0x7f {
+      let text = String::from(byte as char);
+      let result = std::panic::catch_unwind(|| StringContainer::new_printable_ascii(&text));
+      if matches!(byte, 0x20..=0x7e) {
+        let sc = result.unwrap_or_else(|_| panic!("expected printable ascii byte {byte:#x} to succeed"));
+        assert_eq!(sc.text, text);
+        assert_eq!(sc.char_count, 1);
+      } else {
+        assert!(result.is_err(), "expected control byte {byte:#x} to panic");
+      }
+    }
+    for non_ascii in ["é", "a\u{1F600}b", "\u{4E2D}\u{6587}", "e\u{301}"] {
+      assert!(
+        std::panic::catch_unwind(|| StringContainer::new_printable_ascii(non_ascii)).is_err(),
+        "expected {non_ascii:?} to panic"
+      );
     }
   }
 }
