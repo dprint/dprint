@@ -434,6 +434,21 @@ With the above, a file named `build` starting with `#!/bin/sh` is formatted as i
 - dprint only reads the first line of extensionless files to check for a shebang.
 - When using `"extends"`, the shebangs are merged with the extending config's entries taking precedence. A nested config inherits them with `"inherit": true` unless it specifies its own.
 
+### Sharing shebangs across projects
+
+Save the example above as `shebangs.json` in the parent directory of your projects. Each project's `dprint.json` can [extend that file](#extending-a-different-configuration-file) and use [dprint-plugin-shebang](https://github.com/scop/dprint-plugin-shebang) to format just the shebang line.
+
+```json
+{
+  "extends": "../shebangs.json",
+  "plugins": [
+    "npm:dprint-plugin-shebang@0.1.2"
+  ]
+}
+```
+
+A new `bin/deploy` starting with `#!/usr/bin/env bash` now matches without a per-file [association](#associations). The script doesn't need to be marked executable. Run [`dprint file-paths`](/cli#outputting-file-paths) in each project to see which files match.
+
 ## Overrides
 
 The plugin `"overrides"` config changes plugin configuration for specific files
