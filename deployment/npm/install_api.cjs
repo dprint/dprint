@@ -423,10 +423,22 @@ function replaceBinEntry(exePath) {
         "",
       ].join("\r\n"),
     );
+    // As in npm's cmd-shim, only pipe $input when called in a pipeline.
+    // Windows PowerShell defaults to ASCII, which can turn a path like
+    // café.ts into the glob caf?.ts. Keep the encoding local to this script.
+    const psCommand = "& \"$PSScriptRoot/" + relative.replace(/\\/g, "/") + "\" $args";
     fs.writeFileSync(
       path.join(binDir, "dprint.ps1"),
-      "& \"$PSScriptRoot/" + relative.replace(/\\/g, "/")
-        + "\" $args\r\nexit $LASTEXITCODE\r\n",
+      [
+        "if ($MyInvocation.ExpectingInput) {",
+        "  $local:OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+        "  $input | " + psCommand,
+        "} else {",
+        "  " + psCommand,
+        "}",
+        "exit $LASTEXITCODE",
+        "",
+      ].join("\r\n"),
     );
   } else {
     // replace symlink to point directly at the native binary

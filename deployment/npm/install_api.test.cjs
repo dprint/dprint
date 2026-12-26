@@ -2,7 +2,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { execFile } = require("node:child_process");
+const { execFile, spawnSync } = require("node:child_process");
 const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -161,9 +161,8 @@ for (const redirect of [false, true]) {
   });
 }
 
-test("rewritten .cmd shim works when invoked with a quoted name via the PATH", {
-  skip: os.platform() !== "win32" && "only applies to windows",
-}, async (t) => {
+/** @param t {import("node:test").TestContext} */
+function setupWindowsShims(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dprint-shim-test-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -189,9 +188,16 @@ test("rewritten .cmd shim works when invoked with a quoted name via the PATH", {
   // to the cwd won't find the executable
   const cwd = path.join(dir, "cwd");
   fs.mkdirSync(cwd);
-  fs.writeFileSync(path.join(cwd, "exit.js"), "process.exit(7);");
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== "PATH"));
   env.PATH = binDir + path.delimiter + (process.env.PATH ?? "");
+  return { cwd, env };
+}
+
+test("rewritten .cmd shim works when invoked with a quoted name via the PATH", {
+  skip: os.platform() !== "win32" && "only applies to windows",
+}, async (t) => {
+  const { cwd, env } = setupWindowsShims(t);
+  fs.writeFileSync(path.join(cwd, "exit.js"), "process.exit(7);");
 
   /** @param command {string} */
   const runCmd = (command) =>
@@ -206,4 +212,33 @@ test("rewritten .cmd shim works when invoked with a quoted name via the PATH", {
 
   assert.deepEqual(await runCmd(`"dprint" -v`), { code: 0, stdout: process.version + "\r\n" });
   assert.equal((await runCmd(`"dprint" exit.js`)).code, 7);
+});
+
+test("rewritten .ps1 shim forwards UTF-8 pipeline input and otherwise inherits stdin", {
+  skip: os.platform() !== "win32" && "only applies to windows",
+}, (t) => {
+  const { cwd, env } = setupWindowsShims(t);
+  // Report the actual bytes without a second conversion through the console's encoding.
+  fs.writeFileSync(path.join(cwd, "echo.js"), "console.log(require('fs').readFileSync(0).toString('hex')); process.exitCode = 7;");
+
+  const inherited = "inherited हिन्दी.ts";
+  for (const [command, expected] of [
+    ["'café.ts', 'हिन्दी नाम.ts', 'ਪੰਜਾਬ.ts' | dprint.ps1 echo.js", "café.ts\r\nहिन्दी नाम.ts\r\nਪੰਜਾਬ.ts\r\n"],
+    ["@() | dprint.ps1 echo.js", ""],
+    ["dprint.ps1 echo.js", inherited],
+  ]) {
+    const script = "$previous = $OutputEncoding; " + command
+      + "; if (![object]::ReferenceEquals($previous, $OutputEncoding)) { exit 8 }; exit $LASTEXITCODE";
+    const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      cwd,
+      env,
+      input: inherited,
+      encoding: "utf8",
+      timeout: 10000,
+      windowsHide: true,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 7, result.stderr);
+    assert.equal(result.stdout.trim(), Buffer.from(expected).toString("hex"));
+  }
 });
