@@ -1482,8 +1482,7 @@ impl<'a> StringContainer<'a> {
     }
   }
 
-  /// Used by the `dprint-core-macros` crate; callers should use [`sc!`] instead
-  /// because the character count is pre-computed.
+  // backwards compatibility for crates that depend on published versions of dprint-core-macros
   #[doc(hidden)]
   pub const fn proc_macro_new_with_char_count(text: &'a str, char_count: u32) -> Self {
     Self { text, char_count }
