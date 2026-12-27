@@ -2,7 +2,6 @@
 resolver = "2"
 members = [
   "crates/core",
-  "crates/core-macros",
   "crates/development",
   "crates/dprint",
   "crates/test-process-plugin",

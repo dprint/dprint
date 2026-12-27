@@ -245,8 +245,6 @@ pub fn surround_with_newlines_indented_if_multi_line(inner_items: PrintItems<'_>
 ///
 /// The text is the text after the `//` and isn't copied, so it needs to live as long as the arena.
 pub fn gen_js_like_comment_line<'a>(arena: &'a Arena, text: &'a str, force_space_after_slashes: bool) -> PrintItems<'a> {
-  const DOUBLE_SLASH: StringContainer = StringContainer::proc_macro_new_with_char_count("//", 2);
-
   // the slashes are 1 byte each, so it's ok to index by them
   let non_slash_index = text.find(|c| c != '/').unwrap_or(text.len());
   let slashes = &text[..non_slash_index];
@@ -254,7 +252,7 @@ pub fn gen_js_like_comment_line<'a>(arena: &'a Arena, text: &'a str, force_space
   let comment_text = text[if skip_space { non_slash_index + 1 } else { non_slash_index }..].trim_end();
 
   let mut items = PrintItems::new(arena);
-  items.push_sc(&DOUBLE_SLASH);
+  items.push_sc(sc!("//"));
   if !slashes.is_empty() {
     items.push_str_runtime_width_computed(slashes);
   }
@@ -272,15 +270,11 @@ pub fn gen_js_like_comment_line<'a>(arena: &'a Arena, text: &'a str, force_space
 ///
 /// The text is the text between the `/*` and `*/` and isn't copied, so it needs to live as long as the arena.
 pub fn gen_js_like_comment_block<'a>(arena: &'a Arena, text: &'a str) -> PrintItems<'a> {
-  // need to do this manually in dprint-core since no access to the proc macro
-  const LEADING_STAR_SLASH: StringContainer = StringContainer::proc_macro_new_with_char_count("/*", 2);
-  const TRAILING_STAR_SLASH: StringContainer = StringContainer::proc_macro_new_with_char_count("*/", 2);
-
   let mut items = PrintItems::new(arena);
   let add_ignore_indent = text.contains('\n');
   let last_line_trailing_whitespace = get_last_line_trailing_whitespace(text);
 
-  items.push_sc(&LEADING_STAR_SLASH);
+  items.push_sc(sc!("/*"));
   if add_ignore_indent {
     items.push_signal(Signal::StartIgnoringIndent);
   }
@@ -294,7 +288,7 @@ pub fn gen_js_like_comment_block<'a>(arena: &'a Arena, text: &'a str) -> PrintIt
   if add_ignore_indent {
     items.push_signal(Signal::FinishIgnoringIndent);
   }
-  items.push_sc(&TRAILING_STAR_SLASH);
+  items.push_sc(sc!("*/"));
 
   return items;
 

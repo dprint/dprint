@@ -22,7 +22,7 @@ These are referred to as "print items" in the code and are collected in a `Print
 
 Strings that the printer should print. For example `"async"`. There are a few ways to add them:
 
-- `items.push_sc(sc!("async"))` - Preferred for text known at compile time. The `sc!` macro from the [`dprint-core-macros`](https://crates.io/crates/dprint-core-macros) crate computes the width at compile time (ASCII only).
+- `items.push_sc(sc!("async"))` - Preferred for text known at compile time. The `sc!` macro computes the width at compile time (printable ASCII only).
 - `items.push_str_runtime_width_computed("async")` - A `&'static str` whose width is computed at runtime.
 - `items.push_str(text)` - A borrowed string that gets copied into the printer's allocator.
 - `items.push_string(text)` - An owned `String`.
