@@ -147,14 +147,16 @@ const profileDataItems: ProfileData[] = [{
 }];
 
 const profiles = profileDataItems.map(profile => {
+  const isWindowsProfile = profile.os === OperatingSystem.Windows || profile.os === OperatingSystem.WindowsArm;
   return {
     ...profile,
+    isWindows: isWindowsProfile,
     zipChecksumEnvVarName: `ZIP_CHECKSUM_${profile.target.toUpperCase().replaceAll("-", "_")}`,
-    get installerChecksumEnvVarName() {
-      if (profile.target !== "x86_64-pc-windows-msvc") {
-        throw new Error("Check for windows x86_64 before accessing.");
+    get unsignedArtifactIdOutputName() {
+      if (!isWindowsProfile) {
+        throw new Error("Check for windows before accessing.");
       }
-      return `INSTALLER_CHECKSUM_${profile.target.toUpperCase().replaceAll("-", "_")}`;
+      return `UNSIGNED_ARTIFACT_ID_${profile.target.toUpperCase().replaceAll("-", "_")}`;
     },
     artifactsName: `${profile.target}-artifacts`,
     zipFileName: `dprint-${profile.target}.zip`,
@@ -454,122 +456,37 @@ const buildZigbuildRelease = step({
   run: glibcCheckRun("release"),
 }).dependsOn(setupRust);
 
-function verifySignedWindowsExeRun(sourceDir: string, destinationPath: string): string[] {
-  return [
-    `$files = @(Get-ChildItem -Path "${sourceDir}" -Filter "*.exe" -File)`,
-    `if ($files.Count -ne 1) { throw "Expected 1 signed exe, found $($files.Count)" }`,
-    `$sig = Get-AuthenticodeSignature -FilePath $files[0].FullName`,
-    `if ($env:SIGNPATH_ALLOW_UNTRUSTED_ROOT -eq "true") {`,
-    `  if ($null -eq $sig.SignerCertificate -or $sig.Status -notin @("Valid", "UnknownError")) {`,
-    `    throw "Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))"`,
-    `  }`,
-    `} elseif ($sig.Status -ne "Valid") {`,
-    `  throw "Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))"`,
-    `}`,
-    `Write-Host "Verified signature ($($sig.Status)): $($sig.SignerCertificate.Subject)"`,
-    `Move-Item -Force -Path $files[0].FullName -Destination "${destinationPath}"`,
-  ];
-}
+const buildJobOutputs: Record<string, ExpressionValue> = {};
 
-const uploadUnsignedWindowsBinary = step({
-  name: "Upload unsigned binary for signing (Windows)",
-  id: "upload_unsigned_windows_binary",
-  uses: "actions/upload-artifact@v7",
-  with: {
-    path: `${expr("runner.temp")}/signpath-dprint-in/dprint-${matrix.target}.exe`,
-    archive: false,
-    "retention-days": 1,
-    "if-no-files-found": "error",
-  },
-  outputs: ["artifact-id"] as const,
+const stageUnsignedWindowsBinary = step.dependsOn(buildRelease)({
+  // upload-artifact with archive: false names the artifact after the file,
+  // so include the target triple to prevent collisions across Windows arches
+  name: "Stage unsigned binary for signing (Windows)",
+  if: isWindows.and(isWindowsSigning),
+  run: [
+    `mkdir -p "$RUNNER_TEMP/signpath-dprint-in"`,
+    `cp "target/${matrix.target}/release/dprint.exe" "$RUNNER_TEMP/signpath-dprint-in/dprint-${matrix.target}.exe"`,
+  ],
 });
 
-const signWindowsBinary = step.if(isWindows.and(isWindowsSigning)).dependsOn(buildRelease)(
-  {
-    // upload-artifact with archive: false names the artifact after the file,
-    // so include the target triple to prevent collisions across Windows arches
-    name: "Stage unsigned binary for signing (Windows)",
-    run: [
-      `mkdir -p "$RUNNER_TEMP/signpath-dprint-in"`,
-      `cp "target/${matrix.target}/release/dprint.exe" "$RUNNER_TEMP/signpath-dprint-in/dprint-${matrix.target}.exe"`,
-    ],
-  },
-  uploadUnsignedWindowsBinary,
-  {
-    name: "Sign binary with SignPath (Windows)",
-    uses: "signpath/github-action-submit-signing-request@v3",
-    with: {
-      "api-token": expr("secrets.SIGNPATH_API_TOKEN"),
-      "organization-id": expr("secrets.SIGNPATH_ORGANIZATION_ID"),
-      "project-slug": "dprint",
-      "signing-policy-slug": windowsSigningPolicy,
-      "artifact-configuration-slug": "initial",
-      "github-artifact-id": uploadUnsignedWindowsBinary.outputs["artifact-id"],
-      "wait-for-completion": true,
-      "wait-for-completion-timeout-in-seconds": 1800,
-      "output-artifact-directory": `${expr("runner.temp")}/signpath-dprint-out`,
-      "skip-decompress": true,
-    },
-  },
-  {
-    name: "Install and verify signed binary (Windows)",
-    shell: "pwsh",
-    env: {
-      SIGNPATH_ALLOW_UNTRUSTED_ROOT: isTestWindowsSigning.then("true").else("false"),
-    },
-    run: verifySignedWindowsExeRun("$env:RUNNER_TEMP/signpath-dprint-out", `target/${matrix.target}/release/dprint.exe`),
-  },
-);
-
-const createInstaller = step.dependsOn(signWindowsBinary)({
-  name: "Create installer (Windows x86_64)",
-  uses: "joncloud/makensis-action@v2.0",
-  if: matrix.target.equals("x86_64-pc-windows-msvc").and(isWindowsSigning),
-  with: { "script-file": `${expr("github.workspace")}/deployment/installer/dprint-installer.nsi` },
-});
-
-const uploadUnsignedWindowsInstaller = step({
-  name: "Upload unsigned installer for signing (Windows x86_64)",
-  id: "upload_unsigned_windows_installer",
-  uses: "actions/upload-artifact@v7",
-  with: {
-    path: "deployment/installer/dprint-x86_64-pc-windows-msvc-installer.exe",
-    archive: false,
-    "retention-days": 1,
-    "if-no-files-found": "error",
-  },
-  outputs: ["artifact-id"] as const,
-});
-
-const signWindowsInstaller = step.if(matrix.target.equals("x86_64-pc-windows-msvc").and(isWindowsSigning)).dependsOn(createInstaller)(
-  uploadUnsignedWindowsInstaller,
-  {
-    name: "Sign installer with SignPath (Windows x86_64)",
-    uses: "signpath/github-action-submit-signing-request@v3",
-    with: {
-      "api-token": expr("secrets.SIGNPATH_API_TOKEN"),
-      "organization-id": expr("secrets.SIGNPATH_ORGANIZATION_ID"),
-      "project-slug": "dprint",
-      "signing-policy-slug": windowsSigningPolicy,
-      "artifact-configuration-slug": "initial",
-      "github-artifact-id": uploadUnsignedWindowsInstaller.outputs["artifact-id"],
-      "wait-for-completion": true,
-      "wait-for-completion-timeout-in-seconds": 1800,
-      "output-artifact-directory": `${expr("runner.temp")}/signpath-installer-out`,
-      "skip-decompress": true,
-    },
-  },
-  {
-    name: "Install and verify signed installer (Windows x86_64)",
-    shell: "pwsh",
-    env: {
-      SIGNPATH_ALLOW_UNTRUSTED_ROOT: isTestWindowsSigning.then("true").else("false"),
-    },
-    run: verifySignedWindowsExeRun(
-      "$env:RUNNER_TEMP/signpath-installer-out",
-      "deployment/installer/dprint-x86_64-pc-windows-msvc-installer.exe",
-    ),
-  },
+const uploadUnsignedWindowsBinaries = step(
+  ...profiles.filter(profile => profile.isWindows).map((profile) => {
+    const uploadStep = step.dependsOn(stageUnsignedWindowsBinary)({
+      name: `Upload unsigned binary for signing (${profile.target})`,
+      id: `upload_unsigned_${profile.target.replaceAll("-", "_")}`,
+      if: matrix.target.equals(profile.target).and(isWindowsSigning),
+      uses: "actions/upload-artifact@v7",
+      with: {
+        path: `${expr("runner.temp")}/signpath-dprint-in/dprint-${profile.target}.exe`,
+        archive: false,
+        "retention-days": 1,
+        "if-no-files-found": "error",
+      },
+      outputs: ["artifact-id"] as const,
+    });
+    buildJobOutputs[profile.unsignedArtifactIdOutputName] = uploadStep.outputs["artifact-id"];
+    return uploadStep;
+  }),
 );
 
 const signAndNotarizeMac = step.dependsOn(buildRelease)({
@@ -586,80 +503,39 @@ const signAndNotarizeMac = step.dependsOn(buildRelease)({
 });
 
 function getPreReleaseStepForProfile(profile: typeof profiles[0]) {
-  function getRunstep(): string[] {
-    switch (profile.os) {
-      case OperatingSystem.Mac:
-      case OperatingSystem.MacX86:
-      case OperatingSystem.Linux:
-      case OperatingSystem.LinuxArm:
-        return [
-          `cd target/${profile.target}/release`,
-          `zip -r ${profile.zipFileName} dprint`,
-          `echo "ZIP_CHECKSUM=$(shasum -a 256 ${profile.zipFileName} | awk '{print $1}')" >> $GITHUB_OUTPUT`,
-        ];
-      case OperatingSystem.WindowsArm:
-      case OperatingSystem.Windows: {
-        const installerSteps = profile.target === "x86_64-pc-windows-msvc"
-          ? [
-            `mv deployment/installer/${profile.installerFileName} target/${profile.target}/release/${profile.installerFileName}`,
-            `echo "INSTALLER_CHECKSUM=$(sha256sum target/${profile.target}/release/${profile.installerFileName} | awk '{print $1}')" >> $GITHUB_OUTPUT`,
-          ]
-          : [];
-        return [
-          `(cd target/${profile.target}/release && 7z a -mx9 ${profile.zipFileName} dprint.exe)`,
-          `echo "ZIP_CHECKSUM=$(sha256sum target/${profile.target}/release/${profile.zipFileName} | awk '{print $1}')" >> $GITHUB_OUTPUT`,
-          ...installerSteps,
-        ];
-      }
-      default: {
-        const _assertNever: never = profile.os;
-        throw new Error(`Unhandled OS: ${profile.os}`);
-      }
-    }
-  }
-
   const result = step({
     name: `Pre-release (${profile.target})`,
     id: `pre_release_${profile.target.replaceAll("-", "_")}`,
-    run: getRunstep(),
-    outputs: ["ZIP_CHECKSUM", "INSTALLER_CHECKSUM"] as const,
+    run: [
+      `cd target/${profile.target}/release`,
+      `zip -r ${profile.zipFileName} dprint`,
+      `echo "ZIP_CHECKSUM=$(shasum -a 256 ${profile.zipFileName} | awk '{print $1}')" >> $GITHUB_OUTPUT`,
+    ],
+    outputs: ["ZIP_CHECKSUM"] as const,
   }).dependsOn(buildRelease).dependsOn(buildZigbuildRelease);
-  if (profile.os === OperatingSystem.Windows) {
-    return result.dependsOn(signWindowsInstaller);
-  } else if (profile.os === OperatingSystem.WindowsArm) {
-    return result.dependsOn(signWindowsBinary);
-  } else if (profile.os === OperatingSystem.Mac || profile.os === OperatingSystem.MacX86) {
+  if (profile.os === OperatingSystem.Mac || profile.os === OperatingSystem.MacX86) {
     return result.dependsOn(signAndNotarizeMac);
   } else {
     return result;
   }
 }
 
-const buildJobOutputs: Record<string, ExpressionValue> = {};
-const uploadArtifacts = step(...profiles.map((profile) => {
-  const paths = [
-    `target/${profile.target}/release/${profile.zipFileName}`,
-  ];
-  if (profile.target === "x86_64-pc-windows-msvc") {
-    paths.push(
-      `target/${profile.target}/release/${profile.installerFileName}`,
-    );
-  }
-  const preReleaseStep = getPreReleaseStepForProfile(profile);
-  buildJobOutputs[profile.zipChecksumEnvVarName] = preReleaseStep.outputs.ZIP_CHECKSUM;
-  if (profile.target === "x86_64-pc-windows-msvc") {
-    buildJobOutputs[profile.installerChecksumEnvVarName] = preReleaseStep.outputs.INSTALLER_CHECKSUM;
-  }
-  return step.dependsOn(preReleaseStep)({
-    name: `Upload artifacts (${profile.target})`,
-    if: matrix.target.equals(profile.target).and(isRelease),
-    uses: "actions/upload-artifact@v7",
-    with: {
-      name: profile.artifactsName,
-      path: paths.join("\n"),
-    },
-  });
-}));
+// Windows targets are signed, packaged, and uploaded in the sign_windows_* jobs
+const uploadArtifacts = step(
+  ...profiles.filter(profile => !profile.isWindows).map((profile) => {
+    const preReleaseStep = getPreReleaseStepForProfile(profile);
+    buildJobOutputs[profile.zipChecksumEnvVarName] = preReleaseStep.outputs.ZIP_CHECKSUM;
+    return step.dependsOn(preReleaseStep)({
+      name: `Upload artifacts (${profile.target})`,
+      if: matrix.target.equals(profile.target).and(isRelease),
+      uses: "actions/upload-artifact@v7",
+      with: {
+        name: profile.artifactsName,
+        path: `target/${profile.target}/release/${profile.zipFileName}`,
+      },
+    });
+  }),
+);
 
 const installerTests = step.if(runTests.and(isNotTestWindowsSigning))(
   {
@@ -706,7 +582,6 @@ const buildJob = job("build", {
   strategy: { matrix: buildJobMatrix },
   defaults: { run: { shell: "bash" } },
   permissions: {
-    actions: "read",
     contents: "read",
   },
   env: {
@@ -723,13 +598,218 @@ const buildJob = job("build", {
     buildDebug,
     tests,
     crossTests,
-    signWindowsBinary,
-    signWindowsInstaller,
+    uploadUnsignedWindowsBinaries,
     uploadArtifacts,
     installerTests,
   ),
   outputs: buildJobOutputs,
 });
+
+// === sign_windows jobs ===
+
+// Kept separate from the build matrix so compilation and tests finish across
+// all targets before SignPath waits on manual release-signing approval, and so
+// both Windows architectures submit their binary signing requests in parallel.
+function signWithSignPathStep(name: string, artifactId: ExpressionValue, outputDir: string) {
+  return step({
+    name,
+    uses: "signpath/github-action-submit-signing-request@v3",
+    with: {
+      "api-token": expr("secrets.SIGNPATH_API_TOKEN"),
+      "organization-id": expr("secrets.SIGNPATH_ORGANIZATION_ID"),
+      "project-slug": "dprint",
+      "signing-policy-slug": windowsSigningPolicy,
+      "artifact-configuration-slug": "initial",
+      "github-artifact-id": artifactId,
+      "wait-for-completion": true,
+      // production signing requires manual approval in the SignPath UI
+      "wait-for-completion-timeout-in-seconds": 10800,
+      "output-artifact-directory": outputDir,
+      "skip-decompress": true,
+    },
+  });
+}
+
+function verifySignedWindowsExeStep(name: string, sourceDir: string, destinationPath: string) {
+  return step({
+    name,
+    shell: "pwsh",
+    env: {
+      SIGNPATH_ALLOW_UNTRUSTED_ROOT: isTestWindowsSigning.then("true").else("false"),
+    },
+    run: [
+      `$files = @(Get-ChildItem -Path "${sourceDir}" -Filter "*.exe" -File)`,
+      `if ($files.Count -ne 1) { throw "Expected 1 signed exe, found $($files.Count)" }`,
+      `$sig = Get-AuthenticodeSignature -FilePath $files[0].FullName`,
+      `if ($env:SIGNPATH_ALLOW_UNTRUSTED_ROOT -eq "true") {`,
+      `  if ($null -eq $sig.SignerCertificate -or $sig.Status -notin @("Valid", "UnknownError")) {`,
+      `    throw "Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))"`,
+      `  }`,
+      `} elseif ($sig.Status -ne "Valid") {`,
+      `  throw "Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))"`,
+      `}`,
+      `Write-Host "Verified signature ($($sig.Status)): $($sig.SignerCertificate.Subject)"`,
+      `$destDir = Split-Path -Parent "${destinationPath}"`,
+      `New-Item -ItemType Directory -Force -Path $destDir | Out-Null`,
+      `Move-Item -Force -Path $files[0].FullName -Destination "${destinationPath}"`,
+    ],
+  });
+}
+
+const windowsX64Profile = profiles.find(profile => profile.target === "x86_64-pc-windows-msvc")!;
+const windowsArm64Profile = profiles.find(profile => profile.target === "aarch64-pc-windows-msvc")!;
+
+const uploadUnsignedWindowsInstaller = step({
+  name: "Upload unsigned installer for signing (Windows x86_64)",
+  id: "upload_unsigned_windows_installer",
+  uses: "actions/upload-artifact@v7",
+  with: {
+    path: `deployment/installer/${windowsX64Profile.installerFileName}`,
+    archive: false,
+    "retention-days": 1,
+    "if-no-files-found": "error",
+  },
+  outputs: ["artifact-id"] as const,
+});
+
+const packageWindowsX64 = step({
+  name: `Pre-release (${windowsX64Profile.target})`,
+  id: "package",
+  if: isRelease,
+  run: [
+    `(cd target/${windowsX64Profile.target}/release && 7z a -mx9 ${windowsX64Profile.zipFileName} dprint.exe)`,
+    `echo "ZIP_CHECKSUM=$(sha256sum target/${windowsX64Profile.target}/release/${windowsX64Profile.zipFileName} | awk '{print $1}')" >> $GITHUB_OUTPUT`,
+    `echo "INSTALLER_CHECKSUM=$(sha256sum target/${windowsX64Profile.target}/release/${windowsX64Profile.installerFileName} | awk '{print $1}')" >> $GITHUB_OUTPUT`,
+  ],
+  outputs: ["ZIP_CHECKSUM", "INSTALLER_CHECKSUM"] as const,
+});
+
+const signWindowsX64Job = job("sign_windows_x86_64", {
+  name: "sign (x86_64-pc-windows-msvc)",
+  runsOn: OperatingSystem.Windows,
+  timeoutMinutes: 360,
+  needs: [buildJob],
+  if: isWindowsSigning,
+  defaults: { run: { shell: "bash" } },
+  permissions: {
+    actions: "read",
+    contents: "read",
+  },
+  steps: [
+    step({
+      name: "Checkout installer script",
+      uses: "actions/checkout@v7",
+      with: {
+        ref: checkoutRef,
+        "persist-credentials": false,
+        "sparse-checkout": "deployment/installer/dprint-installer.nsi",
+        "sparse-checkout-cone-mode": false,
+      },
+    }),
+    signWithSignPathStep(
+      "Sign binary with SignPath (Windows x86_64)",
+      buildJob.outputs[windowsX64Profile.unsignedArtifactIdOutputName],
+      `${expr("runner.temp")}/signpath-dprint-out`,
+    ),
+    verifySignedWindowsExeStep(
+      "Install and verify signed binary (Windows x86_64)",
+      "$env:RUNNER_TEMP/signpath-dprint-out",
+      `target/${windowsX64Profile.target}/release/dprint.exe`,
+    ),
+    step({
+      name: "Create installer (Windows x86_64)",
+      uses: "joncloud/makensis-action@v2.0",
+      with: { "script-file": `${expr("github.workspace")}/deployment/installer/dprint-installer.nsi` },
+    }),
+    uploadUnsignedWindowsInstaller,
+    signWithSignPathStep(
+      "Sign installer with SignPath (Windows x86_64)",
+      uploadUnsignedWindowsInstaller.outputs["artifact-id"],
+      `${expr("runner.temp")}/signpath-installer-out`,
+    ),
+    verifySignedWindowsExeStep(
+      "Install and verify signed installer (Windows x86_64)",
+      "$env:RUNNER_TEMP/signpath-installer-out",
+      `target/${windowsX64Profile.target}/release/${windowsX64Profile.installerFileName}`,
+    ),
+    packageWindowsX64,
+    step({
+      name: `Upload artifacts (${windowsX64Profile.target})`,
+      if: isRelease,
+      uses: "actions/upload-artifact@v7",
+      with: {
+        name: windowsX64Profile.artifactsName,
+        path: [
+          `target/${windowsX64Profile.target}/release/${windowsX64Profile.zipFileName}`,
+          `target/${windowsX64Profile.target}/release/${windowsX64Profile.installerFileName}`,
+        ].join("\n"),
+      },
+    }),
+  ],
+  outputs: {
+    ZIP_CHECKSUM: packageWindowsX64.outputs.ZIP_CHECKSUM,
+    INSTALLER_CHECKSUM: packageWindowsX64.outputs.INSTALLER_CHECKSUM,
+  },
+});
+
+const packageWindowsArm64 = step({
+  name: `Pre-release (${windowsArm64Profile.target})`,
+  id: "package",
+  if: isRelease,
+  run: [
+    `(cd target/${windowsArm64Profile.target}/release && 7z a -mx9 ${windowsArm64Profile.zipFileName} dprint.exe)`,
+    `echo "ZIP_CHECKSUM=$(sha256sum target/${windowsArm64Profile.target}/release/${windowsArm64Profile.zipFileName} | awk '{print $1}')" >> $GITHUB_OUTPUT`,
+  ],
+  outputs: ["ZIP_CHECKSUM"] as const,
+});
+
+const signWindowsArm64Job = job("sign_windows_aarch64", {
+  name: "sign (aarch64-pc-windows-msvc)",
+  runsOn: OperatingSystem.Windows,
+  timeoutMinutes: 360,
+  needs: [buildJob],
+  if: isWindowsSigning,
+  defaults: { run: { shell: "bash" } },
+  permissions: {
+    actions: "read",
+    contents: "read",
+  },
+  steps: [
+    signWithSignPathStep(
+      "Sign binary with SignPath (Windows aarch64)",
+      buildJob.outputs[windowsArm64Profile.unsignedArtifactIdOutputName],
+      `${expr("runner.temp")}/signpath-dprint-out`,
+    ),
+    verifySignedWindowsExeStep(
+      "Install and verify signed binary (Windows aarch64)",
+      "$env:RUNNER_TEMP/signpath-dprint-out",
+      `target/${windowsArm64Profile.target}/release/dprint.exe`,
+    ),
+    packageWindowsArm64,
+    step({
+      name: `Upload artifacts (${windowsArm64Profile.target})`,
+      if: isRelease,
+      uses: "actions/upload-artifact@v7",
+      with: {
+        name: windowsArm64Profile.artifactsName,
+        path: `target/${windowsArm64Profile.target}/release/${windowsArm64Profile.zipFileName}`,
+      },
+    }),
+  ],
+  outputs: {
+    ZIP_CHECKSUM: packageWindowsArm64.outputs.ZIP_CHECKSUM,
+  },
+});
+
+function getZipChecksumOutput(profile: typeof profiles[0]): ExpressionValue {
+  if (profile.target === windowsX64Profile.target) {
+    return signWindowsX64Job.outputs.ZIP_CHECKSUM;
+  } else if (profile.target === windowsArm64Profile.target) {
+    return signWindowsArm64Job.outputs.ZIP_CHECKSUM;
+  } else {
+    return buildJob.outputs[profile.zipChecksumEnvVarName];
+  }
+}
 
 // === test_known_plugins job ===
 
@@ -804,7 +884,7 @@ const packslipJob = job("packslip", {
   name: "packslip",
   runsOn: "ubuntu-latest",
   timeoutMinutes: 15,
-  needs: [buildJob],
+  needs: [buildJob, signWindowsX64Job, signWindowsArm64Job],
   if: isRelease,
   permissions: {
     contents: "read",
@@ -864,7 +944,7 @@ const draftReleaseJob = job("draft_release", {
   name: "draft_release",
   runsOn: "ubuntu-latest",
   timeoutMinutes: 35,
-  needs: [buildJob, packslipJob],
+  needs: [buildJob, signWindowsX64Job, signWindowsArm64Job, packslipJob],
   if: isRelease,
   // contents: drafting the release. id-token + attestations: signing the
   // build provenance attestation. artifact-metadata: creating the artifact
@@ -893,10 +973,10 @@ const draftReleaseJob = job("draft_release", {
       name: "Output checksums",
       run: profiles.map(profile => {
         const output = [
-          `echo "${profile.zipFileName}: ${buildJob.outputs[profile.zipChecksumEnvVarName]}"`,
+          `echo "${profile.zipFileName}: ${getZipChecksumOutput(profile)}"`,
         ];
         if (profile.target === "x86_64-pc-windows-msvc") {
-          output.push(`echo "${profile.installerFileName}: ${buildJob.outputs[profile.installerChecksumEnvVarName]}"`);
+          output.push(`echo "${profile.installerFileName}: ${signWindowsX64Job.outputs.INSTALLER_CHECKSUM}"`);
         }
         return output;
       }).flat(),
@@ -906,10 +986,10 @@ const draftReleaseJob = job("draft_release", {
       run: profiles.map((profile, i) => {
         const op = i === 0 ? ">" : ">>";
         const output = [
-          `echo "${buildJob.outputs[profile.zipChecksumEnvVarName]} ${profile.zipFileName}" ${op} SHASUMS256.txt`,
+          `echo "${getZipChecksumOutput(profile)} ${profile.zipFileName}" ${op} SHASUMS256.txt`,
         ];
         if (profile.target === "x86_64-pc-windows-msvc") {
-          output.push(`echo "${buildJob.outputs[profile.installerChecksumEnvVarName]} ${profile.installerFileName}" >> SHASUMS256.txt`);
+          output.push(`echo "${signWindowsX64Job.outputs.INSTALLER_CHECKSUM} ${profile.installerFileName}" >> SHASUMS256.txt`);
         }
         return output;
       }).flat(),
@@ -993,11 +1073,11 @@ packslip verify packslip.sigstore.json --artifact dprint-x86_64-unknown-linux-gn
 ${
   profiles.map(profile => {
     const output: [string, string][] = [
-      [profile.zipFileName, `${buildJob.outputs[profile.zipChecksumEnvVarName]}`],
+      [profile.zipFileName, `${getZipChecksumOutput(profile)}`],
     ];
     if (profile.target === "x86_64-pc-windows-msvc") {
       output.push(
-        [profile.installerFileName, `${buildJob.outputs[profile.installerChecksumEnvVarName]}`],
+        [profile.installerFileName, `${signWindowsX64Job.outputs.INSTALLER_CHECKSUM}`],
       );
     }
     return output.map(([name, checksum]) => `|${name}|${checksum}|`);
@@ -1096,6 +1176,8 @@ workflow({
   },
   jobs: [
     buildJob,
+    signWindowsX64Job,
+    signWindowsArm64Job,
     testKnownPluginsJob,
     packslipJob,
     draftReleaseJob,
