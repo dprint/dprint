@@ -615,6 +615,23 @@ export DPRINT_INCREMENTAL=metadata
 
 Specifying only to enable it (`--incremental`, `--incremental=true`, or `DPRINT_INCREMENTAL=true`) still uses `content` or `metadata` when that's what the environment variable or otherwise the configuration file specifies.
 
+### Incremental cache directory
+
+To reuse the incremental cache across checkouts, set `incrementalCacheDir` in the project's own configuration file and save that directory as a task output. Choose `"content"` to use the same cache format on systems with different defaults.
+
+```json
+{
+  "incremental": "content",
+  "incrementalCacheDir": ".cache/dprint"
+}
+```
+
+Use a dedicated subdirectory relative to the configuration file, with forward slashes and no `..` components. For example, with `.config/dprint.json` the cache above goes in `.config/.cache/dprint`. Ignore the directory in version control. Plugins still use the [usual cache directory](/setup#custom-cache-directory).
+
+This setting takes precedence over automatic `node_modules` discovery. Setting [`DPRINT_NODE_MODULES_CACHE` to `0` or `false`](/cli#incremental-formatting) overrides both locations and uses dprint's usual cache directory. This is useful when CI saves only that directory.
+
+Global, remote and extended configurations can't set `incrementalCacheDir`, and nested configurations don't inherit it. If the directory can't be created or the path goes through a symlink, dprint falls back to its usual cache directory. The generated cache files are excluded from formatting. Other files in the directory are still eligible.
+
 ## Global Configuration
 
 There are certain non-language specific configuration that can be specified. These are specified on the main configuration object, but can be overridden on a per-plugin basis.

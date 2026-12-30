@@ -1063,6 +1063,20 @@ impl<'a, TEnvironment: Environment> PluginsAndPathsResolver<'a, TEnvironment> {
     }
     result.extend(outside_scopes);
 
+    // A broad association can claim a cache file, even in another scope
+    // when a project puts its cache under a nested config. Keep neighboring files.
+    let cache_files = result
+      .iter()
+      .filter_map(|entry| entry.scope.config.as_deref())
+      .filter_map(crate::incremental::configured_incremental_file_paths)
+      .flatten()
+      .collect::<HashSet<_>>();
+    if !cache_files.is_empty() {
+      for entry in &mut result {
+        entry.file_paths_by_plugins.remove_paths(&cache_files);
+      }
+    }
+
     Ok(PluginsScopeAndPathsCollection {
       environment: self.environment.clone(),
       inner: result,
@@ -2268,6 +2282,7 @@ mod test {
       excludes: None,
       includes: None,
       incremental: None,
+      incremental_cache_dir: None,
       shebangs,
       inherit: None,
       plugins: Vec::new(),

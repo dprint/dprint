@@ -86,7 +86,9 @@ See [global configuration](/global-config)
 
 ## Custom Cache Directory
 
-By default, dprint stores information in the current system user's cache directory (`~/.cache/dprint` on Linux, `~/Library/Caches/dprint` on Mac, and `%LOCALAPPDATA%/dprint` on Windows) such as cached plugins and incremental formatting information (the incremental formatting information is stored in the nearest `node_modules/.cache/dprint` folder instead when there is one and `DPRINT_NODE_MODULES_CACHE` isn't `0`, see [incremental formatting](/cli#incremental-formatting)). If you would like to store the cache in a custom location, then specify a `DPRINT_CACHE_DIR` environment variable. Note that this directory may be periodically deleted by the CLI, so if you set it please make sure it's set correctly and you're ok with the custom directory being deleted.
+By default, dprint stores cached plugins in the current system user's cache directory (`~/.cache/dprint` on Linux, `~/Library/Caches/dprint` on Mac, and `%LOCALAPPDATA%/dprint` on Windows). If you would like to store the cache in a custom location, then specify a `DPRINT_CACHE_DIR` environment variable. Note that this directory may be periodically deleted by the CLI, so if you set it please make sure it's set correctly and you're ok with the custom directory being deleted.
+
+Incremental formatting uses the project's [`incrementalCacheDir`](/config#incremental-cache-directory), the nearest eligible `node_modules/.cache/dprint` folder, or the cache directory above. Set [`DPRINT_NODE_MODULES_CACHE` to `0` or `false`](/cli#incremental-formatting) to always use the cache directory above.
 
 ## Nix and NixOS
 
