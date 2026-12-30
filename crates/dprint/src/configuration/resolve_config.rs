@@ -1336,6 +1336,11 @@ fn template_expand(path_ctx: ConfigPathContext, config_map: &mut ConfigMap) -> R
         for value in config.properties.values_mut() {
           handle_config_key_value(path_ctx, value)?;
         }
+        for override_config in &mut config.overrides {
+          for value in override_config.properties.values_mut() {
+            handle_config_key_value(path_ctx, value)?;
+          }
+        }
       }
       ConfigMapValue::Vec(vec) => {
         for value in vec {
@@ -4297,6 +4302,45 @@ mod tests {
         ])
       );
     });
+  }
+
+  fn resolve_extended_config_text(content: &str) -> Result<ConfigMap, ResolveConfigError> {
+    get_config_map_from_path(ConfigPathContext {
+      current: ResolvedFilePathWithTextRef {
+        source: &PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/shared/base.json")),
+        content,
+      },
+      origin: &PathSource::new_local(CanonicalizedPathBuf::new_for_testing("/project/dprint.json")),
+    })
+  }
+
+  #[test]
+  fn should_expand_templates_in_plugin_overrides() {
+    let config = resolve_extended_config_text(
+      r#"{
+        "test": {
+          "overrides": [
+            { "files": "*.txt", "value": "${configDir}/base" },
+            { "files": "*.md", "options": { "paths": ["${originConfigDir}/file", "\\${unknown}"] } }
+          ]
+        }
+      }"#,
+    )
+    .unwrap();
+    let ConfigMapValue::PluginConfig(plugin) = &config["test"] else {
+      unreachable!()
+    };
+    assert_eq!(plugin.overrides[0].properties["value"], ConfigKeyValue::from_str("/shared/base"));
+    assert_eq!(
+      plugin.overrides[1].properties["options"].as_object().unwrap()["paths"],
+      ConfigKeyValue::Array(vec![ConfigKeyValue::from_str("/project/file"), ConfigKeyValue::from_str("${unknown}")])
+    );
+  }
+
+  #[test]
+  fn should_error_on_unknown_template_in_plugin_override() {
+    let err = resolve_extended_config_text(r#"{ "test": { "overrides": { "files": "*.txt", "value": "${unknown}" } } }"#).unwrap_err();
+    assert!(matches!(err.as_kind(), ResolveConfigErrorKind::UnknownTemplateLiteral { name } if name == "unknown"));
   }
 
   #[test]
