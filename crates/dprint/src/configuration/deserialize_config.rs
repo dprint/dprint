@@ -72,7 +72,7 @@ pub fn deserialize_config(config_file_text: &str) -> Result<ConfigMap, Deseriali
   let mut properties = ConfigMap::new();
 
   for (key, value) in root_object_node.into_iter() {
-    let property_name = key;
+    let property_name = key.into_owned();
     let property_value = match value {
       JsonValue::Object(obj) => ConfigMapValue::PluginConfig(json_obj_to_raw_plugin_config(&property_name, obj)?),
       JsonValue::Array(arr) => ConfigMapValue::Vec(json_array_to_vec(&property_name, arr)?),
@@ -113,8 +113,7 @@ fn json_obj_to_raw_plugin_config(parent_prop_name: &str, obj: JsonObject) -> Res
   let mut overrides = Vec::new();
 
   for (key, value) in obj.into_iter() {
-    let property_name = key;
-    if property_name == "locked" {
+    if key == "locked" {
       match value {
         JsonValue::Boolean(value) => {
           locked = value;
@@ -124,7 +123,7 @@ fn json_obj_to_raw_plugin_config(parent_prop_name: &str, obj: JsonObject) -> Res
       }
     }
 
-    if property_name == "associations" {
+    if key == "associations" {
       match value {
         JsonValue::Array(value) => {
           let mut items = Vec::new();
@@ -145,7 +144,7 @@ fn json_obj_to_raw_plugin_config(parent_prop_name: &str, obj: JsonObject) -> Res
       }
     }
 
-    if property_name == "overrides" {
+    if key == "overrides" {
       overrides = match value {
         JsonValue::Object(value) => vec![json_obj_to_raw_plugin_config_override(value)?],
         JsonValue::Array(value) => {
@@ -162,6 +161,8 @@ fn json_obj_to_raw_plugin_config(parent_prop_name: &str, obj: JsonObject) -> Res
       };
       continue;
     }
+
+    let property_name = key.into_owned();
 
     let property_value = match value_to_plugin_config_key_value(value) {
       Ok(result) => result,
@@ -205,6 +206,7 @@ fn json_obj_to_raw_plugin_config_override(obj: JsonObject) -> Result<RawPluginCo
         _ => return Err(DeserializeConfigError::InvalidOverrideFilesProperty),
       });
     } else {
+      let key = key.into_owned();
       let property_value = match value_to_plugin_config_key_value(value) {
         Ok(result) => result,
         Err(err) => return Err(DeserializeConfigError::OverrideProperty { err: Box::new(err), key }),
@@ -273,6 +275,7 @@ fn value_to_plugin_config_key_value(value: JsonValue) -> Result<ConfigKeyValue, 
 fn object_to_config_key_map(obj: JsonObject) -> Result<ConfigKeyMap, DeserializeConfigError> {
   let mut properties = ConfigKeyMap::new();
   for (key, value) in obj.into_iter() {
+    let key = key.into_owned();
     let value = match value_to_plugin_config_key_value(value) {
       Ok(result) => result,
       Err(err) => return Err(DeserializeConfigError::ObjectProperty { err: Box::new(err), key }),
@@ -296,7 +299,7 @@ mod tests {
 
   #[test]
   fn should_error_when_there_is_a_parser_error() {
-    assert_error("{prop}", "Unexpected token on line 1 column 2");
+    assert_error("{prop}", "Expected colon after the string or word in object property on line 1 column 6");
   }
 
   #[test]

@@ -279,7 +279,7 @@ fn jsonc_to_serde(value: JsonValue) -> serde_json::Value {
     JsonValue::Number(value) => serde_json::from_str(value).unwrap_or(Json::Null),
     JsonValue::String(value) => Json::String(value.into_owned()),
     JsonValue::Array(arr) => Json::Array(arr.into_iter().map(jsonc_to_serde).collect()),
-    JsonValue::Object(obj) => Json::Object(obj.into_iter().map(|(key, value)| (key, jsonc_to_serde(value))).collect()),
+    JsonValue::Object(obj) => Json::Object(obj.into_iter().map(|(key, value)| (key.into_owned(), jsonc_to_serde(value))).collect()),
   }
 }
 
