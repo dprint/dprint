@@ -14,7 +14,8 @@
     "**/node_modules",
     "**/dist",
     "**/target",
-    "**/*-lock.json"
+    "**/*-lock.json",
+    "supply-chain"
   ],
   "plugins": [
     "npm:@dprint/typescript@0.104.1",
