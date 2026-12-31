@@ -301,11 +301,35 @@ const setupRust = step({
   run: "cargo install cargo-zigbuild --locked --version 0.23.0",
 }).dependsOn(checkout).comesAfter(setupDeno);
 
+const cargoVetVersion = "0.10.5";
+const cacheCargoVet = step({
+  name: "Cache cargo-vet",
+  id: "cache_cargo_vet",
+  uses: "actions/cache@v5",
+  with: {
+    path: "~/.cargo/bin/cargo-vet",
+    key: `cargo-vet-${cargoVetVersion}-${matrix.os}-${matrix.target}`,
+  },
+  outputs: ["cache-hit"] as const,
+});
+
 const lint = step.if(isLinuxGnu)(
   step({
     name: "Clippy",
     run: "cargo clippy",
   }).dependsOn(setupRust),
+  step(
+    cacheCargoVet,
+    {
+      name: "Install cargo-vet",
+      if: cacheCargoVet.outputs["cache-hit"].notEquals("true"),
+      run: `cargo install cargo-vet --locked --version ${cargoVetVersion}`,
+    },
+    {
+      name: "Cargo vet",
+      run: "cargo vet --locked",
+    },
+  ).dependsOn(setupRust),
   step({
     uses: "dprint/check@v2",
     with: {

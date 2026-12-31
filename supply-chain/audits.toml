@@ -1,0 +1,58 @@
+
+# cargo-vet audits file
+
+[audits]
+
+[[trusted.capacity_builder]]
+criteria = "safe-to-deploy"
+user-id = 65104 # David Sherret (dsherret)
+start = "2024-12-09"
+end = "2027-12-31"
+
+[[trusted.capacity_builder]]
+criteria = "safe-to-deploy"
+trusted-publisher = "github:dsherret/capacity_builder"
+start = "2026-12-28"
+end = "2027-12-31"
+
+[[trusted.capacity_builder_macros]]
+criteria = "safe-to-deploy"
+user-id = 65104 # David Sherret (dsherret)
+start = "2024-12-18"
+end = "2027-12-31"
+
+[[trusted.capacity_builder_macros]]
+criteria = "safe-to-deploy"
+trusted-publisher = "github:dsherret/capacity_builder"
+start = "2026-12-28"
+end = "2027-12-31"
+
+[[trusted.console_static_text]]
+criteria = "safe-to-deploy"
+trusted-publisher = "github:dsherret/console_static_text"
+start = "2026-04-20"
+end = "2027-12-31"
+
+[[trusted.jsonc-parser]]
+criteria = "safe-to-deploy"
+trusted-publisher = "github:dprint/jsonc-parser"
+start = "2026-01-10"
+end = "2027-12-31"
+
+[[trusted.sys_traits]]
+criteria = "safe-to-deploy"
+trusted-publisher = "github:dsherret/sys_traits"
+start = "2026-01-15"
+end = "2027-12-31"
+
+[[trusted.sys_traits_macros]]
+criteria = "safe-to-deploy"
+user-id = 65104 # David Sherret (dsherret)
+start = "2025-05-15"
+end = "2027-12-31"
+
+[[trusted.sys_traits_macros]]
+criteria = "safe-to-deploy"
+trusted-publisher = "github:dsherret/sys_traits"
+start = "2026-12-28"
+end = "2027-12-31"
