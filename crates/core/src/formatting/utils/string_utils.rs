@@ -12,6 +12,9 @@ pub fn get_line_number_of_pos(text: &str, pos: usize) -> usize {
 }
 
 pub fn get_column_number_of_pos(text: &str, pos: usize) -> usize {
+  // the position may be outside the text or inside a multi-byte char, like the
+  // ranges `format_diagnostic` gets from a plugin, which would panic when slicing
+  let pos = floor_char_boundary(text, pos);
   let line_start_byte_pos = get_line_start_byte_pos(text, pos);
   text[line_start_byte_pos..pos].chars().count() + 1 // 1-indexed
 }
@@ -194,6 +197,15 @@ mod tests {
   #[test]
   fn should_get_column_for_start_of_line() {
     assert_eq!(get_column_number_of_pos("test\nthis", 5), 1);
+  }
+
+  #[test]
+  fn should_get_column_when_pos_is_outside_text_or_inside_a_char() {
+    // a position from a plugin may be past the end of the text, like
+    // `get_line_number_of_pos` already handles, or inside a multi-byte char
+    assert_eq!(get_column_number_of_pos("test\nthis", 50), 5);
+    assert_eq!(get_column_number_of_pos("a ≥ b", 3), 3);
+    assert_eq!(get_column_number_of_pos("a ≥ b", 4), 3);
   }
 
   // get_range_text_highlight
