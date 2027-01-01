@@ -315,15 +315,7 @@ impl Environment for RealEnvironment {
   }
 
   fn get_staged_files(&self) -> io::Result<Vec<PathBuf>> {
-    let output = Command::new("git")
-      .arg("diff")
-      .arg("--name-only")
-      .arg("--relative")
-      .arg("--staged")
-      .arg("--diff-filter=ACMR")
-      .output()?;
-
-    Ok(String::from_utf8_lossy(&output.stdout).lines().map(PathBuf::from).collect())
+    get_git_file_paths(&["diff", "--name-only", "--relative", "--staged", "--diff-filter=ACMR"])
   }
 
   fn get_dirty_files(&self) -> io::Result<Vec<PathBuf>> {
@@ -332,20 +324,15 @@ impl Environment for RealEnvironment {
     // that aren't gitignored. each is gathered the same way `get_staged_files`
     // gathers staged files so the behaviour (e.g. renamed files yielding their
     // new path, deletions being skipped) stays consistent.
-    fn git_lines(args: &[&str]) -> io::Result<Vec<PathBuf>> {
-      let output = Command::new("git").args(args).output()?;
-      Ok(String::from_utf8_lossy(&output.stdout).lines().map(PathBuf::from).collect())
-    }
-
     let mut files = Vec::new();
     let mut seen = HashSet::new();
     let groups = [
       // unstaged tracked changes
-      git_lines(&["diff", "--name-only", "--relative", "--diff-filter=ACMR"])?,
+      get_git_file_paths(&["diff", "--name-only", "--relative", "--diff-filter=ACMR"])?,
       // staged tracked changes
-      git_lines(&["diff", "--name-only", "--relative", "--staged", "--diff-filter=ACMR"])?,
+      get_git_file_paths(&["diff", "--name-only", "--relative", "--staged", "--diff-filter=ACMR"])?,
       // untracked files that aren't gitignored
-      git_lines(&["ls-files", "--others", "--exclude-standard"])?,
+      get_git_file_paths(&["ls-files", "--others", "--exclude-standard"])?,
     ];
     for file in groups.into_iter().flatten() {
       if seen.insert(file.clone()) {
@@ -1153,6 +1140,15 @@ fn get_environ_var(environ: &[OsString], var_name: &str) -> Option<String> {
     };
     is_name.then(|| value.to_string())
   })
+}
+
+/// Runs a git command that outputs file paths.
+///
+/// Uses `-z` because otherwise git quotes and escapes paths with certain characters
+/// by default (ex. `café.md` is output as `"caf\303\251.md"`).
+fn get_git_file_paths(args: &[&str]) -> io::Result<Vec<PathBuf>> {
+  let output = Command::new("git").args(args).arg("-z").output()?;
+  Ok(String::from_utf8_lossy(&output.stdout).split_terminator('\0').map(PathBuf::from).collect())
 }
 
 #[cfg(test)]
