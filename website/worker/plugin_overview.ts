@@ -91,15 +91,18 @@ markdown.core.ruler.push("overview_trusted_content", (state) => {
 /**
  * Gets the markdown of the overview in a plugin's schema.json, which is in
  * the schema under the config key when the plugin's configuration is nested
- * under one (like `x-sections`).
+ * under one (like `x-sections`), or at the root otherwise.
  */
 export function getPluginOverview(rootSchema: unknown, configKey?: string): string | undefined {
   let schema = rootSchema;
   if (configKey != null) {
-    const properties = getObjectProperty(schema, "properties");
-    schema = properties == null ? undefined : getObjectProperty(properties, configKey);
+    const properties = getObjectProperty(rootSchema, "properties");
+    const nested = getObjectProperty(properties, configKey);
+    if (isObject(nested) && (Object.hasOwn(nested, "properties") || Object.hasOwn(nested, "x-overview"))) {
+      schema = nested;
+    }
   }
-  const overview = schema == null ? undefined : getObjectProperty(schema, "x-overview");
+  const overview = getObjectProperty(schema, "x-overview");
   return typeof overview === "string" && overview.trim().length > 0 ? overview : undefined;
 }
 
@@ -130,7 +133,9 @@ export function getTrustedUrl(href: string): URL | undefined {
 // the schema comes from a plugin, so it's checked to be an object and looked
 // up without the prototype (ex. `constructor`)
 function getObjectProperty(value: unknown, name: string): unknown {
-  return typeof value === "object" && value != null && !Array.isArray(value) && Object.hasOwn(value, name)
-    ? (value as Record<string, unknown>)[name]
-    : undefined;
+  return isObject(value) && Object.hasOwn(value, name) ? value[name] : undefined;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value != null && !Array.isArray(value);
 }

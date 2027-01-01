@@ -11,11 +11,26 @@ Deno.test("gets the overview of a schema", () => {
 });
 
 Deno.test("gets the overview under the config key", () => {
-  const schema = { "x-overview": "Root.", properties: { cmakefmt: { "x-overview": "Nested." } } };
-  strictEqual(getPluginOverview(schema, "cmakefmt"), "Nested.");
-  strictEqual(getPluginOverview(schema, "other"), undefined);
-  strictEqual(getPluginOverview(schema, "constructor"), undefined);
-  strictEqual(getPluginOverview({ "x-overview": "Root." }, "cmakefmt"), undefined);
+  const nested = { "x-overview": "Root.", properties: { cmakefmt: { "x-overview": "Nested." } } };
+  strictEqual(getPluginOverview(nested, "cmakefmt"), "Nested.");
+
+  // a nested schema without its own overview doesn't fall back to the root overview
+  const nestedWithoutOverview = {
+    "x-overview": "Root.",
+    properties: { cmakefmt: { properties: { lineWidth: { type: "number" } } } },
+  };
+  strictEqual(getPluginOverview(nestedWithoutOverview, "cmakefmt"), undefined);
+
+  // an unwrapped schema falls back to the root overview
+  const unwrapped = { "x-overview": "Root.", properties: { lineWidth: { type: "number" } } };
+  strictEqual(getPluginOverview(unwrapped, "jolt"), "Root.");
+  strictEqual(getPluginOverview({ "x-overview": "Root." }, "jolt"), "Root.");
+  strictEqual(getPluginOverview({ "x-overview": "Root.", properties: { jolt: { type: "boolean" } } }, "jolt"), "Root.");
+  strictEqual(getPluginOverview({ "x-overview": "Root.", properties: { jolt: [] } }, "jolt"), "Root.");
+
+  // prototype keys aren't read from properties
+  strictEqual(getPluginOverview(unwrapped, "constructor"), "Root.");
+  strictEqual(getPluginOverview({ properties: { lineWidth: { type: "number" } } }, "constructor"), undefined);
 });
 
 Deno.test("renders headings like the site's markdown pages", () => {
