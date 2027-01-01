@@ -8,6 +8,7 @@ import dockerfile from "highlight.js/lib/languages/dockerfile";
 import go from "highlight.js/lib/languages/go";
 import graphql from "highlight.js/lib/languages/graphql";
 import ini from "highlight.js/lib/languages/ini";
+import java from "highlight.js/lib/languages/java";
 import javascript from "highlight.js/lib/languages/javascript";
 import json from "highlight.js/lib/languages/json";
 import less from "highlight.js/lib/languages/less";
@@ -21,7 +22,7 @@ import vbnet from "highlight.js/lib/languages/vbnet";
 import xml from "highlight.js/lib/languages/xml";
 import yaml from "highlight.js/lib/languages/yaml";
 
-const languages = { csharp, css, dockerfile, go, graphql, ini, javascript, json, less, markdown, python, rust, scss, sql, typescript, vbnet, xml, yaml };
+const languages = { csharp, css, dockerfile, go, graphql, ini, java, javascript, json, less, markdown, python, rust, scss, sql, typescript, vbnet, xml, yaml };
 for (const [name, language] of Object.entries(languages)) {
   // the type of a language module is inferred from its javascript, which is
   // stricter than what highlight.js accepts
@@ -64,6 +65,7 @@ const languageByExtension: Record<string, keyof typeof languages> = {
   cs: "csharp",
   vb: "vbnet",
   go: "go",
+  java: "java",
 };
 
 export interface HighlightedCode {

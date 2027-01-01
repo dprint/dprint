@@ -133,6 +133,52 @@ Deno.test("reads the properties under the config key", () => {
   strictEqual(joltHtml.includes("<code class=\"cfg-value cfg-value-type\">string[]</code>"), true);
 });
 
+Deno.test("falls back to the root schema when the config key isn't nested", () => {
+  const unwrapped = {
+    "x-sections": [{ title: "General", properties: ["lineWidth", "indentWidth", "useTabs"] }],
+    properties: {
+      lineWidth: { description: "Preferred maximum line width.", type: ["integer", "null"] },
+      indentWidth: { description: "Spaces per indentation level.", type: ["integer", "null"] },
+      useTabs: { description: "Indent with tabs.", type: ["boolean", "null"] },
+    },
+  };
+  const sections = getConfigSections(unwrapped, "jolt");
+
+  strictEqual(sections.length, 1);
+  strictEqual(sections[0]!.title, "General");
+  deepStrictEqual(sections[0]!.properties.map((p) => p.name), ["lineWidth", "indentWidth", "useTabs"]);
+
+  // prototype keys and entries without a properties object fall back to the root
+  deepStrictEqual(getConfigProperties(unwrapped, "constructor").map((p) => p.name), ["lineWidth", "indentWidth", "useTabs"]);
+  deepStrictEqual(
+    getConfigProperties({
+      properties: {
+        jolt: { type: "boolean" },
+        lineWidth: { type: "integer" },
+      },
+    }, "jolt").map((p) => p.name),
+    ["jolt", "lineWidth"],
+  );
+  deepStrictEqual(
+    getConfigProperties({
+      properties: {
+        jolt: { properties: null },
+        lineWidth: { type: "integer" },
+      },
+    }, "jolt").map((p) => p.name),
+    ["jolt", "lineWidth"],
+  );
+  deepStrictEqual(
+    getConfigProperties({
+      properties: {
+        jolt: [],
+        lineWidth: { type: "integer" },
+      },
+    }, "jolt").map((p) => p.name),
+    ["jolt", "lineWidth"],
+  );
+});
+
 Deno.test("renders descriptions that aren't strings", () => {
   const html = renderConfigHtml({
     schemaUrl: "https://plugins.dprint.dev/someone/plugin/0.1.0/schema.json",
@@ -248,6 +294,16 @@ Deno.test("highlights the code examples in the language of their extension", () 
           // an unknown language isn't highlighted
           "x-example": { extension: "unknown", input: ["a<b"], outputs: { true: "a<b;\n", false: "a<b\n" } },
         },
+        braceStyle: {
+          type: "string",
+          default: "sameLine",
+          oneOf: [{ const: "sameLine" }],
+          "x-example": {
+            extension: "java",
+            input: ["public class Main {}"],
+            outputs: { sameLine: "public class Main {}\n" },
+          },
+        },
       },
     }),
   });
@@ -260,6 +316,13 @@ Deno.test("highlights the code examples in the language of their extension", () 
     true,
   );
   strictEqual(html.includes("<pre><code>a&lt;b;</code></pre>"), true);
+  strictEqual(
+    html.includes(
+      "<pre><code class=\"hljs language-java\"><span class=\"hljs-keyword\">public</span> "
+        + "<span class=\"hljs-keyword\">class</span> <span class=\"hljs-title class_\">Main</span> {}</code></pre>",
+    ),
+    true,
+  );
 });
 
 Deno.test("renders the code examples of each value", () => {

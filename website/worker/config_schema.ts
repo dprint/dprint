@@ -377,10 +377,16 @@ function countRenderedText(text: string) {
   return text;
 }
 
-// some schemas nest the plugin config under its config key
-function getSchema(rootSchema: unknown, configKey: string | undefined) {
-  const root = rootSchema as RootSchema;
-  return configKey == null ? root : root.properties[configKey] as unknown as RootSchema;
+// some schemas nest the plugin config under its config key, while others put it at the root
+function getSchema(rootSchema: unknown, configKey: string | undefined): RootSchema {
+  if (configKey != null) {
+    const properties = getObjectProperty(rootSchema, "properties");
+    const nested = getObjectProperty(properties, configKey);
+    if (isObject(getObjectProperty(nested, "properties"))) {
+      return nested as RootSchema;
+    }
+  }
+  return rootSchema as RootSchema;
 }
 
 function getSectionId(section: ConfigSection) {
@@ -638,4 +644,14 @@ function valueToText(value: unknown) {
     return JSON.stringify(value, undefined, 1).replace(/\n\s*/g, " ");
   }
   return String(value);
+}
+
+// the schema comes from a plugin, so it's checked to be an object and looked
+// up without the prototype (ex. `constructor`)
+function getObjectProperty(value: unknown, name: string): unknown {
+  return isObject(value) && Object.hasOwn(value, name) ? value[name] : undefined;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value != null && !Array.isArray(value);
 }
