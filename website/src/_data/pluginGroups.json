@@ -87,6 +87,8 @@
       { "slug": "terraform", "info": "dprint-plugin-terraform", "playground": true, "name": "Terraform", "ext": "Terraform · OpenTofu · HCL" },
       { "slug": "buildifier", "info": "dprint-plugin-buildifier", "playground": true, "name": "buildifier", "ext": "Bazel · Starlark" },
       { "slug": "wat", "info": "dprint-plugin-wat", "playground": true, "name": "WebAssembly Text", "ext": ".wat" },
+      { "slug": "google-java-format", "info": "dprint-plugin-google-java-format", "name": "google-java-format", "ext": "Java", "process": true },
+      { "slug": "ktfmt", "info": "dprint-plugin-ktfmt", "name": "ktfmt", "ext": "Kotlin", "process": true },
       { "slug": "gofumpt", "info": "dprint-plugin-gofumpt", "name": "Gofumpt", "ext": "Go" },
       { "slug": "swift", "info": "dprint-plugin-swift", "name": "Swift", "ext": ".swift", "process": true },
       { "slug": "panache", "info": "dprint-plugin-panache", "name": "Panache", "ext": "Quarto · Pandoc · R Markdown · Markdown" },
