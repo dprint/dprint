@@ -80,6 +80,19 @@ dprint init --config .dprint.jsonc
 dprint init --config path/to/dprint.json
 ```
 
+## Pre-commit
+
+You can run dprint from [pre-commit](https://pre-commit.com/) with [trim21/dprint-pre-commit](https://github.com/trim21/dprint-pre-commit). The hook is updated automatically:
+
+```yaml
+- repo: https://github.com/trim21/dprint-pre-commit
+  rev: 8aa8c3692542dd7cbb666fb5a3fc2fb11dbe0cf9 # frozen: v0.56.0.0
+  hooks:
+    - id: dprint
+```
+
+See [dprint#442](https://github.com/dprint/dprint/issues/442) for background.
+
 ## Global Config File
 
 See [global configuration](/global-config)
