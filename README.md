@@ -57,6 +57,8 @@ Repos:
 - [dprint-plugin-ruff](https://github.com/dprint/dprint-plugin-ruff) - Ruff (Python) wrapper plugin.
 - [dprint-plugin-rustfmt](https://github.com/dprint/dprint-plugin-rustfmt) - rustfmt (Rust) wrapper plugin.
 - [dprint-plugin-apfmt](https://github.com/dprint/dprint-plugin-apfmt) - apfmt (Rust) wrapper plugin.
+- [dprint-plugin-google-java-format](https://github.com/dprint/dprint-plugin-google-java-format) - google-java-format (Java) wrapper plugin.
+- [dprint-plugin-ktfmt](https://github.com/dprint/dprint-plugin-ktfmt) - ktfmt (Kotlin) wrapper plugin.
 - [dprint-plugin-exec](https://github.com/dprint/dprint-plugin-exec) - Formats code with any CLI executable.
 - [Malva](https://github.com/g-plane/malva) - CSS, SCSS, Sass, and Less formatter
 - [markup_fmt](https://github.com/g-plane/markup_fmt) - HTML, Vue, Svelte, Astro, Angular, Jinja, Twig, Nunjucks, Vento, Mustache, Handlebars and XML formatter.
