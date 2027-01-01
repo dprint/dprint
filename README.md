@@ -76,6 +76,7 @@ Repos:
 - [lax-sql](https://github.com/bartlomieju/lax-sql) - SQL formatter.
 - [cmakefmt](https://github.com/cmakefmt/cmakefmt) - CMake formatter.
 - [cmakefmt (azais-corentin)](https://github.com/azais-corentin/cmakefmt) - CMake formatter.
+- [Jolt](https://github.com/sargunv/jolt) - Java formatter.
 
 ## Notes
 

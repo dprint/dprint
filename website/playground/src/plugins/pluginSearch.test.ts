@@ -1,7 +1,7 @@
 /// <reference lib="deno.ns" />
 
 import { deepStrictEqual, strictEqual, throws } from "node:assert/strict";
-import { buildPlaygroundPlugins, createCustomPlugin, filterPlugins, groupPlugins } from "./pluginSearch.ts";
+import { buildPlaygroundPlugins, createCustomPlugin, filterPlugins, getPluginDisplayNameFromPluginUrl, groupPlugins } from "./pluginSearch.ts";
 
 const sampleInfo = {
   schemaVersion: 4,
@@ -145,4 +145,34 @@ Deno.test("rejects unsupported schema versions", () => {
     () => buildPlaygroundPlugins({ schemaVersion: 3, latest: [] }),
     /Expected schema version 4, but found 3\./,
   );
+});
+
+Deno.test("groups jolt as a community plugin and parses its url", () => {
+  const url = "https://plugins.dprint.dev/sargunv/jolt-0.20261215.0.wasm";
+  const plugins = buildPlaygroundPlugins({
+    schemaVersion: 4,
+    latest: [{
+      name: "jolt_fmt_dprint",
+      displayName: "sargunv/jolt",
+      description: "Java code formatter (Jolt).",
+      configKey: "jolt",
+      keywords: ["java", "jolt"],
+      fileExtensions: ["java"],
+      version: "0.20261215.0",
+      url,
+    }],
+  });
+
+  deepStrictEqual(
+    plugins.map(p => ({ name: p.name, ext: p.ext, groupId: p.groupId, specifier: p.specifier, version: p.version })),
+    [{
+      name: "Jolt",
+      ext: "Java",
+      groupId: "community-plugins",
+      specifier: url,
+      version: "0.20261215.0",
+    }],
+  );
+  strictEqual(getPluginDisplayNameFromPluginUrl(url), "jolt");
+  deepStrictEqual(filterPlugins(plugins, ".java").map(p => p.name), ["Jolt"]);
 });
