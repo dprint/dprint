@@ -11,7 +11,30 @@ export interface CodeEditorProps {
   scrollTop?: number;
   jsonSchemaUrl?: string;
   onScrollTopChange?: (scrollTop: number) => void;
-  language: "typescript" | "json" | "markdown" | "toml" | "dockerfile" | "plaintext" | "css" | "html" | "yaml" | "php" | "csharp" | "cpp" | undefined;
+  language:
+    | "typescript"
+    | "json"
+    | "markdown"
+    | "toml"
+    | "dockerfile"
+    | "plaintext"
+    | "css"
+    | "html"
+    | "yaml"
+    | "php"
+    | "csharp"
+    | "cpp"
+    | "rust"
+    | "fsharp"
+    | "sql"
+    | "ini"
+    | "shell"
+    | "lua"
+    | "ruby"
+    | "hcl"
+    | "python"
+    | "java"
+    | undefined;
 }
 
 export interface CodeEditorState {

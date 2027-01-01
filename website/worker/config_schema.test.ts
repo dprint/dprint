@@ -106,6 +106,31 @@ Deno.test("reads the properties under the config key", () => {
   }, "cmakefmt");
 
   deepStrictEqual(properties.map((p) => p.name), ["lineWidth"]);
+
+  const joltSections = getConfigSections({
+    properties: {
+      jolt: {
+        properties: {
+          indentWidth: { description: "Spaces per indentation level.", type: ["integer", "null"] },
+          lineWidth: { description: "Preferred maximum line width.", type: ["integer", "null"] },
+          useTabs: { description: "Indent with tabs.", type: ["boolean", "null"] },
+          associations: {
+            description: "Glob patterns.",
+            anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+          },
+          locked: { type: "boolean" },
+        },
+      },
+    },
+  }, "jolt");
+
+  deepStrictEqual(joltSections[0]!.properties.map((p) => p.name), ["indentWidth", "lineWidth", "useTabs", "associations"]);
+  const joltHtml = renderConfigHtml({
+    schemaUrl: "https://plugins.dprint.dev/sargunv/jolt/0.20261215.0/schema.json",
+    sections: joltSections,
+  });
+  strictEqual(joltHtml.includes("<code class=\"cfg-value cfg-value-type\">integer | null</code>"), true);
+  strictEqual(joltHtml.includes("<code class=\"cfg-value cfg-value-type\">string[]</code>"), true);
 });
 
 Deno.test("renders descriptions that aren't strings", () => {

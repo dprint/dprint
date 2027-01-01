@@ -52,6 +52,7 @@ export function getPluginShortNameFromPluginUrl(url: string) {
     case "markup_fmt":
     case "pretty_yaml":
     case "pretty_graphql":
+    case "jolt":
       return name;
     default:
       return undefined;
@@ -134,6 +135,8 @@ export function getLanguageFromPluginUrl(url: string) {
       return "html";
     case "pretty_yaml":
       return "yaml";
+    case "jolt":
+      return "java";
     default:
       return undefined;
   }

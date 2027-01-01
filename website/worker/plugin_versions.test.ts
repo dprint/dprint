@@ -21,6 +21,12 @@ Deno.test("parses placeholders", () => {
     plugin: "jolars/panache",
     hasChecksum: false,
   });
+  deepStrictEqual(parseVersionPlaceholder(`"https://plugins.dprint.dev/sargunv/jolt-x.x.x.wasm"`), {
+    kind: "url",
+    key: "https://plugins.dprint.dev/sargunv/jolt-x.x.x.wasm",
+    plugin: "sargunv/jolt",
+    hasChecksum: false,
+  });
   deepStrictEqual(parseVersionPlaceholder(`"https://plugins.dprint.dev/drluckyspin/swift-vx.x.x.json@<checksum>"`), {
     kind: "url",
     key: "https://plugins.dprint.dev/drluckyspin/swift-x.x.x.json",
@@ -38,6 +44,7 @@ Deno.test("matches urls regardless of a leading v", () => {
     getPluginUrlKey("https://plugins.dprint.dev/jolars/panache-x.x.x.wasm"),
   );
   strictEqual(getPluginUrlKey("https://plugins.dprint.dev/typescript-0.97.1.wasm"), "https://plugins.dprint.dev/typescript-x.x.x.wasm");
+  strictEqual(getPluginUrlKey("https://plugins.dprint.dev/sargunv/jolt-0.20261215.0.wasm"), "https://plugins.dprint.dev/sargunv/jolt-x.x.x.wasm");
 });
 
 Deno.test("replaces placeholders with the latest versions", async () => {
